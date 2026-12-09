@@ -420,6 +420,22 @@ def stocks_page(request: Request):
                    tech_opts=["全部", "MACD多头", "MACD空头", "RSI超买(>70)", "RSI超卖(<30)", "均线多头", "均线空头"])
 
 
+@app.get("/partials/global-indices", response_class=HTMLResponse)
+def global_indices(request: Request):
+    """stocks 页：全球指数卡片（恒生/日经/富时/DAX/CAC40/道指/标普/纳指100）。"""
+    try:
+        gm = (deps.macro_geo(24) or {}).get("global_markets") or {}
+    except Exception:
+        gm = {}
+    gidx = []
+    for it in gm.get("indices") or []:
+        if it.get("price") is not None:
+            gidx.append({"name": it.get("name", ""), "price": it.get("price"),
+                         "chg": it.get("change_pct"), "sub": "来源：" + (it.get("source") or "—")})
+    return _render(request, "partials/global_indices.html",
+                   gidx=gidx, available=bool(gidx))
+
+
 @app.get("/partials/stocks-table", response_class=HTMLResponse)
 def stocks_table(request: Request,
                  market: str = Query("全部"),

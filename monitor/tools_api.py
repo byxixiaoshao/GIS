@@ -1077,6 +1077,10 @@ _GLOBAL_INSTRUMENTS = {
         {"symbol": "^N225", "name": "日经225", "sina": "int_nikkei", "fmt": "idx"},
         {"symbol": "^FTSE", "name": "英国富时100", "sina": "b_FTSE", "fmt": "idx"},
         {"symbol": "^GDAXI", "name": "德国DAX", "sina": "b_DAX", "fmt": "idx"},
+        {"symbol": "^FCHI", "name": "法国CAC40", "sina": "b_CAC", "fmt": "idx"},
+        {"symbol": "^DJI", "name": "道琼斯", "sina": "int_dji", "fmt": "idx"},
+        {"symbol": "^GSPC", "name": "标普500", "sina": "b_SPX", "fmt": "idx"},
+        {"symbol": "^NDX", "name": "纳斯达克100", "sina": "b_NDX", "fmt": "idx"},
     ],
     "hk_stocks": [
         {"symbol": "1810.HK", "name": "小米集团", "sina": "hk01810", "fmt": "hk"},

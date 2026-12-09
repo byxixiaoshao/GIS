@@ -52,6 +52,10 @@ FRED_IDS = {
     "DGS10": ("DGS10", "美国10年期国债收益率", "%"),
     "CPIAUCSL": ("CPI_IDX_US", "美国CPI指数(季调)", "index"),
     "PCEPILFE": ("PCE_IDX_US", "美国核心PCE指数(季调)", "index"),
+    # 多国 CPI 同比（OECD 口径，FRED 提供，无需 key；境内可达）
+    "CPALTT01GBM659N": ("GB_CPI_YOY", "英国CPI同比(FRED)", "%"),
+    "CPALTT01DEM659N": ("DE_CPI_YOY", "德国CPI同比(FRED)", "%"),
+    "CPALTT01FRM659N": ("FR_CPI_YOY", "法国CPI同比(FRED)", "%"),
 }
 # 月度指数序列额外计算同比：index series_id -> (yoy series_id, 名称)
 FRED_YOY = {
@@ -73,6 +77,9 @@ SNAPSHOT_IDS = {
     "VIX": ("VIX恐慌指数", "点", "US"),
     "CPI_YOY_US": ("美国CPI同比", "%", "US"),
     "PCE_YOY_US": ("美国核心PCE同比", "%", "US"),
+    "GB_CPI_YOY": ("英国CPI同比", "%", "GB"),
+    "DE_CPI_YOY": ("德国CPI同比", "%", "DE"),
+    "FR_CPI_YOY": ("法国CPI同比", "%", "FR"),
     "CN_CPI_YOY": ("中国CPI同比", "%", "CN"),
     "CN_PPI_YOY": ("中国PPI同比", "%", "CN"),
     "CN_PMI_MFG": ("中国制造业PMI", "点", "CN"),

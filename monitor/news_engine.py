@@ -60,6 +60,9 @@ TERMS = [
     # 地缘 / 风险
     "geopolitical", "war", "conflict", "invasion", "sanctions", "tariff",
     "crisis", "escalation", "tension", "iran", "russia", "ukraine", "taiwan",
+    # 英德法俄（国家财经）
+    "uk", "britain", "london", "germany", "berlin", "bundesbank", "france",
+    "paris", "moscow", "英国", "德国", "法国", "俄罗斯", "俄乌", "欧洲央行",
     "china", "opec", "oil price", "crude",
     # 市场通用
     "gold", "xau", "stock", "nasdaq", "dow", "s&p", "equit", "market", "shares",
@@ -119,6 +122,7 @@ def _news_feeds():
 FEEDS = [
     {"kind": "sina724", "name": "新浪财经 7x24", "max": 50},
     {"kind": "wscn", "name": "华尔街见闻 快讯", "max": 40},
+    {"kind": "sina_global", "name": "新浪全球财经", "max": 40},
 ] + _news_feeds()
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/122.0 Safari/537.36")
@@ -225,6 +229,29 @@ def _sina724_items(limit):
     return items
 
 
+def _sina_global_items(limit):
+    """新浪全球财经滚动（国际/全球新闻，含英法德俄相关事件的中文报道）。"""
+    r = creq.get("https://feed.mix.sina.com.cn/api/roll/get",
+                 params={"pageid": 153, "lid": 2516, "num": max(20, limit)},
+                 headers={"User-Agent": UA, "Referer": "https://finance.sina.com.cn/"},
+                 impersonate="chrome", timeout=FEED_TIMEOUT)
+    items = []
+    for it in (r.json().get("result") or {}).get("data") or []:
+        title = re.sub(r"\s+", " ", (it.get("title") or "").strip())
+        if not title:
+            continue
+        ts = it.get("ctime") or ""
+        try:
+            pub = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(ts)))
+        except (ValueError, TypeError):
+            pub = str(ts)
+        items.append({"title": title[:120], "url": (it.get("url") or "").strip(),
+                      "source": "新浪全球财经", "published": pub})
+        if len(items) >= limit:
+            break
+    return items
+
+
 def _sina724_page(page, page_size=100):
     """新浪 7x24 单页快讯（翻页用）。返回 [{title,url,source,published}, ...]。"""
     r = creq.get(str(apiconfig.get("news", "base_url", "https://zhibo.sina.com.cn/api/zhibo/feed")),
@@ -324,6 +351,7 @@ def fetch_feeds():
         try:
             raw = (_sina724_items(limit) if kind == "sina724"
                    else _wscn_items(limit) if kind == "wscn"
+                   else _sina_global_items(limit) if kind == "sina_global"
                    else _rss_items(spec["url"], limit))
             # A 软过滤：保留全部条目，仅打 kw_hit 标记（不再因词表未命中而丢弃）
             for it in raw:

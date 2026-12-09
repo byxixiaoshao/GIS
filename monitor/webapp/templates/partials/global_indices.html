@@ -1,0 +1,18 @@
+{# 股票页：全球指数卡片（恒生/日经/富时/DAX/CAC40/道指/标普/纳指100） #}
+{% if available %}
+<div class="cards">
+  {% for it in gidx %}
+  <div class="card card--{{ 'up' if (it.chg or 0) > 0 else ('down' if (it.chg or 0) < 0 else 'flat') }}">
+    <div class="card-name">{{ it.name }}</div>
+    <div class="card-price">{{ '{:,.2f}'.format(it.price) if it.price is not none else '—' }}</div>
+    <div class="card-foot">{{ chg_pill(it.chg) | safe }}</div>
+    <div class="card-sub">{{ it.sub }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  全球指数暂不可用（外部源未返回）
+</div>
+{% endif %}
