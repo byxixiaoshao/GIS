@@ -1,0 +1,64 @@
+{# 首页实时片段：核心价格卡片 + 统计条 + 核心走势 + 高影响事件（每 30s 局部刷新） #}
+
+{% macro quote(it, name, prefix='') %}
+<div class="card card--{{ 'up' if (it.chg or 0) > 0 else ('down' if (it.chg or 0) < 0 else 'flat') }}">
+  <div class="card-top">
+    <div class="card-name">{{ name }}</div>
+    {{ sparkline(it.history or []) | safe }}
+  </div>
+  <div class="card-price">{{ prefix }}{{ '{:,.2f}'.format(it.price) if it.price is not none else '—' }}</div>
+  <div class="card-foot">{{ chg_pill(it.chg) | safe }}</div>
+  <div class="card-sub">
+    {% if it.ma5 %}MA5 {{ prefix }}{{ '{:,.2f}'.format(it.ma5) }} · {{ it.trend or '—' }} · {% endif %}{{ it.source or '—' }}
+  </div>
+</div>
+{% endmacro %}
+
+<div class="cards">
+  {{ quote(gold, '黄金 · GC=F 期货 / 现货', '$') }}
+  {{ quote(sp, '标普500 · S&P 500') }}
+</div>
+
+<div class="sec"><h2>今日速览</h2><span class="sec-note">近 24 小时</span></div>
+<div class="stats">
+  <div class="stat"><div class="stat-val">{{ tot }}</div><div class="stat-label">新闻条数</div></div>
+  <div class="stat"><div class="stat-val">{{ src_cnt }}</div><div class="stat-label">新闻来源</div></div>
+  <div class="stat"><div class="stat-val {{ tone_cls }}">{{ '%+.3f' | format(avg_tone) }}</div><div class="stat-label">累计情绪</div></div>
+  <div class="stat"><div class="stat-val sm {{ tone_cls }}">{{ tone_label }}</div><div class="stat-label">情绪解读</div></div>
+</div>
+
+<div class="sec"><h2>核心走势</h2><span class="sec-note">近 60 个交易日收盘价</span></div>
+{% if chart_json %}
+<div class="chart" data-chart='{{ chart_json | tojson }}'>
+  <div class="chart-canvas"></div>
+</div>
+<p class="note">悬停或轻触查看数值</p>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  暂无走势数据
+</div>
+{% endif %}
+
+<div class="sec"><h2>高影响事件</h2><span class="sec-note">LLM 每小时归纳</span></div>
+{% if events %}
+  {% for core, assets, direction, mag, reasoning, ts in events %}
+  {% set dir_cls = 'ev--bull' if 'bull' in (direction or '') else ('ev--bear' if 'bear' in (direction or '') else 'ev--neutral') %}
+  <article class="ev {{ dir_cls }}">
+    <div class="ev-head">
+      <span class="ev-core">{{ core }}</span>
+      <span class="pill pill--{{ 'up' if 'bull' in (direction or '') else ('down' if 'bear' in (direction or '') else '') }}">{{ '利多' if 'bull' in (direction or '') else ('利空' if 'bear' in (direction or '') else '中性') }}</span>
+      <span class="pill pill--num">影响度 {{ mag }}</span>
+    </div>
+    <div class="ev-meta">影响资产：{{ assets_text(assets) }} · {{ (ts or '')[:19] }}</div>
+    <div class="ev-reason">{{ reasoning }}</div>
+  </article>
+  {% endfor %}
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  暂无高影响事件
+</div>
+{% endif %}
+
+<p class="note">最后刷新：{{ now }} · 数据每 30 秒局部更新</p>

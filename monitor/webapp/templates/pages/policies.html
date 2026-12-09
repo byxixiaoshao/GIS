@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block page_sub %}
+<p class="page-sub">全球官方宏观政策 · 来源：美联储 / 欧洲央行 / 日本央行 / 欧委会 / 中国人民银行 / 财政部官网</p>
+{% endblock %}
+{% block content %}
+<div class="filters"
+     hx-get="/partials/policies-table"
+     hx-target="#policies-table"
+     hx-trigger="change from:(.toolbar select), keyup delay:400ms from:(.search-row input[type=search]), submit"
+     hx-include="this">
+  <div class="search-row">
+    <input class="input" type="search" name="kw" placeholder="搜索政策关键词（如 美联储 / 关税 / 降息）" aria-label="搜索政策">
+  </div>
+  <div class="toolbar">
+    <select class="select" name="source" aria-label="来源">
+      {% for s in sources %}<option value="{{ s }}">{{ '全部来源' if s == '全部' else s }}</option>{% endfor %}
+    </select>
+    <select class="select" name="region" aria-label="地区">
+      <option value="全部">全部地区</option>
+      <option value="CN">中国</option>
+      <option value="US">美国</option>
+      <option value="EU">欧盟</option>
+      <option value="UK">英国</option>
+      <option value="JP">日本</option>
+      <option value="KR">韩国</option>
+      <option value="HK">香港</option>
+      <option value="ME">中东</option>
+    </select>
+  </div>
+</div>
+
+<div id="policies-table" hx-get="/partials/policies-table" hx-trigger="load" hx-swap="innerHTML">
+  <div class="loading">加载中…</div>
+</div>
+{% endblock %}

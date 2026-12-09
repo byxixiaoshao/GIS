@@ -1,0 +1,59 @@
+{# Tab 2：市场广度（涨跌家数）+ 新闻情绪 + 近期新闻样本（每 60s 刷新） #}
+
+<div class="sec"><h2>市场广度 · 涨跌家数</h2></div>
+{% set total = breadth.total or 0 %}
+{% set adv = breadth.advancers or 0 %}
+{% set dec = breadth.decliners or 0 %}
+{% set flat = breadth.flat or 0 %}
+{% set adv_pct = (adv / total * 100) | round(1) if total else 0 %}
+<div class="stats">
+  <div class="stat"><div class="stat-val up">{{ adv }}</div><div class="stat-label">上涨</div></div>
+  <div class="stat"><div class="stat-val down">{{ dec }}</div><div class="stat-label">下跌</div></div>
+  <div class="stat"><div class="stat-val">{{ flat }}</div><div class="stat-label">平盘</div></div>
+  <div class="stat"><div class="stat-val">{{ total }}</div><div class="stat-label">覆盖标的</div></div>
+</div>
+<div class="gauge" role="img" aria-label="上涨占比 {{ adv_pct }}%"><div class="gauge-fill" style="width: {{ adv_pct }}%"></div></div>
+<p class="note">上涨占比 {{ adv_pct }}% · 覆盖 {{ breadth.by_market | length }} 个市场（A股 / 美股）· 基于 stock_engine 快照</p>
+
+{% if breadth.by_market %}
+<div class="cards">
+  {% for mkt, st in breadth.by_market.items() %}
+  <div class="card card--{{ 'up' if st.advancers > st.decliners else ('down' if st.decliners > st.advancers else 'flat') }}">
+    <div class="card-name">{{ mkt }}</div>
+    <div class="card-price"><span class="up">{{ st.advancers }}</span> / <span class="down">{{ st.decliners }}</span></div>
+    <div class="card-sub">共 {{ st.total }} 只 · 涨 {{ st.advancers }} 跌 {{ st.decliners }} 平 {{ st.flat }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+<div class="sec"><h2>新闻情绪</h2></div>
+<div class="stats">
+  <div class="stat"><div class="stat-val sm {{ tone_cls }}">{{ tone_label }}</div><div class="stat-label">整体情绪（{{ '{:+.3f}'.format(avg_tone) }}）</div></div>
+  <div class="stat"><div class="stat-val">{{ tot }}</div><div class="stat-label">新闻样本</div></div>
+  <div class="stat"><div class="stat-val">{{ src_cnt }}</div><div class="stat-label">来源数</div></div>
+</div>
+<p class="note">情绪均值口径同首页：&gt; +0.05 偏利多，&lt; -0.05 偏利空，其间为中性 · 无情绪标注的条目不计入均值</p>
+
+<div class="sec"><h2>近期新闻样本</h2></div>
+{% if news_sample %}
+<div class="tw tw--cards">
+  <table class="dt dt--text">
+    <thead><tr><th>标题</th><th>来源</th><th>时间</th></tr></thead>
+    <tbody>
+      {% for n in news_sample %}
+      <tr>
+        <td class="wrap cell-main" data-label="标题">{{ n[0] }}</td>
+        <td data-label="来源">{{ n[2] }}</td>
+        <td class="dim" data-label="时间">{{ (n[3] or '')[:16] }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  暂无新闻样本
+</div>
+{% endif %}

@@ -1,0 +1,101 @@
+{# 服务端性能监控主块（每 5s 局部刷新，纯本地采集） #}
+{% set f = m.fetcher or {} %}
+{% set sys = m.system or {} %}
+{% set procs = m.processes or [] %}
+{% set db = m.db or {} %}
+
+{# ---- 标的详情抓取速度 ---- #}
+<div class="sec"><h2>标的详情抓取</h2><span class="sec-note">detail_fetcher 后台全量抓取</span></div>
+{% if f.get('total') %}
+<div class="cards">
+  <div class="card">
+    <div class="card-name">队列剩余</div>
+    <div class="card-price">{{ f.get('queue', 0) }}</div>
+    <div class="card-foot">共 {{ f.get('total', 0) }} 只 · 已完成 {{ f.get('done', 0) }}</div>
+  </div>
+  <div class="card">
+    <div class="card-name">进度</div>
+    <div class="card-price">{{ '%.1f' | format(f.get('progress_pct', 0)) }}%</div>
+    <div class="card-foot">增量：已有足够日K 跳过</div>
+  </div>
+  <div class="card">
+    <div class="card-name">抓取速度</div>
+    <div class="card-price">{{ '%.1f' | format(f.get('rate_ps', 0)) }} 只/秒</div>
+    <div class="card-foot">{{ '%.1f' | format(f.get('rate_pm', 0)) }} 只/分钟</div>
+  </div>
+  <div class="card">
+    <div class="card-name">平均耗时</div>
+    <div class="card-price">{{ '%.2f' | format(f.get('avg_s', 0)) }} 秒/只</div>
+    <div class="card-foot">成功 {{ f.get('ok', 0) }} · 失败 {{ f.get('fail', 0) }} · 已写 {{ f.get('bars', 0) }} 根</div>
+  </div>
+</div>
+{% else %}
+<div class="empty">抓取器未运行（DETAIL_BG=0 或未启动）</div>
+{% endif %}
+
+{# ---- 数据库写入速度 ---- #}
+<div class="sec"><h2>数据库写入速度</h2><span class="sec-note">两次采样间表行数增量</span></div>
+<div class="tw tw--cards">
+  <table class="dt dt--text">
+    <thead><tr><th>表</th><th class="r">当前行数</th><th class="r">写入速度</th></tr></thead>
+    <tbody>
+      {% for tbl, label in [('stock_daily','stock_daily (日K)'), ('stock_latest','stock_latest (行情)'), ('news','news (新闻)'), ('macro_series','macro_series (宏观时序)')] %}
+      {% set d = db.get(tbl) or {} %}
+      <tr>
+        <td class="cell-main">{{ label }}</td>
+        <td class="r">{{ '{:,}'.format(d.get('count')) if d.get('count') is not none else '—' }}</td>
+        <td class="r">{{ '%.1f' | format(d.get('rate', 0)) }} 条/秒</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{# ---- 系统资源 ---- #}
+<div class="sec"><h2>系统资源</h2><span class="sec-note">psutil（容器内 /proc 受限，CPU 用 loadavg 归一化）</span></div>
+{% if sys.get('available') %}
+<div class="cards">
+  <div class="card">
+    <div class="card-name">CPU 负载</div>
+    <div class="card-price">{{ sys.get('loadavg', 0) }}</div>
+    <div class="card-foot">{{ sys.get('cpu_count', 0) }} 核 · 归一化 {{ sys.get('cpu_norm', 0) }}</div>
+  </div>
+  <div class="card">
+    <div class="card-name">内存</div>
+    <div class="card-price">{{ '%.1f' | format(sys.get('mem_percent', 0)) }}%</div>
+    <div class="card-foot">{{ sys.get('mem_used_gb', 0) }} / {{ sys.get('mem_total_gb', 0) }} GB</div>
+  </div>
+  <div class="card">
+    <div class="card-name">磁盘</div>
+    <div class="card-price">{{ '%.1f' | format(sys.get('disk_percent', 0)) }}%</div>
+    <div class="card-foot">{{ sys.get('disk_used_gb', 0) }} / {{ sys.get('disk_total_gb', 0) }} GB</div>
+  </div>
+</div>
+{% else %}
+<div class="empty">psutil 不可用或采集失败：{{ sys.get('error', '') }}</div>
+{% endif %}
+
+{# ---- 守护进程 ---- #}
+<div class="sec"><h2>守护进程</h2><span class="sec-note">各引擎内存占用（CPU 百分比容器内常为 0）</span></div>
+{% if procs %}
+<div class="tw tw--cards">
+  <table class="dt dt--text">
+    <thead><tr><th>进程</th><th class="r">PID</th><th class="r">内存</th></tr></thead>
+    <tbody>
+      {% for p in procs %}
+      <tr>
+        <td class="cell-main">{{ p.label }}</td>
+        <td class="r">{{ p.pid }}</td>
+        <td class="r">{{ '%.1f' | format(p.mem_mb) }} MB</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="empty">未发现守护进程（psutil 不可用或进程未运行）</div>
+{% endif %}
+
+{% if m.fetcher.get('last_symbol') %}
+<p class="note">最近处理：{{ m.fetcher.get('last_symbol') }} · {{ m.fetcher.get('last_time') }}</p>
+{% endif %}

@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block page_sub %}
+<p class="page-sub">MACD(12,26,9) / RSI(14) / 5 与 20 日均线 · 点击任意行查看标的详情 · 仅作研究参考</p>
+{% endblock %}
+{% block content %}
+<div class="filters"
+     hx-get="/partials/stocks-table"
+     hx-target="#stocks-table"
+     hx-trigger="change from:(.toolbar select), keyup delay:400ms from:(.search-row input[type=search]), submit"
+     hx-include="this">
+  <div class="search-row">
+    <input class="input" type="search" name="kw" placeholder="搜索代码/名称…" aria-label="搜索">
+  </div>
+  <div class="toolbar">
+    <select class="select" name="market" aria-label="市场">
+      {% for m in markets %}<option value="{{ m }}" {{ 'selected' if m == '全部' else '' }}>{{ m }}</option>{% endfor %}
+    </select>
+    <select class="select" name="sort" aria-label="排序">
+      {% for s in sort_opts %}<option value="{{ s }}">{{ s }}</option>{% endfor %}
+    </select>
+    <select class="select" name="tech" aria-label="技术形态">
+      {% for t in tech_opts %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
+    </select>
+  </div>
+</div>
+
+<div id="stocks-table" hx-get="/partials/stocks-table" hx-trigger="load" hx-swap="innerHTML">
+  <div class="loading">加载中…</div>
+</div>
+{% endblock %}

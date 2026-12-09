@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block page_sub %}
+<p class="page-sub">事件由 LLM 每小时从最新新闻中归纳 · 可按方向、影响度、影响区间与相关性筛选 · 仅作研究参考</p>
+{% endblock %}
+{% block content %}
+<div class="filters"
+     hx-get="/partials/events-list"
+     hx-target="#events-list"
+     hx-trigger="change from:(.toolbar select), keyup delay:350ms from:(.search-row input), submit"
+     hx-include="this">
+  <div class="search-row">
+    <input class="input" type="search" name="kw" placeholder="关键词（影响资产 / 核心事件）" aria-label="关键词">
+  </div>
+  <div class="toolbar">
+    <select class="select" name="direction" aria-label="方向">
+      {% for d in dirs %}<option value="{{ d }}">{{ {'全部':'全部方向','bull':'利多','bear':'利空','中性':'中性'}.get(d, d) }}</option>{% endfor %}
+    </select>
+    <select class="select" name="min_mag" aria-label="最低影响度">
+      <option value="5">影响度 ≥5</option>
+      <option value="6">影响度 ≥6</option>
+      <option value="7">影响度 ≥7</option>
+      <option value="8">影响度 ≥8</option>
+      <option value="9">影响度 ≥9</option>
+    </select>
+    <select class="select" name="horizon" aria-label="影响区间">
+      {% for val, label in horizons %}<option value="{{ val }}">{{ label }}</option>{% endfor %}
+    </select>
+    <select class="select" name="relevance" aria-label="相关性">
+      <option value="0">相关性 全部</option>
+      <option value="4">相关性 ≥高(4)</option>
+      <option value="3">相关性 ≥中(3)</option>
+    </select>
+    <select class="select" name="sort" aria-label="排序">
+      <option value="最新">最新</option>
+      <option value="影响度高→低">影响度高→低</option>
+      <option value="相关性高→低">相关性高→低</option>
+      <option value="区间短→长">区间短→长</option>
+      <option value="可信度高→低">可信度高→低</option>
+    </select>
+  </div>
+</div>
+
+<div id="events-list" hx-get="/partials/events-list" hx-trigger="load" hx-swap="innerHTML">
+  <div class="loading">加载中…</div>
+</div>
+{% endblock %}

@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block page_sub %}
+<p class="page-sub">黄金 / 标普500 真实日期轴走势 · 勾选标的即时切换 · 支持区间快选与缩放</p>
+{% endblock %}
+{% block content %}
+<form class="toolbar"
+      hx-get="/partials/trends-chart"
+      hx-target="#trends-chart"
+      hx-trigger="change from:input[type=checkbox]"
+      hx-include="closest form">
+  {% for n in names %}
+  <label class="chip">
+    <input type="checkbox" name="sel" value="{{ n }}" {{ 'checked' if n in selected else '' }}>
+    <span class="chip-dot"></span>
+    <span class="chip-text">{{ n }}</span>
+  </label>
+  {% endfor %}
+</form>
+
+<div id="trends-chart"
+     hx-get="/partials/trends-chart?{% for n in selected %}sel={{ n | urlencode }}{% if not loop.last %}&{% endif %}{% endfor %}"
+     hx-trigger="load"
+     hx-swap="innerHTML">
+  <div class="loading">加载中…</div>
+</div>
+{% endblock %}

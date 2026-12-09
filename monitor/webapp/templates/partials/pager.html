@@ -1,0 +1,26 @@
+{# 通用分页控件（htmx 局部翻页）。
+   调用方 with 传入：base(局部路由)、extra(额外查询参数 dict)、target(hx-target)、
+   page(当前页)、pages(总页数)、total(总条数)、page_window(页码窗口,路由注入)。 #}
+{% if pages > 1 %}
+<form class="pg"
+      hx-get="{{ base }}"
+      hx-target="{{ target }}"
+      hx-swap="innerHTML"
+      hx-include="closest form">
+  {% for k, v in (extra or {}).items() %}{% if v is not none %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endif %}{% endfor %}
+  {% if page > 1 %}<button type="submit" name="page" value="{{ page - 1 }}" aria-label="上一页">上一页</button>{% endif %}
+  {% for p in page_window %}
+    {% if p is none %}
+      <button type="button" disabled aria-hidden="true">…</button>
+    {% elif p == page %}
+      <button type="button" class="active" disabled aria-current="page">{{ p }}</button>
+    {% else %}
+      <button type="submit" name="page" value="{{ p }}">{{ p }}</button>
+    {% endif %}
+  {% endfor %}
+  {% if page < pages %}<button type="submit" name="page" value="{{ page + 1 }}" aria-label="下一页">下一页</button>{% endif %}
+  <span class="pg-info">共 {{ total }} 条 · 第 {{ page }}/{{ pages }} 页</span>
+</form>
+{% else %}
+<div class="pg"><span class="pg-info">共 {{ total }} 条</span></div>
+{% endif %}

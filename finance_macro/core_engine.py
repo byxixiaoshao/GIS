@@ -1,0 +1,1193 @@
+#!/usr/bin/env python3
+"""core_engine.py — 统一数据层：各域（新闻/股市/黄金/基金/政策）独立查询参数 + 抓取。
+
+设计原则：
+  - 数据层只做**客观抓取**，不做任何推测或评价；解读交给 sub_agents 的
+    AI 层（默认关闭，由 --ai-summary 显式开启）。
+  - 每个域有独立的查询参数（DEFAULT_QUERIES），可被 CLI 覆盖。
+  - 每个源失败仅记录并跳过，不影响其他源。
+
+政策源说明（本容器实测）：
+  官方平台（用户要求：政策只来自官方，剔除新闻聚合源）：
+    海外：美联储 press_monetary、ECB press、BOJ whatsnew、欧委会 Presscorner RSS 均可直连。
+        路透社(经 Google News)、半岛电视台、RSSHub-中国政府网 在本网络被墙(超时)；
+        美联储 press_all / BOJ press 为 404，已改用同站可达源。
+    国内：央行新闻发布/公开市场操作、财政部政策发布官网为服务端渲染 HTML，
+        实测可直连解析（<a href=.../YYYYMMDD/index.html title=...>），故直接用官方源；
+        央行官网此前误判为 JS 壳不可直连，实际可达（见 _govcn_items）。
+        发改委(54B 限流/空)、金监局(Angular 模板)、中国政府网政策库(403/JS) 不可直连，
+        暂不接入。
+
+"""
+import datetime
+import json
+import logging
+import os
+import re
+import sqlite3
+import threading
+
+import feedparser
+from curl_cffi import requests as creq
+
+log = logging.getLogger("core_engine")
+
+# 本模块位于工作区根下一级子目录 finance_macro/，data/ 仍在工作区根
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+NEWS_DB = os.path.join(ROOT, "data", "news.db")
+
+# 源健康登记（monitor/source_health.py）。core_engine 在 finance_macro/ 下，
+# monitor/ 未必在 sys.path，故按路径惰性加载；登记为尽力而为，失败不影响抓取。
+def _record_health(source, ok, reason=""):
+    try:
+        import importlib.util as _ilu
+        _p = os.path.join(ROOT, "monitor", "source_health.py")
+        if not os.path.exists(_p):
+            return
+        _spec = _ilu.spec_from_file_location("_source_health", _p)
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        _mod.record(source, ok, reason)
+    except Exception:
+        pass
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/122.0 Safari/537.36")
+HDR = {"User-Agent": UA, "Referer": "https://finance.sina.com.cn/"}
+TIMEOUT = 20
+
+
+def _cfg_get(source, field, default=""):
+    """读 api.yml [source].field（惰性加载 monitor/apiconfig.py）。
+
+    core_engine 在 finance_macro/ 下，monitor/ 未必在 sys.path，按路径加载。
+    api.yml 缺失/字段空时回落默认；仅用于源 URL 等可配置项。
+    """
+    try:
+        import importlib.util as _ilu
+        _p = os.path.join(ROOT, "monitor", "apiconfig.py")
+        if not os.path.exists(_p):
+            return default
+        _spec = _ilu.spec_from_file_location("_apiconfig", _p)
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        return _mod.get(source, field, default)
+    except Exception:
+        return default
+
+
+def _cfg_feeds(source, field):
+    """读 api.yml [source].field 为 list[dict]（源清单覆盖）；非 list 返回 None。"""
+    try:
+        import importlib.util as _ilu
+        _p = os.path.join(ROOT, "monitor", "apiconfig.py")
+        if not os.path.exists(_p):
+            return None
+        _spec = _ilu.spec_from_file_location("_apiconfig", _p)
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        cfg = _mod._load().get(source)
+        v = cfg.get(field) if isinstance(cfg, dict) else None
+        return v if isinstance(v, list) else None
+    except Exception:
+        return None
+
+# ---------------- 各域默认查询参数 ----------------
+
+DEFAULT_QUERIES = {
+    # 新闻：关键词 + 单源上限（空格分隔多词，任一命中即可；不要用 OR——
+    # 旧写法按分隔符切词后会产生字面量 "or" 词，导致含 or 的标题全放行）
+    "news": {
+        "keywords": ("gold Fed inflation Nvidia Powell tariff war China"),
+        "max_per_source": 8,
+    },
+    # 股市：美股 + A股代码（美股用新浪 gb_，A股用新浪 sh/sz）
+    "stock": {
+        "us": ["nvda", "aapl", "msft", "tsla", "amzn", "googl", "meta", "amd"],
+        "cn": ["sh600519", "sz300750", "sh601318"],
+    },
+    # 黄金：现货 + 国内黄金ETF 代理
+    "gold": {"spot_symbol": "XAU", "etf": "sh518880"},
+    # 基金：ETF(场内) + 场外代码
+    "fund": {
+        "etf": ["sh510300", "sh513100", "sh518880"],
+        "offsite": ["000001", "110011", "161725"],
+    },
+    # 政策：关键词 + 回溯小时数 + 单源上限
+    "policy": {
+        "keywords_en": ["rate", "tax", "tariff", "stimulus", "regulation",
+                        "ban", "subsidy", "hike", "cut", "inflation", "policy",
+                        "statement", "decision", "fomc", "fiscal", "monetary",
+                        "trade", "sanction", "guidance", "powell"],
+        "keywords_cn": ["降准", "降息", "加息", "利率", "LPR", "关税", "税率",
+                        "补贴", "监管", "禁令", "刺激", "国务院", "央行",
+                        "证监会", "货币政策", "财政", "准备金", "公开市场",
+                        "政策", "发改委", "财政部"],
+        "hours": 24,
+        "max_per_source": 12,
+    },
+}
+
+# 场外基金 code→name 映射：东财 lsjz 净值接口不返回 name，故本地维护。
+FUND_NAMES = {
+    "000001": "华夏成长混合",
+    "110011": "易方达优质精选",
+    "161725": "招商中证白酒",
+}
+
+# 地域自动打标关键词（入库时按标题/摘要内容推断，不写死 US/CN）。
+# region 采用全球监控网络地域码：US/CN/EU/JP/HK/ME(MiddleEast)/OT。
+# 顺序即优先级：HK/ME 等易被大区掩盖的先判，JP/EU 在 CN 之前——
+# 「欧洲央行/日本央行」含「央行」子串，若 CN 先判会被误标中国。
+REGION_KEYWORDS = {
+    "HK": ["香港", "港股", "恒生", "港交所", "hong kong", "hang seng", "hkex"],
+    "KR": ["韩国", "韩元", "首尔", "韩国央行", "bank of korea", "korea", "korean",
+           "seoul"],
+    "UK": ["英国", "英格兰", "英国央行", "英格兰银行", "bank of england", "britain",
+           "london", "british", "sterling", "英镑", "uk "],
+    "ME": ["以色列", "加沙", "哈马斯", "伊朗", "中东", "沙特", "迪拜", "黎巴嫩",
+           "耶路撒冷", "巴勒斯坦", "海湾", "真主党", "israel", "gaza", "hamas",
+           "iran", "tehran", "middle east", "saudi", "riyadh", "dubai", "uae",
+           "hezbollah", "lebanon", "jerusalem", "tel aviv", "palestin",
+           "persian gulf", "opec"],
+    "JP": ["日本", "日经", "日元", "日本央行", "植田", "东京", "boj", "bank of japan",
+           "japan", "japanese", "tokyo", "yen", "ueda"],
+    "EU": ["欧洲央行", "欧央行", "ecb", "拉加德", "lagarde", "欧元", "欧元区", "德国",
+           "法国", "富时", "dax", "europe", "european", "euro ",
+           "germany", "german", "france", "french",
+           "frankfurt", "paris", "bundestag", "brussels"],
+    "US": ["美联储", "fomc", "鲍威尔", "powell", "美股", "纳斯达克", "道琼斯", "标普",
+           "美国", "华尔街", "白宫", "财政部", "united states", "u.s.", "us ",
+           "washington", "federal reserve", "fed ", "wall street", "congress"],
+    "CN": ["中国", "央行", "国务院", "证监会", "人民币", "沪深", "a股", "上证", "深圳",
+           "北京", "lpr", "mlf", "上海", "china", "chinese", "beijing", "shanghai",
+           "yuan", "renminbi", "pboc"],
+}
+
+
+def detect_region(title, summary=""):
+    """按标题/摘要内容推断地域标签，返回 US/CN/EU/JP/HK/ME/OT 之一。
+
+    纯确定性关键词命中（英文词边界、中文子串），无 LLM、不伪造；
+    无命中归 OT。供新闻与政策入库时统一打 region 标。
+    """
+    text = ("%s %s" % (title or "", summary or "")).lower()
+    for region, kws in REGION_KEYWORDS.items():
+        for kw in kws:
+            k = kw.lower()
+            if not k.strip():
+                continue
+            if k.isascii():
+                if re.search(r"\b%s\b" % re.escape(k.strip()), text):
+                    return region
+            elif k in text:
+                return region
+    return "OT"
+
+
+# 政策源（本容器实测可达；region 由 detect_region 按内容打标，home 为同站兜底地域）
+POLICY_SOURCES = [
+    # === 官方政策源（用户要求：政策只来自官方平台，剔除新闻聚合源）===
+    # 海外央行/官方 RSS（直连可达）
+    {"kind": "rss", "name": "美联储-货币政策新闻", "home": "US",
+     "url": "https://www.federalreserve.gov/feeds/press_monetary.xml"},
+    # 美联储全部新闻（FOMC 决议/会议纪要/监管发布），US 官方全量入口
+    {"kind": "rss", "name": "美联储-全部新闻", "home": "US",
+     "url": "https://www.federalreserve.gov/feeds/press_all.xml"},
+    # 美国财政部官方公告（新闻页按年分片 JSON，非 RSS；制裁/关税/部长讲话）
+    {"kind": "us_treasury", "name": "美国财政部-公告", "home": "US"},
+    {"kind": "rss", "name": "欧洲央行-新闻发布", "home": "EU",
+     "url": "https://www.ecb.europa.eu/rss/press.html"},
+    {"kind": "rss", "name": "日本央行-动态", "home": "JP",
+     "url": "https://www.boj.or.jp/en/rss/whatsnew.xml"},
+    {"kind": "rss", "name": "欧委会-Presscorner", "home": "EU",
+     "url": "https://ec.europa.eu/commission/presscorner/api/rss?lang=en"},
+    # 国内部委官网（服务端渲染 HTML，本容器实测可直连）
+    {"kind": "govcn", "name": "央行-新闻发布", "home": "CN",
+     "url": "http://www.pbc.gov.cn/goutongjiaoliu/113456/113469/index.html",
+     "referer": "http://www.pbc.gov.cn/"},
+    {"kind": "govcn", "name": "央行-公开市场操作", "home": "CN",
+     "url": "http://www.pbc.gov.cn/zhengcehuobisi/125207/125213/125431/125475/index.html",
+     "referer": "http://www.pbc.gov.cn/"},
+    {"kind": "govcn", "name": "财政部-政策发布", "home": "CN",
+     "url": "https://www.mof.gov.cn/zhengwuxinxi/zhengcefabu/",
+     "referer": "https://www.mof.gov.cn/"},
+]
+
+# 海外新闻 RSS（全球/中东/欧洲覆盖；本容器实测可达）。
+# 路透社(经 Google News)、半岛电视台、BBC、卫报在本网络被墙，已用 RT/JPost/NPR 替代。
+GLOBAL_NEWS_FEEDS = [
+    {"kind": "rss", "name": "CNBC-World",
+     "url": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100727362"},
+    {"kind": "rss", "name": "RT-World", "url": "https://www.rt.com/rss/news/"},
+    {"kind": "rss", "name": "JerusalemPost", "url": "https://www.jpost.com/rss/rssfeedsfrontpage.aspx"},
+    {"kind": "rss", "name": "NPR-World", "url": "https://feeds.npr.org/1004/rss.xml"},
+    {"kind": "rss", "name": "Xinhua-China", "url": "https://www.news.cn/english/rss/chinarss.xml"},
+]
+
+
+def _apply_feeds_override(base_list, source, field):
+    """用 api.yml [source].field（list[dict]，按 name 匹配 url）覆盖内置源清单 url。
+
+    返回覆盖后的清单；api.yml 未配置或字段非 list 时原样返回。覆盖项按 name
+    匹配，仅改 url，保留 kind/home 等内置字段，避免为每个源重复写全量结构。
+    """
+    overrides = _cfg_feeds(source, field)
+    if not overrides:
+        return base_list
+    by_name = {o.get("name"): o.get("url") for o in overrides if isinstance(o, dict)}
+    out = []
+    for spec in base_list:
+        s = dict(spec)
+        if s.get("name") in by_name and by_name[s["name"]]:
+            s["url"] = by_name[s["name"]]
+        out.append(s)
+    return out
+
+
+POLICY_SOURCES = _apply_feeds_override(POLICY_SOURCES, "news", "policy_feeds")
+GLOBAL_NEWS_FEEDS = _apply_feeds_override(GLOBAL_NEWS_FEEDS, "news", "global_feeds")
+
+
+# ================= 新闻域 =================
+
+def fetch_news(keywords=None, max_per_source=8):
+    """客观抓取财经新闻标题，返回 [{title,url,source,published}]。"""
+    keywords = keywords or DEFAULT_QUERIES["news"]["keywords"]
+    max_per_source = max_per_source or DEFAULT_QUERIES["news"]["max_per_source"]
+    # 切词后剔除 "or"/"and" 等逻辑词：外部传入 "a OR b" 语法时防字面量匹配
+    terms = [t.strip().lower() for t in re.split(r"[ ,|]+", str(keywords)) if t.strip()]
+    terms = [t for t in terms if t not in ("or", "and", "not")]
+    feeds = [
+        ("rss", "CNBC Economy", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664"),
+        ("rss", "CNBC Markets", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114"),
+        ("rss", "MarketWatch", "https://feeds.marketwatch.com/marketwatch/marketpulse/"),
+        ("rss", "FXStreet", "https://www.fxstreet.com/rss/news"),
+        ("sina724", "新浪财经7x24", None),
+    ]
+    items = []
+    for kind, name, url in feeds:
+        try:
+            raw = (_sina724_items(max_per_source) if kind == "sina724"
+                   else _rss_items(url, max_per_source))
+            kept = [i for i in raw if _hit(i["title"], terms)]
+            log.info("news %s: 取 %d 命中 %d", name, len(raw), len(kept))
+            _record_health(name, True)
+            items.extend(kept)
+        except Exception as e:
+            log.warning("news %s 失败: %s", name, e)
+            _record_health(name, False, e)
+    return items
+
+
+# ================= 政策域 =================
+
+def fetch_policy_events(keywords=None, hours=None, max_per_source=None):
+    """客观抓取过去 N 小时的全球宏观政策事件，返回 [{title,url,source,published,region}]。
+
+    覆盖官方政策源：海外央行/官方（Fed/ECB/BOJ/欧委会 Presscorner RSS）
+    + 国内部委官网（央行新闻发布/公开市场操作/财政部政策发布，服务端渲染 HTML）。
+    不含新闻聚合源（新浪/金十/CNBC 等），确保政策来自官方平台。
+    region 不写死 US/CN：先按标题内容 detect_region 打标，无命中再用源站 home 兑底。
+    每源 try-except，单个失败仅记日志不中断。
+    keywords: 可选，覆盖默认政策关键词（列表或逗号分隔字符串）。
+    """
+    q = DEFAULT_QUERIES["policy"]
+    hours = hours or q["hours"]
+    max_per_source = max_per_source or q["max_per_source"]
+    # 官方源默认全收（不按新闻关键词过滤）；仅当调用方显式传 keywords 时按词过滤
+    filter_official = keywords is not None
+    if keywords is None:
+        terms = set(q["keywords_en"]) | set(q["keywords_cn"])
+    elif isinstance(keywords, str):
+        terms = {t.strip().lower() for t in keywords.split(",") if t.strip()}
+    else:
+        terms = {str(t).strip().lower() for t in keywords}
+
+    cutoff = datetime.datetime.now() - datetime.timedelta(hours=hours)
+    items = []
+    for spec in POLICY_SOURCES:
+        import time as _t
+        # 官方部委对连续请求限流（尤其 mof.gov.cn 同一批多 govcn 源连发会空列表），
+        # 故每个源抓取前串行节流。ingest 是后台慢任务，额外开销可接受。
+        _t.sleep(1.2)
+        try:
+            kind = spec["kind"]
+            if kind == "rss":
+                raw = _rss_items(spec["url"], max_per_source * 2)
+            elif kind == "govcn":
+                raw = _govcn_items(spec["url"], spec["name"],
+                                   referer=spec.get("referer"),
+                                   limit=max_per_source * 2)
+            elif kind == "sina724":
+                raw = _sina724_items(max_per_source * 2)
+            elif kind == "jin10":
+                raw = _jin10_items(max_per_source * 2)
+            elif kind == "us_treasury":
+                raw = _us_treasury_items(max_per_source * 2)
+            else:
+                raw = []
+            # 官方源（rss/govcn/us_treasury）默认全收：央行/部委/央行官网发布本身可信，
+            # 不按新闻关键词过滤（会漏掉「会见/金融稳定报告」等官方动态）；
+            # 仅去重 + 时间过滤。显式传 keywords 时官方源也按词过滤。
+            # 非官方聚合源（sina724/jin10 已不在 policy）才按关键词。
+            if kind in ("rss", "govcn", "us_treasury") and not filter_official:
+                kept = raw
+            else:
+                kept = [i for i in raw if _hit(i["title"], terms)]
+            for i in kept:
+                # 先按内容自动打标，无命中再用源站 home 兑底（央行源 home 可信）
+                r = detect_region(i["title"])
+                i["region"] = r if r != "OT" else spec.get("home", "OT")
+            log.info("policy %s: 取 %d 命中 %d", spec["name"], len(raw), len(kept))
+            _record_health(spec["name"], True)
+            items.extend(kept[:max_per_source])
+        except Exception as e:
+            log.warning("policy %s 失败: %s", spec["name"], e)
+            _record_health(spec["name"], False, e)
+
+    # 跨源标题去重（同一事件多源转载会以略不同标题重复出现，F6）：
+    # 标题去空白/标点后归一比对，保留首见源
+    def _norm_title(t):
+        return re.sub(r"[\s\u3000、，。：:：,.\-—\"'「」()（）]+", "", (t or "").lower())
+    seen, uniq = set(), []
+    for it in items:
+        key = _norm_title(it.get("title"))
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        uniq.append(it)
+
+    # 按时间过滤到过去 N 小时（无有效日期的保留并标注）
+    recent, no_date = [], []
+    for it in uniq:
+        dt = _parse_dt(it.get("published", ""))
+        if dt is None:
+            no_date.append(it)
+        elif dt >= cutoff:
+            recent.append(it)
+    log.info("policy: 去重后 %d 条，近 %dh 内 %d 条，无日期保留 %d 条",
+             len(uniq), hours, len(recent), len(no_date))
+    return recent + no_date
+
+
+def fetch_global_news(max_per_source=15):
+    """全球新闻：海外 RSS（覆盖全球/中东/欧洲）+ 国内全球快讯（新浪7x24/金十）。
+
+    返回 [{title,url,source,published,region}]。region 由 detect_region 按标题内容
+    自动打标（US/CN/EU/JP/HK/ME/OT），不写死中美。每源 try-except 不中断。
+    与 fetch_news 的区别：fetch_news 按关键词过滤美股/AI 等窄主题；本函数广域取全球头条。
+    """
+    items = []
+    for spec in GLOBAL_NEWS_FEEDS:
+        try:
+            raw = _rss_items(spec["url"], max_per_source)
+            for i in raw:
+                i["region"] = detect_region(i["title"])
+            log.info("global_news %s: 取 %d", spec["name"], len(raw))
+            _record_health(spec["name"], True)
+            items.extend(raw)
+        except Exception as e:
+            log.warning("global_news %s 失败: %s", spec["name"], e)
+            _record_health(spec["name"], False, e)
+    # 国内全球快讯（本身含全球事件，不做中美过滤，按内容打 region）
+    for kind, name, fetcher in (("sina724", "新浪财经7x24", _sina724_items),
+                                ("jin10", "金十快讯", _jin10_items)):
+        try:
+            raw = fetcher(max_per_source)
+            for i in raw:
+                i["region"] = detect_region(i["title"])
+            log.info("global_news %s: 取 %d", name, len(raw))
+            _record_health(name, True)
+            items.extend(raw)
+        except Exception as e:
+            log.warning("global_news %s 失败: %s", name, e)
+            _record_health(name, False, e)
+    return items
+
+
+# ================= 股市域 =================
+
+def fetch_stock(us=None, cn=None):
+    """客观抓取股票/ETF 实时报价，返回 [{symbol,name,price,change_pct}]。"""
+    us = us if us is not None else DEFAULT_QUERIES["stock"]["us"]
+    cn = cn if cn is not None else DEFAULT_QUERIES["stock"]["cn"]
+    codes = [f"gb_{s}" for s in us] + list(cn)
+    try:
+        r = creq.get("https://hq.sinajs.cn/list=" + ",".join(codes),
+                     headers=HDR, impersonate="chrome", timeout=TIMEOUT)
+        r.encoding = "gbk"
+        _record_health("stock-sina", True)
+    except Exception as e:
+        _record_health("stock-sina", False, e)
+        raise
+    out = []
+    for line in r.text.strip().split("\n"):
+        if '"' not in line:
+            continue
+        key = line.split("hq_str_")[-1].split("=")[0]
+        p = line.split('"')[1].split(",")
+        try:
+            if key.startswith("gb_"):
+                name, price, pct = p[0], float(p[1]), float(p[2])
+            else:
+                name, price = p[0], float(p[3])
+                prev = float(p[2])
+                pct = (price - prev) / prev * 100 if prev else 0.0
+            out.append({"symbol": key.replace("gb_", "").upper(), "name": name,
+                        "price": price, "change_pct": pct})
+        except (ValueError, IndexError):
+            continue
+    return out
+
+
+# ================= 黄金域 =================
+
+def fetch_gold(spot_symbol="XAU", etf="sh518880"):
+    """客观抓取黄金现货 + 国内黄金ETF，返回 {spot, etf}。"""
+    res = {"spot": None, "etf": None}
+    try:
+        r = creq.get("https://api.gold-api.com/price/" + spot_symbol,
+                     impersonate="chrome", timeout=TIMEOUT)
+        res["spot"] = {"symbol": spot_symbol,
+                       "price": float(json.loads(r.text)["price"]),
+                       "source": "gold-api"}
+        _record_health("gold-api", True)
+    except Exception as e:
+        log.warning("gold spot 失败: %s", e)
+        _record_health("gold-api", False, e)
+    try:
+        r = creq.get("https://hq.sinajs.cn/list=" + etf, headers=HDR,
+                     impersonate="chrome", timeout=TIMEOUT)
+        r.encoding = "gbk"
+        p = r.text.split('"')[1].split(",")
+        price, prev = float(p[3]), float(p[2])
+        res["etf"] = {"code": etf, "name": p[0], "price": price,
+                      "change_pct": (price - prev) / prev * 100 if prev else 0.0}
+        _record_health("gold-etf-sina", True)
+    except Exception as e:
+        log.warning("gold etf 失败: %s", e)
+        _record_health("gold-etf-sina", False, e)
+    return res
+
+
+# ================= 基金域 =================
+
+def fetch_fund(etf=None, offsite=None):
+    """客观抓取基金（场内实时 + 场外净值），返回 {etf:[], offsite:[]}。
+
+    场内 ETF 单次请求、逐行解析容错：一行失败只丢一只，不影响其余。
+    裸 6 位代码自动补 sh/sz 前缀（5/6 开头→sh，1 开头→sz）。
+    """
+    etf = etf if etf is not None else DEFAULT_QUERIES["fund"]["etf"]
+    offsite = offsite if offsite is not None else DEFAULT_QUERIES["fund"]["offsite"]
+    res = {"etf": [], "offsite": []}
+
+    def _sina_etf_code(code):
+        c = str(code).strip().lower()
+        if c[:2] in ("sh", "sz"):
+            return c
+        return ("sh" + c) if c[:1] in ("5", "6") else ("sz" + c)
+
+    codes = [_sina_etf_code(c) for c in etf]
+    try:
+        r = creq.get("https://hq.sinajs.cn/list=" + ",".join(codes), headers=HDR,
+                     impersonate="chrome", timeout=TIMEOUT)
+        r.encoding = "gbk"
+        _record_health("fund-etf-sina", True)
+    except Exception as e:
+        log.warning("fund etf 批量请求失败: %s", e)
+        _record_health("fund-etf-sina", False, e)
+        r = None
+    for line in (r.text.strip().split("\n") if r else []):
+        try:
+            if '"' not in line:
+                continue
+            p = line.split('"')[1].split(",")
+            if not p[0]:
+                continue  # 代码无效时新浪返回空串
+            price, prev = float(p[3]), float(p[2])
+            res["etf"].append({"code": line.split("hq_str_")[-1].split("=")[0],
+                               "name": p[0], "price": price,
+                               "change_pct": (price - prev) / prev * 100 if prev else 0.0,
+                               "volume": p[8]})
+        except (ValueError, IndexError) as e:
+            log.warning("fund etf 单行解析失败（跳过）: %s", e)
+    for code in offsite:
+        try:
+            r = creq.get("https://api.fund.eastmoney.com/f10/lsjz",
+                         params={"fundCode": code, "pageIndex": 1, "pageSize": 1},
+                         headers={"User-Agent": UA,
+                                  "Referer": "https://fundf10.eastmoney.com/"},
+                         impersonate="chrome", timeout=TIMEOUT)
+            d = r.json()["Data"]["LSJZList"][0]
+            jz = d.get("JZZZL")
+            res["offsite"].append({"code": code,
+                                   "name": FUND_NAMES.get(code, code),
+                                   "nav": float(d["DWJZ"]),
+                                   "change_pct": float(jz) if jz not in (None, "") else None,
+                                   "nav_date": d["FSRQ"]})
+            _record_health("fund-lsjz", True)
+        except Exception as e:
+            log.warning("fund %s 失败: %s", code, e)
+            _record_health("fund-lsjz", False, e)
+    return res
+
+
+# ================= 地缘政治监控 =================
+
+# 敏感词脱敏映射：国内大模型（如 sensenova）对“战争/流血/死亡”等硬词会报 400，
+# 故在把新闻标题送入 LLM 前，用 str.replace 把它们替换为中性金融术语。
+# 只做替换、不改动语义走向（“冲突”类仍保留其含义），便于下游仍能判断风险。
+# 中文硬敏感词：直接 str.replace 为中性金融术语（用户指定方式）。
+SENSITIVE_MAP_CN = {
+    "战争": "地缘摩擦", "开战": "地缘摩擦", "交战": "地缘摩擦",
+    "流血": "宏观风险冲击", "死亡": "宏观风险冲击", "伤亡": "宏观风险冲击",
+    "导弹": "突发事件", "空袭": "突发事件", "袭击": "突发事件",
+}
+# 英文硬敏感词：用词边界正则替换，避免子串误伤（如 casualt→shock 会把 casualty 变成 shocky）。
+SENSITIVE_MAP_EN = {
+    "war": "geopolitical friction",
+    "bloodshed": "macro risk shock",
+    "casualty": "macro risk shock", "casualties": "macro risk shock",
+}
+
+# 地缘风险关键词（用于指数计数，故意保留“冲突/制裁/军演”等非硬词，
+# 这些词不报 400，仅用于度量风险强度）
+GEOPOLITICAL_KEYWORDS_EN = ["war", "sanction", "conflict", "military"]
+GEOPOLITICAL_KEYWORDS_CN = ["制裁", "冲突", "军演"]
+
+# 地缘风险指数（率值化，2026-12 重设计）。旧版 = min(100, 命中数/15*100)：
+# 新闻量从几十涨到近万后恒 100，失去区分度；且时间窗用入库时间 created_at（批量导入
+# 时全库挤进同一窗口）而失效。新版：
+#   - 时间窗改用发布时间 timestamp（created_at 为入库时刻，窗口会失效）；
+#   - score = 100 × (0.5×命中率分量 + 0.5×log事件数分量)，同事件去重、单源贡献封顶；
+#   - 饱和点随新闻量自适应，新闻量变化不再直接推动指数，保留 15 条与 71 条的区分度。
+GEO_WEIGHT = {          # 地缘语义强度权重：命中多词取最大，不叠加
+    "war": 1.0, "军演": 1.0, "military": 0.8,
+    "sanction": 0.7, "制裁": 0.7, "conflict": 0.5, "冲突": 0.5,
+}
+GEO_SOURCE_CAP = 0.4    # 单源贡献不超过加权强度 40%，防单一源刷量主导指数
+GEO_RATE_REF = 0.02     # 参考命中率：2% 视为「命中率」分量满
+GEO_EVENT_REF = 100     # log 参考事件数（去重加权后）
+GEO_W_RATE, GEO_W_EVENT = 0.5, 0.5
+RISK_SCORE_SATURATION = 15   # 保留旧常量名（旧线性口径，新逻辑不再使用）
+
+
+def sanitize_news(text):
+    """把新闻标题/摘要里的敏感硬词替换为中性金融术语，返回脱敏后的文本。
+
+    中文用 str.replace 逐词替换；英文用词边界正则（避免 casualty→shocky 这类
+    子串误伤）。保证送入国内 LLM 的文本不含会报 400 的硬词。
+    """
+    out = str(text or "")
+    for bad, good in SENSITIVE_MAP_CN.items():
+        out = out.replace(bad, good)
+    for bad, good in SENSITIVE_MAP_EN.items():
+        out = re.sub(r"\b%s\b" % re.escape(bad), good, out, flags=re.IGNORECASE)
+    return out
+
+
+def _geo_weight(title_lower):
+    """单条新闻的地缘语义权重：命中多词取最大，未命中返回 0。
+
+    英文词用词边界且容忍常见复数（sanctions/conflicts/wars，如 \bsanctions?\b）；
+    中文词用子串（与 _hit_geo 一致）。
+    """
+    best = 0.0
+    for kw, w in GEO_WEIGHT.items():
+        hit = (re.search(r"\b%s(?:s)?\b" % re.escape(kw), title_lower)
+               if kw.isascii() else kw in title_lower)
+        if hit and w > best:
+            best = w
+    return best
+
+
+def _geo_cluster_key(title):
+    """同事件去重簇键：标题归一化（去非字母数字）后取前 40 字。
+
+    同一事件被多源报道时标题高度相似，用此键归并为 1 个事件，避免重复计数。
+    """
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", (title or "").lower())[:40]
+
+
+def calculate_geopolitical_risk(hours=24, db_path=None, detail_limit=8):
+    """统计过去 N 小时（按**发布时间**）入库新闻中命中地缘风险关键词的事件，
+    映射为 0-100 风险指数（率值化双分量）。
+
+    分量：命中率（新闻量无关）+ log 事件数（去重加权，单源封顶 40%），
+    score = 100 × (0.5×min(1, rate/2%) + 0.5×min(1, log(1+W)/log(1+100)))。
+    返回 {score, hits, hours, hits_detail, total, rate, events, weight,
+          score_parts, source_breakdown, window_empty}；库不可读/空窗口时 score=0
+    并附 error/window_empty（不抛出，不影响上游报告生成）。
+    """
+    import math
+    db_path = db_path or NEWS_DB
+    if not os.path.exists(db_path):
+        return {"score": 0, "hits": 0, "hours": hours, "hits_detail": [],
+                "window_empty": True, "error": "news_db_missing"}
+    try:
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            # 时间窗用发布时间 timestamp；created_at 是入库时刻，批量导入会失效
+            rows = conn.execute(
+                "SELECT title, timestamp, source FROM news "
+                "WHERE timestamp >= datetime('now', 'localtime', ?) "
+                "ORDER BY timestamp DESC",
+                ("-%d hours" % int(hours),)).fetchall()
+        finally:
+            conn.close()
+    except Exception as e:
+        return {"score": 0, "hits": 0, "hours": hours, "hits_detail": [],
+                "window_empty": True,
+                "error": "news_db_read_failed: %s" % type(e).__name__}
+
+    total = len(rows)
+    clusters = {}       # 簇键 -> 权重（同事件多源报道取最大）
+    per_source = {}     # 源 -> 加权贡献
+    detail = []
+    hits = 0
+    for r in rows:
+        t = (r["title"] or "").lower()
+        w = _geo_weight(t)
+        if w <= 0:
+            continue
+        hits += 1
+        key = _geo_cluster_key(r["title"])
+        if w > clusters.get(key, 0.0):
+            clusters[key] = w
+        src = str(r["source"] or "未知")
+        per_source[src] = per_source.get(src, 0.0) + w
+        if len(detail) < detail_limit:
+            detail.append({
+                "title": sanitize_news(r["title"] or ""),
+                "time": (r["timestamp"] or "")[:19],
+                "source": src,
+            })
+    s_raw = sum(clusters.values())
+    # 单源封顶：任一源贡献不超过加权强度 40%，防单一源（如新浪 7x24）刷量主导
+    cap = s_raw * GEO_SOURCE_CAP
+    weight = sum(min(v, cap) for v in per_source.values())
+    rate = hits / total if total else 0.0
+    rate_score = min(1.0, rate / GEO_RATE_REF)
+    event_score = min(1.0, math.log(1 + weight) / math.log(1 + GEO_EVENT_REF))
+    score = round(100 * (GEO_W_RATE * rate_score + GEO_W_EVENT * event_score))
+    # window_empty：窗口内无任何入库新闻时为 True——score=0 是「没数据」而非「风险低」
+    return {"score": score, "hits": hits, "hours": int(hours),
+            "window_empty": not total, "hits_detail": detail,
+            "total": total, "rate": round(rate, 4), "events": len(clusters),
+            "weight": round(weight, 2),
+            "score_parts": {"rate": round(rate_score, 3),
+                             "event": round(event_score, 3)},
+            "source_breakdown": dict(sorted(per_source.items(),
+                                             key=lambda kv: -kv[1])[:5])}
+
+
+def _hit_geo(title_lower):
+    """单条新闻标题是否命中地缘风险关键词（英文词边界容忍复数、中文子串）。"""
+    for kw in GEOPOLITICAL_KEYWORDS_EN:
+        if re.search(r"\b%s(?:s)?\b" % re.escape(kw), title_lower):
+            return True
+    for kw in GEOPOLITICAL_KEYWORDS_CN:
+        if kw in title_lower:
+            return True
+    return False
+
+
+# ================= 通用抓取工具 =================
+
+def _rss_items(url, limit):
+    """curl_cffi 拉 RSS 正文 + feedparser 解析（裸 feedparser 会用无 UA 的
+    urllib，常被 403，且对异常响应静默产出 0 条）。"""
+    r = creq.get(url, headers={"User-Agent": UA}, impersonate="chrome",
+                 timeout=TIMEOUT)
+    d = feedparser.parse(r.content)
+    if getattr(d, "bozo", False) and not d.entries:
+        raise ValueError("rss 解析失败 bozo=%r" % getattr(d, "bozo", ""))
+    src = (d.feed.get("title") or url)[:40]
+    out = []
+    for e in d.entries:
+        title = (e.get("title") or "").strip()
+        if not title:
+            continue
+        out.append({"title": title, "url": (e.get("link") or "").strip(),
+                    "source": src,
+                    "published": (e.get("published") or e.get("updated") or "").strip()})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _sina724_items(limit):
+    """新浪财经 7x24 快讯（国内政策/市场，非 RSS，解析 JSON）。"""
+    r = creq.get("https://zhibo.sina.com.cn/api/zhibo/feed",
+                 params={"page": 1, "page_size": 20, "zhibo_id": 152},
+                 headers=HDR, impersonate="chrome", timeout=TIMEOUT)
+    out = []
+    for it in r.json()["result"]["data"]["feed"]["list"]:
+        text = re.sub(r"\s+", " ", (it.get("rich_text") or "").strip())
+        if not text:
+            continue
+        out.append({"title": re.split(r"。|\n", text)[0][:90],
+                    "url": (it.get("docurl") or "").strip(),
+                    "source": "新浪财经7x24",
+                    "published": (it.get("create_time") or "").strip()})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _jin10_items(limit):
+    """金十快讯（国内/全球宏观政策快讯，解析 JSONP）。"""
+    r = creq.get("https://www.jin10.com/flash_newest.js",
+                 headers={"User-Agent": UA, "Referer": "https://www.jin10.com/"},
+                 impersonate="chrome", timeout=TIMEOUT)
+    txt = r.text
+    m = re.search(r"\[.*\]", txt, re.S)  # 去掉 JSONP 包裹
+    if not m:
+        return []
+    data = json.loads(m.group(0))
+    out = []
+    for it in data:
+        payload = it.get("data") or {}
+        content = payload.get("content") or payload.get("title") or ""
+        content = re.sub(r"<[^>]+>", "", content).strip()  # 去 HTML 标签
+        content = re.sub(r"\s+", " ", content)
+        if not content:
+            continue
+        out.append({"title": content[:90],
+                    "url": it.get("uri") or "",
+                    "source": "金十快讯",
+                    "published": (it.get("time") or "").strip(),
+                    "important": int(it.get("important") or 0)})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _us_treasury_items(limit=25):
+    """美国财政部官方公告（home.treasury.gov 新闻数据分片）。
+
+    财政部新闻页用 manifest.json + 按年分片 JSON（shards），非 RSS。
+    拉 manifest 取覆盖当前年的分片（如 2026-2023），解析 items（date/datetime/
+    title/url）；分片内已按时间倒序，取前 limit 条即最近公告。
+    返回 [{title,url,source,published}]；manifest 无当前年分片时抛异常记 health。
+    """
+    base = "https://home.treasury.gov"
+    r = creq.get(base + "/news-data/press-releases/manifest.json",
+                 headers={"User-Agent": UA}, impersonate="chrome", timeout=TIMEOUT)
+    shards = (r.json() or {}).get("shards") or []
+    year = int(datetime.datetime.now().strftime("%Y"))
+    shard = next((s for s in shards if s.get("endYear") == year), None)
+    if shard is None:
+        raise ValueError("财政部 manifest 无覆盖 %d 年的分片" % year)
+    r2 = creq.get(base + shard["path"], headers={"User-Agent": UA},
+                  impersonate="chrome", timeout=TIMEOUT)
+    items = (r2.json() or {}).get("items") or []
+    out = []
+    for it in items:
+        title = (it.get("title") or "").strip()
+        url = (it.get("url") or "").strip()
+        if not title:
+            continue
+        if url and not url.startswith("http"):
+            url = base + url
+        out.append({"title": title[:120], "url": url,
+                    "source": "美国财政部-公告",
+                    "published": (it.get("datetime") or it.get("date") or "").strip()})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _govcn_items(url, source_name, referer=None, limit=30):
+    """官方部委政策列表抓取（服务端渲染 HTML，非 JS 壳）。
+
+    解析 <a href=".../20261208xxx/index.html" title="标题"> 结构（央行/财政部等官网
+    列表页统一模式），从 href 提取 YYYYMMDD 日期作 published。返回
+    [{title,url,source,published}]；抓取或解析失败抛异常由调用方记 health。
+    """
+    hdrs = {"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
+    if referer:
+        hdrs["Referer"] = referer
+    out = []
+    # 官方部委对连续请求常限流返回空列表（HTTP 200 但无条目）：
+    # 解析为空时退避重试一次，仍空才抛异常（记 health）。
+    for attempt in range(2):
+        r = creq.get(url, headers=hdrs, impersonate="chrome", timeout=TIMEOUT)
+        html = r.text
+        out = _parse_govcn_list(html, source_name)
+        if out:
+            break
+        if attempt == 0:
+            import time as _t
+            _t.sleep(3)
+    if not out:
+        raise ValueError("官方列表解析为空（页面限流或结构变化）：%d字节" % len(html))
+    return out[:limit]
+
+
+def _parse_govcn_list(html, source_name):
+    """解析官方部委列表 HTML：<a href=".../(20d{6})...">标题</a>。
+
+    兼容两种官网列表模式：
+      - 央行：<a href=".../20261208xxx/index.html" title="...">；
+      - 财政部：<a href="http://nys.mof.gov.cn/.../202611/t20261124_4005326.htm">。
+    从 href 提取 YYYYMMDD 作 published；title 优先取 title 属性，缺失取锚文本
+    （锚文本为纯日期时跳过，避免抓到无标题的日期导航链接）。
+    """
+    out = []
+    for m in re.finditer(
+            r'<a([^>]*href="[^"]*(?:20\d{6})[^"]*"[^>]*)>(.*?)</a>', html, re.S):
+        attrs = m.group(1)          # <a ...> 开标签属性（含 href / title）
+        seg = m.group(2)            # 锚文本
+        href = re.search(r'href="([^"]+)"', attrs)
+        href = href.group(1) if href else ""
+        tm = re.search(r'title=["\']([^"\']+)', attrs)
+        if tm:
+            title = tm.group(1).strip()
+        else:
+            title = re.sub(r"<[^>]+>", "", seg).strip()
+        title = re.sub(r"\s+", " ", title)
+        dm = re.search(r"(20\d{6})", href)
+        # 纯日期锚文本（如导航/分页“20261124”）无标题语义，跳过
+        if not title or re.fullmatch(r"20\d{6}", title) or not dm:
+            continue
+        published = "%s-%s-%s" % (dm.group(1)[:4], dm.group(1)[4:6], dm.group(1)[6:8])
+        if not href.startswith("http"):
+            href = "https://www.gov.cn" + href if href.startswith("/") else href
+        out.append({"title": title[:100], "url": href.strip(),
+                    "source": source_name, "published": published})
+    return out
+
+
+def _hit(title, terms):
+    """客观关键词命中：英文词用词边界，中文词用子串。"""
+    t = (title or "").lower()
+    for term in terms:
+        term = term.strip()
+        if not term:
+            continue
+        if term.isascii():
+            if re.search(r"\b%s\b" % re.escape(term), t):
+                return True
+        elif term in t:
+            return True
+    return False
+
+
+def _parse_dt(s):
+    """尽力解析时间字符串为本地 naive 时刻，失败返回 None。
+
+    RFC2822（GMT/EST 等）与 ISO8601（Z / +08:00）带时区的串一律 astimezone()
+    转本地后再去 tzinfo——否则 UTC 墙钟被当作本地时间，与 cutoff 比较会差
+    时区偏移（东八区下 RSS 条目看起来早了 8 小时，24h 窗口被错误收窄）。
+    """
+    if not s:
+        return None
+    s = str(s).strip()
+    fmts = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+            "%a, %d %b %Y %H:%M:%S %z", "%a, %d %b %Y %H:%M:%S GMT",
+            "%Y年%m月%d日 %H:%M", "%Y-%m-%dT%H:%M:%S"]
+    for f in fmts:
+        try:
+            dt = datetime.datetime.strptime(s, f)
+            return dt.astimezone().replace(tzinfo=None) if dt.tzinfo else dt
+        except ValueError:
+            continue
+    try:
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt.astimezone().replace(tzinfo=None) if dt.tzinfo else dt
+    except ValueError:
+        return None
+
+
+# ================= 外汇域（任意货币对 + 历史追溯） =================
+# 数据源：东财外汇板块 m:119（145 个货币对）+ push2his 日频 K 线（lmt 上限 3000 天，
+# 实测最早 2015-06，约 11 年）。东财 data API 对短时高频请求极敏感（diff 返回空 /
+# Connection closed），故一律先读本地 fx.db，命中即不发请求；每币种每日最多补拉一次。
+# 换算：所有货币以美元为中介（USDXxx = 1 USD = ? quote），
+#   rate(base/quote) = USDXxx_quote / USDXxx_base；
+#   base=USD 时取 USDXxx_quote，quote=USD 时取 1/USDXxx_base。
+FX_DB = os.path.join(ROOT, "data", "fx.db")
+FX_MAX_DAYS = 3000          # 东财日频 K 线单次上限（追溯硬上限，约 11 年）
+FX_LIST_URL = "http://push2.eastmoney.com/api/qt/clist/get"
+FX_KLINE_URL = "http://push2his.eastmoney.com/api/qt/stock/kline/get"
+FX_USD_SECID = {"CNY": "120.USDCNYC"}   # CNY 走人民币中间价（不在 m:119 板块内）
+
+# 美元基准清单：USDXxx 均实测有日频 K 线。板块列表接口（push2 clist）在本容器
+# 常被限流至不可达，故以本清单为币种全集的主源，远端列表仅作增强。
+_FX_USD_CCY = ("CNY", "HKD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD",
+               "SGD", "KRW", "THB", "MYR", "IDR", "PHP", "VND", "INR", "MXN",
+               "BRL", "ZAR", "PLN", "CZK", "SEK", "NOK", "ILS", "TRY", "ARS",
+               "CLP", "COP", "PEN", "TWD", "DOP", "EGP", "HUF", "HNL", "MOP")
+
+# 币种中文名：远端板块列表不可达时的兜底，远端可用时以其中文名覆盖。
+_FX_CCY_CN = {"USD": "美元", "CNY": "人民币", "CNH": "离岸人民币", "EUR": "欧元",
+             "GBP": "英镑", "JPY": "日元", "HKD": "港币", "AUD": "澳元",
+             "CAD": "加元", "CHF": "瑞郎", "NZD": "新西兰元", "SGD": "新元",
+             "KRW": "韩元", "THB": "泰铢", "MYR": "令吉", "IDR": "卢比",
+             "PHP": "比索", "VND": "越南盾", "INR": "印度卢比", "MXN": "比索",
+             "BRL": "雷亚尔", "ZAR": "兰特", "PLN": "兹罗提", "CZK": "克朗",
+             "SEK": "克朗", "NOK": "克朗", "ILS": "谢克尔", "TRY": "里拉",
+             "ARS": "比索", "CLP": "比索", "COP": "比索", "PEN": "索尔",
+             "TWD": "新台币", "DOP": "比索", "EGP": "镑", "HUF": "福林",
+             "HNL": "雷亚尔", "MOP": "澳元"}
+_FX_HEAD = {"User-Agent": UA, "Referer": "https://quote.eastmoney.com/"}
+_FX_MEM = {}                        # 进程内缓存：{"pairs": dict, "k:<secid>:<want>": list}
+_FX_LAST_REQ = [0.0]               # 上次东财请求时间（串行节流用）
+_FX_LOCK = threading.Lock()        # 远端请求全局串行，避免并发把 uvicorn 线程池占满
+
+
+def _fx_usd_secid(code):
+    """美元基准 secid：USDXxx 在 119 板块，CNY 走人民币中间价。"""
+    code = str(code or "").strip().upper()
+    return FX_USD_SECID.get(code, "119.USD" + code)
+
+
+# 东财外汇代码为 <基准><报价> 连写，基准常见为这几种；报价末缀 C 为中间价标记。
+_FX_BASES = ("USD", "EUR", "GBP", "HKD", "NZD", "SGD")
+
+
+def _fx_quote_code(code):
+    """从货币对代码提取报价币种：USDEUR→EUR，USDCNYC→CNY（C 为中间价后缀）。"""
+    code = str(code or "")
+    for b in _FX_BASES:
+        if code.startswith(b):
+            q = code[len(b):]
+            return "CNY" if q == "CNYC" else q
+    return ""
+
+
+def _fx_conn():
+    import sqlite3
+    os.makedirs(os.path.dirname(FX_DB), exist_ok=True)
+    c = sqlite3.connect(FX_DB, timeout=30)
+    c.row_factory = sqlite3.Row
+    c.execute("CREATE TABLE IF NOT EXISTS fx_daily ("
+              "symbol TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, "
+              "PRIMARY KEY (symbol, date))")
+    c.execute("CREATE TABLE IF NOT EXISTS fx_meta ("
+              "key TEXT PRIMARY KEY, value TEXT, updated TEXT)")
+    c.commit()
+    return c
+
+
+def _fx_today():
+    return datetime.date.today().strftime("%Y-%m-%d")
+
+
+def _fx_em_list():
+    """东财外汇板块货币对 {代码: 中文名}。板块列表接口常被限流至不可达，
+    失败后长退避重试（最多 4 轮：10s/20s/30s），仍失败才当日停用
+    （fx_meta 记 pairs_failed），币种全集由本地 _FX_USD_CCY 兜底。带本地缓存。
+    """
+    if "pairs" in _FX_MEM:
+        return _FX_MEM["pairs"]
+    conn = _fx_conn()
+    try:
+        row = conn.execute("SELECT value, updated FROM fx_meta WHERE key='pairs'").fetchone()
+        if row and row["updated"] and row["updated"] >= _fx_today():
+            _FX_MEM["pairs"] = json.loads(row["value"])
+            _record_health("东财-外汇货币对", True)
+            return _FX_MEM["pairs"]
+        # 今日已确认不可达 → 不再打网络，直接用内置清单
+        row = conn.execute("SELECT updated FROM fx_meta WHERE key='pairs_failed'").fetchone()
+        if row and row["updated"] and row["updated"] >= _fx_today():
+            _FX_MEM["pairs"] = {}
+            return {}
+    finally:
+        conn.close()
+    import time as _t
+    pairs = {}
+    # 板块列表对短时高频请求极敏感（限流/断连），失败后长退避重试，最多 4 轮
+    for attempt in range(4):
+        for pn in (1, 2):
+            _fx_throttle()
+            try:
+                r = creq.get(FX_LIST_URL, params={
+                    "pn": pn, "pz": 100, "po": 1, "np": 1, "fltt": 2, "invt": 2,
+                    "fid": "f3", "fs": "m:119", "fields": "f12,f14,f2"},
+                    headers=_FX_HEAD, impersonate="chrome", timeout=12)
+                diff = (r.json().get("data") or {}).get("diff") or []
+                for row in diff:
+                    code = str(row.get("f12") or "")
+                    if code:
+                        pairs[code] = row.get("f14") or ""
+            except Exception as e:
+                log.warning("东财外汇列表不可达（第%d页，第%d轮）: %s", pn, attempt + 1, e)
+                break          # 当前页失败，等退避后整轮重试
+            _t.sleep(3)
+        if pairs:
+            break
+        if attempt < 3:
+            backoff = (10, 20, 30)[attempt]
+            log.info("东财外汇列表暂不可达，%ds 后重试（第%d/4 轮）", backoff, attempt + 2)
+            _t.sleep(backoff)
+    if pairs:
+        conn = _fx_conn()
+        try:
+            conn.execute("INSERT OR REPLACE INTO fx_meta VALUES ('pairs', ?, ?)",
+                         (json.dumps(pairs, ensure_ascii=False), _fx_today()))
+            conn.commit()
+        finally:
+            conn.close()
+        _record_health("东财-外汇货币对", True)
+    else:
+        conn = _fx_conn()
+        try:
+            conn.execute("INSERT OR REPLACE INTO fx_meta VALUES ('pairs_failed', '', ?)",
+                         (_fx_today(),))
+            conn.commit()
+        finally:
+            conn.close()
+        _record_health("东财-外汇货币对", False, "板块列表不可达（限流），已回退内置币种清单")
+    _FX_MEM["pairs"] = pairs
+    return pairs
+
+
+def _fx_throttle(min_gap=3.0):
+    """东财 data API 对短时高频请求极敏感（空响应/直接断连），故全局串行节流。"""
+    import time as _t
+    wait = min_gap - (_t.time() - _FX_LAST_REQ[0])
+    if wait > 0:
+        _t.sleep(wait)
+    _FX_LAST_REQ[0] = _t.time()
+
+
+def _fx_em_klines(secid, lmt=FX_MAX_DAYS):
+    """东财日频 K 线 -> [(date, open, high, low, close)]。
+
+    远端请求全局串行（_FX_LOCK + 节流），避免并发打满东财后被断连，
+    也避免并发占满 uvicorn 线程池。
+    """
+    import time as _t
+    # K 线对短时高频请求敏感，失败后长退避重试（最多 5 轮：5/10/15/20s）
+    for i in range(5):
+        with _FX_LOCK:
+            _fx_throttle()
+            try:
+                r = creq.get(FX_KLINE_URL, params={
+                    "secid": secid, "klt": 101, "fqt": 0, "lmt": lmt, "end": 20500101,
+                    "fields1": "f1,f2,f3,f4,f5,f6",
+                    "fields2": "f51,f52,f53,f54,f55,f56,f57,f58"},
+                    headers=_FX_HEAD, impersonate="chrome", timeout=15)
+                d = r.json().get("data") or {}
+                if d.get("name") and d.get("klines"):
+                    out = []
+                    for line in d["klines"]:
+                        p = line.split(",")
+                        try:
+                            out.append((p[0], float(p[1]), float(p[2]),
+                                        float(p[3]), float(p[4])))
+                        except (IndexError, ValueError):
+                            continue
+                    return out
+            except Exception as e:
+                log.warning("东财 K 线 %s 第%d次失败: %s", secid, i + 1, e)
+        if i < 4:
+            _t.sleep((5, 10, 15, 20)[i])
+    return []
+
+
+def _fx_usd_series(code, days=FX_MAX_DAYS):
+    """1 USD = ? code 的日频序列 [(date, rate)]。优先本地 fx.db，每币种每日最多补拉一次。"""
+    secid = _fx_usd_secid(code)
+    want = max(1, min(int(days or FX_MAX_DAYS), FX_MAX_DAYS))
+    key = "k:%s:%d" % (secid, want)
+    if _FX_MEM.get(key):
+        return _FX_MEM[key]
+    conn = _fx_conn()
+
+    def _local():
+        return conn.execute("SELECT date, close FROM fx_daily WHERE symbol=? "
+                            "ORDER BY date", (secid,)).fetchall()
+
+    try:
+        local = [(r["date"], r["close"]) for r in _local()]
+        # 库内最新日期够新且条数已满足本次天数需求时直接用缓存，不发请求。
+        if local and local[-1][0] >= _fx_last_trading_day() and len(local) >= want:
+            _FX_MEM[key] = local
+            _record_health("东财-外汇K线", True)
+            return local
+        remote = _fx_em_klines(secid, want)
+        if remote:
+            conn.executemany(
+                "INSERT OR REPLACE INTO fx_daily VALUES (?,?,?,?,?,?)",
+                [(secid,) + t for t in remote])
+            conn.commit()
+            _record_health("东财-外汇K线", True)
+            local = [(r["date"], r["close"]) for r in _local()]
+        else:
+            _record_health("东财-外汇K线", False, "K 线为空（限流或币种无数据）")
+        if local:
+            _FX_MEM[key] = local
+        return local
+    finally:
+        conn.close()
+
+
+def _fx_last_trading_day():
+    """昨天的日期字符串（今日行情可能未出，故以昨日为新鲜度下限）。"""
+    return (datetime.date.today() - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def fx_history(base="USD", quote="CNY", days=365):
+    """任意货币对历史汇率序列 [(date, rate)]，rate = 1 base = ? quote。
+
+    以美元为中介三角换算，支持 m:119 板块内全部货币对 + CNY（人民币中间价）。
+    days 受 FX_MAX_DAYS（3000 天，约 11 年）上限约束。返回按日期升序。
+    """
+    base = str(base or "USD").strip().upper()
+    quote = str(quote or "CNY").strip().upper()
+    if not base or not quote or base == quote:
+        return []
+    days = max(1, min(int(days or 365), FX_MAX_DAYS))
+    if base == "USD":
+        return _fx_usd_series(quote, days)[-(days or 1):] if quote != "USD" else []
+    a = _fx_usd_series(base, days)
+    if quote == "USD":
+        return [(d, 1.0 / c) for d, c in a[-(days or 1):] if c]
+    b = _fx_usd_series(quote, days)
+    bmap = dict(b)
+    out = []
+    for d, a_rate in a[-(days or 1):]:
+        b_rate = bmap.get(d)
+        if a_rate and b_rate:
+            out.append((d, b_rate / a_rate))
+    return out
+
+
+def fx_spot(base="USD", quote="CNY"):
+    """当前汇率（库内最新收盘价，1 base = ? quote）。无数据返回 None。"""
+    h = fx_history(base, quote, days=3)
+    return h[-1][1] if h else None
+
+
+def fx_currencies():
+    """全量货币清单。usable=可算历史的币种（本地美元基准清单为主）；
+    all=板块内出现的全部币种；pairs=货币对中文表；names=币种中文名。"""
+    pairs = dict(_fx_em_list())
+    pairs.setdefault("USDCNYC", "美元人民币中间价")
+    usd = sorted(set(_FX_USD_CCY) |
+                 {c[3:] for c in pairs if re.fullmatch(r"USD[A-Z]{3}", c)})
+    usable = ["USD", "CNY"] + usd
+    # 货币对代码为连写（USDEUR），不能用 \b[A-Z]{3}\b 拆，按基准前缀切分。
+    all_codes = set(usable)
+    for c in pairs:
+        pref = next((b for b in _FX_BASES if str(c).startswith(b)), None)
+        if pref:
+            all_codes.add(pref)
+            q = _fx_quote_code(c)
+            if q:
+                all_codes.add(q)
+    names = dict(_FX_CCY_CN)
+    for code, name in pairs.items():
+        name = str(name or "")
+        if code == "USDCNYC":
+            names.setdefault("CNY", "人民币")
+        elif re.fullmatch(r"USD[A-Z]{3}", code) and name.startswith("美元兑"):
+            names.setdefault(code[3:], name[3:])
+    return {"usable": usable, "all": sorted(all_codes), "pairs": pairs,
+            "names": names, "max_days": FX_MAX_DAYS}

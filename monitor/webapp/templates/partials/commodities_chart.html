@@ -1,0 +1,21 @@
+{# 大宗商品联动对照图局部（htmx 切换商品时局部刷新） #}
+{% if chart_json %}
+<div class="chart" data-chart='{{ chart_json | tojson }}' data-range-default="1m">
+  <div class="chart-tools">
+    <div class="seg" data-chart-range role="group" aria-label="时间区间">
+      <button type="button" data-range="1m">1月</button>
+      <button type="button" data-range="3m">3月</button>
+      <button type="button" data-range="6m">6月</button>
+      <button type="button" data-range="1y">1年</button>
+      <button type="button" data-range="all">全部</button>
+    </div>
+    <span class="note">拖拽或双指缩放 · 悬停查看数值</span>
+  </div>
+  <div class="chart-canvas"></div>
+</div>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  暂无商品历史（自采集日起累积，每日一行）
+</div>
+{% endif %}

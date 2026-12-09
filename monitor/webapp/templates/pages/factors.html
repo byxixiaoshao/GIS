@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block page_sub %}
+<p class="page-sub">全球流动性（美元 / 美债收益率 / 比特币 / 黄金期货）+ 事件雷达 + 地缘风险 + 市场广度与新闻情绪 · 均来自本地引擎，无硬编码</p>
+{% endblock %}
+{% block content %}
+<div class="toolbar">
+  <div class="seg" data-seg="#factors-pane" role="tablist" aria-label="多因子面板">
+    <button type="button" role="tab" class="is-active" aria-selected="true"
+            data-url="/partials/factors-liquidity?hours={{ hours }}">全球流动性 &amp; 事件雷达</button>
+    <button type="button" role="tab" aria-selected="false"
+            data-url="/partials/factors-sentiment">情绪 · 资金 · 广度</button>
+  </div>
+  <span class="note">当前面板每 60 秒自动更新</span>
+</div>
+
+<div id="factors-pane" data-poll="60" data-poll-url="/partials/factors-liquidity?hours={{ hours }}">
+  <div class="loading">加载中…</div>
+</div>
+{% endblock %}

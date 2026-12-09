@@ -1,0 +1,27 @@
+{# 新闻表格局部（htmx 搜索/筛选/翻页只换此块） #}
+<div class="note">共 {{ total }} 条 · 第 {{ page }}/{{ pages }} 页 · 每页 20 条{% if hours %} · 最近 {{ hours }} 小时{% elif not kw %} · 全部历史{% endif %}{% if kw %} · 关键词「{{ kw }}」（搜索范围为全部历史）{% endif %}</div>
+<div class="tw tw--cards">
+  <table class="dt dt--text">
+    <thead><tr><th>时间</th><th>标题</th><th>来源</th><th class="r">情绪</th></tr></thead>
+    <tbody>
+      {% for title, url, src, ts, tone in rows %}
+      <tr>
+        <td class="dim" data-label="时间">{{ (ts or '')[:16] }}</td>
+        <td class="wrap cell-main" data-label="标题"><a class="ext" href="{{ url | safe_url }}" target="_blank" rel="noopener noreferrer">{{ title }}</a></td>
+        <td data-label="来源">{{ src }}</td>
+        <td class="r" data-label="情绪">
+          {% if tone is not none %}
+            <span class="pill pill--num pill--{{ 'up' if tone > 0 else ('down' if tone < 0 else '') }}">{{ '%+.3f' | format(tone) }}</span>
+          {% else %}<span class="flat">—</span>{% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="dim">没有符合条件的新闻</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% with base="/partials/news-table", extra={'kw': kw, 'source': source, 'sort': sort, 'hours': hours}, target="#news-table" %}
+{% include "partials/pager.html" %}
+{% endwith %}

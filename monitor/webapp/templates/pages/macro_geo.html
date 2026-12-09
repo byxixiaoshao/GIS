@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block page_sub %}
+<p class="page-sub">大宗商品、全球指数与汇率联动 · 地缘风险指数由近 N 小时入库新闻关键词命中映射（≥70 避险情绪极强）· 驱动新闻标题已脱敏</p>
+{% endblock %}
+{% block page_actions %}
+<button class="btn" type="button" data-action="refresh">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-refresh"/></svg>
+  立即刷新
+</button>
+{% endblock %}
+{% block content %}
+{% include "partials/macro_strip.html" %}
+
+<div class="toolbar">
+  <select class="select" name="hours"
+          data-controls="#macro-geo-refresh"
+          data-base="/partials/macro-geo-refresh"
+          data-param="hours"
+          aria-label="统计窗口">
+    <option value="12">近 12 小时</option>
+    <option value="24" selected>近 24 小时</option>
+    <option value="48">近 48 小时</option>
+  </select>
+  <span class="note">每 60 秒自动更新 · 切换窗口立即重算</span>
+</div>
+
+<div id="macro-geo-refresh" data-poll="60" data-poll-url="/partials/macro-geo-refresh?hours=24">
+  <div class="loading">加载中…</div>
+</div>
+{% endblock %}

@@ -1,0 +1,1833 @@
+#!/usr/bin/env python3
+"""tools_api.py — 数据底座与"工具化"查询接口。
+
+设计原则：
+  - AI 一律通过本模块封装的工具函数访问数据，绝不直接读整个 SQLite、不全量读取。
+  - 每个工具函数必须带参数、限制返回条数，返回极简干净 JSON（去掉 url_hash 等内部字段）。
+  - 数据底座独立库 data/tools.db，与运行中的 webapp 库隔离，互不影响。
+  - 抓取失败仅记录并跳过，不影响其他源。
+
+四张表：news（含分类 金融/科技/战争/资源/其他）、stocks、funds、policies。
+"""
+import datetime
+import hashlib
+import json
+import logging
+import os
+import re
+import threading
+import time
+import sqlite3
+import sys
+
+import activity
+import akshare as ak
+from curl_cffi import requests as creq
+
+# 复用同目录既有引擎（按文件名顶层导入，与 monitor 其它模块一致）
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import timeutil
+import fund_engine as fe
+import stock_engine as se
+
+# 精确计算层（纯函数，无 I/O）；quant_* 工具桥接它，数值一律由 quant_calc 算出
+import quant_calc as qc
+
+# 政策抓取复用 finance_macro（顶层模块，需把其目录加入 sys.path）
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FINANCE_MACRO_DIR = os.path.join(ROOT, "finance_macro")
+if FINANCE_MACRO_DIR not in sys.path:
+    sys.path.insert(0, FINANCE_MACRO_DIR)
+
+DATA_DIR = os.path.join(ROOT, "data")
+DB_PATH = os.path.join(DATA_DIR, "tools.db")
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("tools_api")
+
+CATEGORIES = ("金融", "科技", "战争", "资源", "其他")
+
+# 新闻/政策的地域标签（全球宏观监控网络用；ME=中东 MiddleEast）
+REGIONS = ("CN", "US", "EU", "JP", "HK", "ME", "OT")
+
+
+def detect_region(title, summary=""):
+    """按标题/摘要内容推断地域标签，返回 REGIONS 之一（无命中归 OT）。
+
+    单一事实源：复用 finance_macro.core_engine.detect_region（确定性关键词，
+    含 US/CN/EU/JP/HK/ME/OT），保证新闻与政策打标口径一致、不写死中美。
+    """
+    try:
+        import core_engine as _ce
+        return _ce.detect_region(title, summary)
+    except Exception:
+        return "OT"
+
+# ---------------- 分类关键词（按优先级，越靠前越优先） ----------------
+# 一条新闻可能命中多类，按命中数取最多；同分时按下面顺序取优先级高者。
+CATEGORY_KEYWORDS = {
+    "战争": ["战争", "军事", "导弹", "无人机", "俄乌", "乌克兰", "以色列", "哈马斯",
+             "加沙", "北约", "军演", "冲突", "袭击", "武器", "地缘", "制裁", "停火",
+             " Pentagon", "军队", "空袭", "核"],
+    "科技": ["芯片", "半导体", "人工智能", " AI ", "AI(", "英伟达", "苹果", "微软",
+             "谷歌", "科技", "软件", "算法", "机器人", "电动车", "电池", "数据中心",
+             "台积电", "特斯拉", "Nvidia", "Apple", "Microsoft", "Google", "OpenAI",
+             "chatgpt", "大模型", "算力", "云计算", "互联网", "5G", "光刻"],
+    "资源": ["黄金", "原油", "石油", "天然气", "铜", "铁矿", "煤炭", "大宗", "商品",
+             "OPEC", "能源", "现货", "期货", "金价", "油价", "白银", "锂", "稀土",
+             "gold", "oil", "crude"],
+    "金融": ["美联储", "央行", "利率", "通胀", "CPI", "GDP", "股市", "股指", "债券",
+             "汇率", "美元", "银行", "基金", "货币", "降息", "加息", "财报", "营收",
+             "并购", "IPO", "评级", "交易", "市场", "投资", "资本", "股", "指数",
+             "Fed", " ECB ", "earnings", "revenue"],
+}
+CATEGORY_PRIORITY = ["战争", "科技", "资源", "金融"]
+
+
+def classify_news(title, summary=""):
+    """按关键词命中数给新闻分类；无命中归"其他"。返回 CATEGORIES 之一。"""
+    text = ("%s %s" % (title or "", summary or "")).lower()
+    scores = {}
+    for cat, kws in CATEGORY_KEYWORDS.items():
+        hit = sum(1 for k in kws if k.lower() in text)
+        if hit:
+            scores[cat] = hit
+    if not scores:
+        return "其他"
+    max_hit = max(scores.values())
+    for cat in CATEGORY_PRIORITY:
+        if scores.get(cat) == max_hit:
+            return cat
+    return "其他"
+
+
+# ================= 建表 =================
+
+def get_conn(db_path=DB_PATH):
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    _init_schema(conn)
+    return conn
+
+
+def _init_schema(conn):
+    # 旧 news 表（无 region 列）先补列，再执行含 idx_news_region 的建库脚本，
+    # 否则索引创建会因列不存在而失败（fresh 库则 news 表尚未建，迁移自动跳过）。
+    _migrate_news_region(conn)
+    _migrate_stocks_market(conn)
+    _migrate_news_hash(conn)
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS news (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        summary TEXT,
+        url TEXT,
+        source TEXT,
+        category TEXT DEFAULT '其他',
+        region TEXT DEFAULT 'OT',
+        published TEXT,
+        url_hash TEXT,
+        title_hash TEXT,
+        hash_done INTEGER DEFAULT 0,
+        created_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_news_category ON news(category);
+    CREATE INDEX IF NOT EXISTS idx_news_region ON news(region);
+    CREATE INDEX IF NOT EXISTS idx_news_published ON news(published);
+    -- 去重：url 或 title 任一 hash 命中即视为重复（与 news_engine 同约定）
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_tools_news_url
+        ON news(url_hash) WHERE url_hash IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_tools_news_title
+        ON news(title_hash) WHERE title_hash IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS stocks (
+        symbol TEXT PRIMARY KEY,
+        name TEXT,
+        price REAL,
+        change_pct REAL,
+        prev_close REAL,
+        market TEXT DEFAULT '其他',
+        updated_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS funds (
+        code TEXT PRIMARY KEY,
+        name TEXT,
+        nav REAL,
+        change_pct REAL,
+        nav_date TEXT,
+        updated_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS policies (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        source TEXT,
+        publish_time TEXT,
+        region TEXT,
+        content TEXT,
+        url TEXT,
+        created_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS commodities (
+        code TEXT NOT NULL,
+        date TEXT NOT NULL,
+        close REAL,
+        name TEXT,
+        PRIMARY KEY (code, date)
+    );
+    """)
+    _migrate_policies(conn)
+    _migrate_policies_time(conn)
+    # policies 按 (title, publish_time) 唯一，避免重复抓取产生重复行
+    conn.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_policies_uniq
+        ON policies(title, publish_time)
+    """)
+    conn.commit()
+
+
+def _migrate_news_hash(conn):
+    """旧 news 表补 url_hash/title_hash/hash_done 三列，并为历史行补算 hash（分批）。
+
+    存量行可能早有重复 title/url（旧入库不去重）。若全部补上 hash 再建唯一索引，
+    CREATE UNIQUE INDEX 会直接失败、之后所有连接都报错。故补算时逐行查冲突：
+    与已有 hash 或本批前序行撞车的行不参与唯一索引（hash 留 NULL），
+    同时置 hash_done=1 防止下次连接把 NULL 行再捞回来重算（会死循环崩库）。
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(news)").fetchall()}
+    if not cols:
+        return  # fresh 库：建库脚本已含三列
+    for col, typ in (("url_hash", "TEXT"), ("title_hash", "TEXT"),
+                     ("hash_done", "INTEGER DEFAULT 0")):
+        if col not in cols:
+            conn.execute("ALTER TABLE news ADD COLUMN %s %s" % (col, typ))
+    LIMIT = 500
+    while True:
+        rows = conn.execute(
+            "SELECT id, title, url FROM news "
+            "WHERE hash_done IS NULL OR hash_done = 0 LIMIT ?", (LIMIT,)).fetchall()
+        if not rows:
+            break
+        for r in rows:
+            uh, th = _hash(r["url"]), _hash(r["title"])
+            dup = None
+            if th is not None:
+                dup = conn.execute(
+                    "SELECT 1 FROM news WHERE title_hash=? LIMIT 1", (th,)).fetchone()
+            if dup is None and uh is not None:
+                dup = conn.execute(
+                    "SELECT 1 FROM news WHERE url_hash=? LIMIT 1", (uh,)).fetchone()
+            if dup is not None:
+                # 冲突行退出唯一索引：旧 hash（可能来自本次修复前的回填）必须清空，
+                # 否则重复 hash 残留、CREATE UNIQUE INDEX 仍然失败。
+                conn.execute("UPDATE news SET url_hash=NULL, title_hash=NULL, "
+                             "hash_done=1 WHERE id=?", (r["id"],))
+            else:
+                conn.execute("UPDATE news SET url_hash=?, title_hash=?, hash_done=1 "
+                             "WHERE id=?", (uh, th, r["id"]))
+        conn.commit()
+    # 兜底网：hash_done 无法区分「正确处理过」与「修复前半成品迁移残留」——
+    # 半成品可能已把重复 hash 连同 hash_done=1 一起落库，回填循环不会再碰它们。
+    # 故无论标记如何，只要存在重复 hash 就把每组多余行（id 较大者）的 hash 清空。
+    # 只清字段不删行，幂等；首轮清理后这里不再命中 UPDATE。
+    for col in ("url_hash", "title_hash"):
+        has_dup = conn.execute(
+            "SELECT 1 FROM news WHERE %s IS NOT NULL "
+            "GROUP BY %s HAVING COUNT(*) > 1 LIMIT 1" % (col, col)).fetchone()
+        if has_dup:
+            conn.execute(
+                "UPDATE news SET %s=NULL WHERE %s IS NOT NULL AND id NOT IN "
+                "(SELECT MIN(id) FROM news WHERE %s IS NOT NULL GROUP BY %s)"
+                % (col, col, col, col))
+            conn.commit()
+
+
+def _migrate_policies_time(conn):
+    """旧 policies 表的 publish_time 可能是 RFC2822 原文（时间归一化修复前的入库产物），
+    混在 ISO 行里字符串排序会全错。分批归一为本地 'YYYY-MM-DD HH:MM:SS'；
+    无法解析的置 NULL（诚实置空，且 IS NOT NULL 条件保证不重复捞起）。"""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(policies)").fetchall()}
+    if not cols or "publish_time" not in cols:
+        return
+    LIMIT = 500
+    while True:
+        rows = conn.execute(
+            "SELECT id, publish_time FROM policies "
+            "WHERE publish_time IS NOT NULL AND publish_time NOT LIKE '____-__-__ __:__:__' "
+            "LIMIT ?", (LIMIT,)).fetchall()
+        if not rows:
+            break
+        for r in rows:
+            conn.execute("UPDATE policies SET publish_time=? WHERE id=?",
+                         (timeutil.norm_local(r["publish_time"]), r["id"]))
+        conn.commit()
+
+
+def _hash(s):
+    return hashlib.md5(str(s or "").encode()).hexdigest() if str(s or "").strip() else None
+
+
+def _migrate_news_region(conn):
+    """旧 news 表（无 region 列）补一列，历史行默认 'OT'。"""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(news)").fetchall()}
+    if not cols or "region" in cols:
+        return
+    conn.execute("ALTER TABLE news ADD COLUMN region TEXT DEFAULT 'OT'")
+    log.info("news 表已补 region 列")
+
+
+def _migrate_stocks_market(conn):
+    """旧 stocks 表（无 market 列）补一列，历史行默认 'A股'（原有标的为沪深/美股核心）。"""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(stocks)").fetchall()}
+    if not cols or "market" in cols:
+        return
+    conn.execute("ALTER TABLE stocks ADD COLUMN market TEXT DEFAULT 'A股'")
+    log.info("stocks 表已补 market 列")
+
+
+def _migrate_policies(conn):
+    """旧 policies 表（无 content/publish_time）迁移到新 schema，保留已有数据。"""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(policies)").fetchall()}
+    if not cols or ("publish_time" in cols and "content" in cols):
+        return
+    conn.executescript("""
+        ALTER TABLE policies RENAME TO policies_old;
+        CREATE TABLE policies (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            source TEXT,
+            publish_time TEXT,
+            region TEXT,
+            content TEXT,
+            url TEXT,
+            created_at TEXT
+        );
+        INSERT INTO policies (id,title,source,publish_time,region,content,url,created_at)
+        SELECT id,title,source,COALESCE(published,''),region,'',url,created_at
+        FROM policies_old;
+        DROP TABLE policies_old;
+    """)
+    log.info("policies 表已迁移到新 schema")
+
+
+# ================= 全量抓取入库 =================
+
+def ingest_news_akshare(limit=150):
+    """用 akshare 抓最新 limit 条全球快讯，分类后入库。返回新增条数。"""
+    try:
+        df = ak.stock_news_global_em()
+    except Exception as e:
+        log.warning("akshare 新闻抓取失败: %s", e)
+        return 0
+    now = timeutil.now_local()
+    rows = []
+    for _, r in df.head(limit).iterrows():
+        title = str(r.get("标题") or "").strip()
+        if not title:
+            continue
+        summary = str(r.get("摘要") or "").strip()
+        region = detect_region(title, summary)
+        url = str(r.get("链接") or "").strip()
+        published = timeutil.norm_local(r.get("发布时间")) or now
+        rows.append((title, summary, url, _hash(url), _hash(title),
+                     "东方财富-全球快讯", classify_news(title, summary),
+                     region, published, now))
+    conn = get_conn()
+    try:
+        before = conn.execute("SELECT COUNT(*) FROM news").fetchone()[0]
+        conn.executemany(
+            "INSERT OR IGNORE INTO news "
+            "(title,summary,url,url_hash,title_hash,source,category,region,"
+            "published,created_at,hash_done) VALUES (?,?,?,?,?,?,?,?,?,?,1)", rows)
+        conn.commit()
+        after = conn.execute("SELECT COUNT(*) FROM news").fetchone()[0]
+        log.info("新闻入库：抓 %d 条，新增 %d 条", len(rows), after - before)
+        return after - before
+    finally:
+        conn.close()
+
+
+def ingest_news_rss(limit_per_source=15):
+    """全球新闻入库：海外 RSS（全球/中东/欧洲）+ 国内全球快讯，按内容自动打 region。
+
+    复用 core_engine.fetch_global_news。region 不写死中美（US/CN/EU/JP/HK/ME/OT）。
+    返回新增条数。
+    """
+    try:
+        import core_engine as ce
+    except Exception as e:
+        log.warning("无法导入 core_engine: %s", e)
+        return 0
+    try:
+        items = ce.fetch_global_news(max_per_source=limit_per_source)
+    except Exception as e:
+        log.warning("全球新闻 RSS 抓取失败: %s", e)
+        return 0
+    now = timeutil.now_local()
+    rows = []
+    for i in items:
+        title = str(i.get("title") or "").strip()
+        if not title:
+            continue
+        region = str(i.get("region") or detect_region(title)).strip()
+        url = str(i.get("url") or "").strip()
+        published = timeutil.norm_local(i.get("published")) or now
+        rows.append((title, "", url, _hash(url), _hash(title),
+                     str(i.get("source") or "").strip(),
+                     classify_news(title), region, published, now))
+    conn = get_conn()
+    try:
+        before = conn.execute("SELECT COUNT(*) FROM news").fetchone()[0]
+        conn.executemany(
+            "INSERT OR IGNORE INTO news "
+            "(title,summary,url,url_hash,title_hash,source,category,region,"
+            "published,created_at,hash_done) VALUES (?,?,?,?,?,?,?,?,?,?,1)", rows)
+        conn.commit()
+        after = conn.execute("SELECT COUNT(*) FROM news").fetchone()[0]
+        log.info("全球新闻 RSS 入库：抓 %d 条，新增 %d 条", len(rows), after - before)
+        return after - before
+    finally:
+        conn.close()
+
+
+def ingest_stocks(symbols=None):
+    """用新浪 API 抓股票实时基础数据入库（核心池：美股 + A股）。返回入库条数。"""
+    stocks = symbols or se.STOCKS
+    codes = [s["sina"] for s in stocks]
+    meta = {s["sina"]: s for s in stocks}
+    try:
+        quotes = se.fetch_realtime(codes)
+    except Exception as e:
+        log.warning("股票实时抓取失败: %s", e)
+        return 0
+    now = timeutil.now_local()
+    rows = []
+    for sina_code, q in quotes.items():
+        if not q.get("price"):
+            continue
+        m = meta.get(sina_code, {})
+        symbol = m.get("symbol") or sina_code.replace("gb_", "").upper()
+        chg = q.get("change_pct")
+        if chg is None:
+            prev = q.get("prev_close") or 0
+            chg = (float(q["price"]) - prev) / prev * 100 if prev else 0.0
+        rows.append((symbol, q.get("name") or m.get("name") or symbol,
+                     float(q["price"]), round(float(chg), 2),
+                     float(q.get("prev_close") or 0),
+                     m.get("market") or "美股", now))
+    conn = get_conn()
+    try:
+        conn.executemany(
+            "INSERT OR REPLACE INTO stocks "
+            "(symbol,name,price,change_pct,prev_close,market,updated_at) "
+            "VALUES (?,?,?,?,?,?,?)", rows)
+        conn.commit()
+        log.info("核心股票入库：%d 只", len(rows))
+        return len(rows)
+    finally:
+        conn.close()
+
+
+# 全球市场标的（写死，按用户方案补齐全球）：港股个股 + 全球指数（日股/欧股/中东等）。
+# symbol: yfinance 代码（主）/ sina: 新浪回退代码 / market: 展示分区 / sina_kind:
+#   idx=全球指数（新浪 b_/int_ 前缀，hq_str 第1字段为价）
+#   hk=港股（新浪 hkXXXXX，hq_str 第7字段为价、第3为昨收、第9为涨跌幅）
+GLOBAL_INSTRUMENTS_DB = [
+    # ===== 港股个股 =====
+    {"symbol": "0700.HK", "sina": "hk00700", "market": "港股", "sina_kind": "hk", "name": "腾讯控股"},
+    {"symbol": "9988.HK", "sina": "hk09988", "market": "港股", "sina_kind": "hk", "name": "阿里巴巴-W"},
+    {"symbol": "1810.HK", "sina": "hk01810", "market": "港股", "sina_kind": "hk", "name": "小米集团"},
+    {"symbol": "3690.HK", "sina": "hk03690", "market": "港股", "sina_kind": "hk", "name": "美团"},
+    {"symbol": "0005.HK", "sina": "hk00005", "market": "港股", "sina_kind": "hk", "name": "汇丰控股"},
+    {"symbol": "0939.HK", "sina": "hk00939", "market": "港股", "sina_kind": "hk", "name": "建设银行"},
+    {"symbol": "0388.HK", "sina": "hk00388", "market": "港股", "sina_kind": "hk", "name": "香港交易所"},
+    {"symbol": "2318.HK", "sina": "hk02318", "market": "港股", "sina_kind": "hk", "name": "中国平安"},
+    # ===== 全球指数：日股 / 欧股 / 中东-印度 / 美洲 =====
+    {"symbol": "^N225", "sina": "int_nikkei", "market": "日股", "sina_kind": "idx", "name": "日经225"},
+    {"symbol": "^HSI", "sina": "b_HSI", "market": "港股", "sina_kind": "idx", "name": "恒生指数"},
+    {"symbol": "^FTSE", "sina": "b_FTSE", "market": "欧股", "sina_kind": "idx", "name": "英国富时100"},
+    {"symbol": "^GDAXI", "sina": "b_DAX", "market": "欧股", "sina_kind": "idx", "name": "德国DAX"},
+    {"symbol": "^FCHI", "sina": "b_CAC", "market": "欧股", "sina_kind": "idx", "name": "法国CAC40"},
+    {"symbol": "^STOXX50E", "sina": "b_SX5E", "market": "欧股", "sina_kind": "idx", "name": "欧洲斯托克50"},
+    {"symbol": "^BSESN", "sina": "b_SENSEX", "market": "亚太", "sina_kind": "idx", "name": "印度孟买30"},
+    {"symbol": "^IBOV", "sina": "b_IBOV", "market": "美洲", "sina_kind": "idx", "name": "巴西BOVESPA"},
+]
+
+
+def _sina_global_quote(inst):
+    """新浪回退取单个全球标的（指数或港股），返回 dict 或 None。"""
+    try:
+        r = creq.get("https://hq.sinajs.cn/list=" + inst["sina"],
+                     headers=se.HEADERS, impersonate="chrome", timeout=10)
+        r.encoding = "gbk"
+        p = r.text.split('"')[1].split(",")
+        if inst.get("sina_kind") == "hk":
+            price, prev, chg = float(p[6]), float(p[2]), float(p[8])
+            name = p[1] or inst["name"]
+        else:  # idx: name,price,chgpt,chgpct
+            price, chg = float(p[1]), float(p[3])
+            prev, name = None, p[0] or inst["name"]
+        return {"symbol": inst["symbol"], "name": name, "price": price,
+                "change_pct": round(chg, 2), "prev_close": prev,
+                "market": inst["market"]}
+    except Exception as e:
+        log.warning("全球标的 %s 新浪回退失败: %s", inst["name"], e)
+        return None
+
+
+def ingest_global_stocks():
+    """全球股市入库：港股个股 + 全球指数（日股/欧股/亚太/美洲）。返回入库条数。
+
+    优先 yfinance 批量拉取；被限流/无数据的标的逐个用新浪回退，保证实时数据可入库。
+    """
+    now = timeutil.now_local()
+    rows, yf_hit = [], 0
+    quotes = {}
+    try:
+        quotes = _yf_batch([i["symbol"] for i in GLOBAL_INSTRUMENTS_DB])
+    except Exception as e:
+        log.warning("全球股市 yfinance 批量拉取失败，改用新浪回退: %s", e)
+    for inst in GLOBAL_INSTRUMENTS_DB:
+        q = quotes.get(inst["symbol"])
+        if q and q.get("last"):
+            price = float(q["last"])
+            prev = float(q["prev"]) if q.get("prev") else None
+            chg = round((price - prev) / prev * 100, 2) if prev else None
+            rows.append((inst["symbol"], inst["name"], round(price, 3), chg,
+                         round(prev, 3) if prev else None, inst["market"], now))
+            yf_hit += 1
+        else:  # yfinance 缺失（限流/无数据）→ 新浪回退
+            r = _sina_global_quote(inst)
+            if r and r.get("price"):
+                rows.append((r["symbol"], r["name"], round(r["price"], 3),
+                             r["change_pct"], r["prev_close"], r["market"], now))
+    conn = get_conn()
+    try:
+        conn.executemany(
+            "INSERT OR REPLACE INTO stocks "
+            "(symbol,name,price,change_pct,prev_close,market,updated_at) "
+            "VALUES (?,?,?,?,?,?,?)", rows)
+        conn.commit()
+        log.info("全球股市入库：%d 只（yfinance %d / 新浪回退 %d）",
+                 len(rows), yf_hit, len(rows) - yf_hit)
+        return len(rows)
+    finally:
+        conn.close()
+
+
+def ingest_funds():
+    """抓基金基础数据入库：场内 ETF 实时 + 场外净值。返回入库条数。"""
+    now = timeutil.now_local()
+    rows = []
+    etf_codes = [f["code"] for f in fe.ETFS]
+    try:
+        quotes = fe.fetch_etf_quotes(etf_codes)
+        for code, q in quotes.items():
+            if not q.get("price"):
+                continue
+            rows.append((code, q.get("name") or code, float(q["price"]),
+                         round(float(q.get("change_pct") or 0), 2), "", now))
+    except Exception as e:
+        log.warning("ETF 实时抓取失败: %s", e)
+    for f in fe.OFFSITE:
+        try:
+            nav = fe.fetch_fund_nav(f["code"])
+            chg = nav.get("change_pct")
+            rows.append((f["code"], f.get("name") or f["code"], float(nav["nav"]),
+                         round(float(chg), 2) if chg is not None else None,
+                         nav.get("nav_date", ""), now))
+        except Exception as e:
+            log.warning("基金 %s 净值抓取失败: %s", f["code"], e)
+    conn = get_conn()
+    try:
+        conn.executemany(
+            "INSERT OR REPLACE INTO funds "
+            "(code,name,nav,change_pct,nav_date,updated_at) VALUES (?,?,?,?,?,?)",
+            rows)
+        conn.commit()
+        log.info("基金入库：%d 只", len(rows))
+        return len(rows)
+    finally:
+        conn.close()
+
+
+def ingest_policies(hours=168, max_per_source=25):
+    """复用 finance_macro.core_engine 抓宏观政策快讯入库。返回新增条数。
+
+    hours 默认 168（近 7 天）：官方源多为按周发布（FOMC 纪要/利率决议/部委公告），
+    24–48h 窗口内产出极少；7 天窗口才能拿到足够的官方政策历史条目。
+    """
+    try:
+        import core_engine as ce
+    except Exception as e:
+        log.warning("无法导入 finance_macro.core_engine: %s", e)
+        return 0
+    try:
+        items = ce.fetch_policy_events(hours=hours, max_per_source=max_per_source)
+    except Exception as e:
+        log.warning("政策抓取失败: %s", e)
+        return 0
+    now = timeutil.now_local()
+    rows = [(str(i.get("title") or "").strip(), str(i.get("url") or "").strip(),
+             str(i.get("source") or "").strip(), str(i.get("region") or "").strip(),
+             timeutil.norm_local(i.get("published")) or now, now)
+            for i in items if str(i.get("title") or "").strip()]
+    conn = get_conn()
+    try:
+        before = conn.execute("SELECT COUNT(*) FROM policies").fetchone()[0]
+        conn.executemany(
+            "INSERT OR IGNORE INTO policies (title,url,source,region,publish_time,created_at) "
+            "VALUES (?,?,?,?,?,?)", rows)
+        conn.commit()
+        after = conn.execute("SELECT COUNT(*) FROM policies").fetchone()[0]
+        log.info("政策入库：抓 %d 条，新增 %d 条", len(rows), after - before)
+        return after - before
+    finally:
+        conn.close()
+
+
+@activity.task("周期采集入库")
+def ingest_all(news_limit=150):
+    """全量抓取：新闻(akshare+全球RSS) + 股票(核心+全球) + 基金 + 政策 + 宏观(轻量)。
+    宏观重接口（macro_data.ingest_macro_heavy，akshare 30-60s）自带 24h 节流，
+    由 webapp 后台循环按需调用，不进每轮 ingest_all。"""
+    try:
+        import macro_data
+        macro = macro_data.ingest_macro_light()
+    except Exception as e:
+        macro = {"error": str(e)}
+    return {
+        "news_added": ingest_news_akshare(news_limit),
+        "news_rss_added": ingest_news_rss(),
+        "stocks_core": ingest_stocks(),
+        "stocks_global": ingest_global_stocks(),
+        "funds": ingest_funds(),
+        "policies_added": ingest_policies(),
+        "macro_light": macro,
+    }
+
+
+# ================= 工具函数（供 AI 调用，干净 JSON） =================
+
+def _news_row_to_json(r):
+    return {
+        "id": r["id"],
+        "title": r["title"],
+        "summary": r["summary"] or "",
+        "category": r["category"],
+        "region": r["region"] if "region" in r.keys() else "OT",
+        "source": r["source"] or "",
+        "published": r["published"] or "",
+        "url": r["url"] or "",
+    }
+
+
+def get_latest_news(limit=20, category=None, region=None):
+    """最新新闻。limit 上限 50；category 可选（金融/科技/战争/资源/其他）；
+    region 可选地域码（CN/US/EU/JP/HK/OT）。
+    返回 {"count":N, "category":..., "region":..., "news":[...]}。"""
+    limit = max(1, min(int(limit or 20), 50))
+    region = str(region or "").strip().upper() or None
+    conn = get_conn()
+    try:
+        clauses, params = [], []
+        if category and category in CATEGORIES:
+            clauses.append("category=?")
+            params.append(category)
+        if region:
+            clauses.append("region=?")
+            params.append(region)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = conn.execute(
+            "SELECT * FROM news " + where +
+            " ORDER BY published DESC, id DESC LIMIT ?",
+            params + [limit]).fetchall()
+        return {"count": len(rows), "category": category, "region": region,
+                "news": [_news_row_to_json(r) for r in rows]}
+    finally:
+        conn.close()
+
+
+def search_news(keyword, limit=10):
+    """按关键词搜新闻标题/摘要。limit 上限 50。返回 {"count":N,"keyword":..,"news":[...]}。"""
+    limit = max(1, min(int(limit or 10), 50))
+    kw = "%" + str(keyword or "").strip() + "%"
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM news WHERE title LIKE ? OR summary LIKE ? "
+            "ORDER BY published DESC, id DESC LIMIT ?", (kw, kw, limit)).fetchall()
+        return {"count": len(rows), "keyword": keyword,
+                "news": [_news_row_to_json(r) for r in rows]}
+    finally:
+        conn.close()
+
+
+def _find_asset(symbol_or_name):
+    """按代码或名称在 stocks/funds 表查标的。返回 {"type","key","detail"} 或 None。"""
+    q = str(symbol_or_name or "").strip()
+    if not q:
+        return None
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM stocks WHERE symbol=? COLLATE NOCASE",
+                           (q,)).fetchone()
+        if row is None:
+            row = conn.execute(
+                "SELECT * FROM stocks WHERE name LIKE ? ORDER BY price DESC LIMIT 1",
+                ("%" + q + "%",)).fetchone()
+        if row is not None:
+            return {"type": "stock", "key": row["symbol"], "detail": dict(row)}
+        row = conn.execute("SELECT * FROM funds WHERE code=? COLLATE NOCASE",
+                           (q,)).fetchone()
+        if row is None:
+            row = conn.execute(
+                "SELECT * FROM funds WHERE name LIKE ? LIMIT 1",
+                ("%" + q + "%",)).fetchone()
+        if row is not None:
+            return {"type": "fund", "key": row["code"], "detail": dict(row)}
+        return None
+    finally:
+        conn.close()
+
+
+def _related_news(key, name, limit=5):
+    """按标的代码/名称关联最近 limit 条新闻（标题/摘要模糊匹配）。"""
+    tokens = [t for t in {str(key), str(name or "")} if t and len(t) >= 2]
+    if not tokens:
+        return []
+    conn = get_conn()
+    try:
+        clauses = []
+        params = []
+        for t in tokens:
+            clauses.append("(title LIKE ? OR summary LIKE ?)")
+            params += ["%" + t + "%", "%" + t + "%"]
+        sql = ("SELECT * FROM news WHERE " + " OR ".join(clauses) +
+               " ORDER BY published DESC, id DESC LIMIT ?")
+        rows = conn.execute(sql, params + [int(limit)]).fetchall()
+        return [_news_row_to_json(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def search_asset(symbol_or_name):
+    """查股市/基金详情，并自动关联最近 5 条相关新闻。
+    返回 {"found":bool,"type","asset":{...},"related_news":[...]}。"""
+    hit = _find_asset(symbol_or_name)
+    if hit is None:
+        return {"found": False, "query": symbol_or_name, "type": None,
+                "asset": None, "related_news": []}
+    d = hit["detail"]
+    asset = {
+        "type": hit["type"],
+        "code": hit["key"],
+        "name": d.get("name"),
+        "price_or_nav": d.get("price") if hit["type"] == "stock" else d.get("nav"),
+        "change_pct": d.get("change_pct"),
+        "prev_close": d.get("prev_close") if hit["type"] == "stock" else None,
+        "nav_date": d.get("nav_date") if hit["type"] == "fund" else None,
+        "updated_at": d.get("updated_at"),
+    }
+    related = _related_news(hit["key"], d.get("name"), limit=5)
+    return {"found": True, "query": symbol_or_name, "type": hit["type"],
+            "asset": asset, "related_news": related}
+
+
+def get_policy_impact(keyword, limit=10):
+    """按关键词查宏观政策快讯。limit 上限 50。
+    返回 {"count":N,"keyword":..,"policies":[...]}。"""
+    limit = max(1, min(int(limit or 10), 50))
+    conn = get_conn()
+    try:
+        if keyword and str(keyword).strip():
+            kw = "%" + str(keyword).strip() + "%"
+            rows = conn.execute(
+                "SELECT * FROM policies WHERE title LIKE ? OR content LIKE ? "
+                "ORDER BY publish_time DESC, id DESC LIMIT ?",
+                (kw, kw, limit)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM policies ORDER BY publish_time DESC, id DESC LIMIT ?",
+                (limit,)).fetchall()
+        policies = [{
+            "id": r["id"], "title": r["title"], "source": r["source"] or "",
+            "region": r["region"] or "", "publish_time": r["publish_time"] or "",
+            "content": r["content"] or "", "url": r["url"] or "",
+        } for r in rows]
+        return {"count": len(rows), "keyword": keyword, "policies": policies}
+    finally:
+        conn.close()
+
+
+def _policy_row_to_dict(r):
+    """把 policies 行转成干净 dict（不暴露内部字段）。"""
+    return {
+        "id": r["id"],
+        "title": r["title"] or "",
+        "source": r["source"] or "",
+        "publish_time": r["publish_time"] or "",
+        "region": r["region"] or "",
+        "content": (r["content"] or "")[:200],
+        "url": r["url"] or "",
+    }
+
+
+def get_latest_policies(region="all", limit=10):
+    """按时间倒序取最新政策。region 可选地域码 'CN'/'US'/'EU'/'JP'/'HK'/'all'。
+
+    兼容旧数据（'domestic'/'cn' 归 CN；'overseas'/'intl' 历史上为美联储/白宫，归 US）。
+    limit 上限 50。返回 JSON 字符串：{"count":N,"region":..,"policies":[...]}。"""
+    limit = max(1, min(int(limit or 10), 50))
+    region = str(region or "all").strip()
+    # 地域码 → SQL IN 集合（兼容历史粗粒度 region 值）
+    region_sets = {
+        "CN": ("CN", "domestic", "cn"),
+        "US": ("US", "overseas", "intl"),
+        "EU": ("EU", "eu"),
+        "JP": ("JP", "jp"),
+        "HK": ("HK", "hk"),
+    }
+    conn = get_conn()
+    try:
+        rkey = region.upper()
+        if rkey == "DOMESTIC":
+            rkey = "CN"
+        elif rkey in ("OVERSEAS", "INTL"):
+            rkey = "US"
+        if rkey in region_sets:
+            placeholders = ",".join("?" for _ in region_sets[rkey])
+            rows = conn.execute(
+                "SELECT * FROM policies WHERE region IN (%s) "
+                "ORDER BY publish_time DESC, id DESC LIMIT ?"
+                % placeholders, list(region_sets[rkey]) + [limit]).fetchall()
+        else:  # all
+            rows = conn.execute(
+                "SELECT * FROM policies "
+                "ORDER BY publish_time DESC, id DESC LIMIT ?", (limit,)).fetchall()
+        result = {
+            "count": len(rows), "region": region,
+            "policies": [_policy_row_to_dict(r) for r in rows],
+        }
+        return json.dumps(result, ensure_ascii=False)
+    finally:
+        conn.close()
+
+
+def search_policy(keyword, limit=10):
+    """按关键词在 title/content 模糊匹配政策。limit 上限 50。
+    返回 JSON 字符串：{"count":N,"keyword":..,"policies":[...]}。"""
+    limit = max(1, min(int(limit or 10), 50))
+    kw_clean = str(keyword or "").strip()
+    conn = get_conn()
+    try:
+        if kw_clean:
+            kw = "%" + kw_clean + "%"
+            rows = conn.execute(
+                "SELECT * FROM policies WHERE title LIKE ? OR content LIKE ? "
+                "ORDER BY publish_time DESC, id DESC LIMIT ?",
+                (kw, kw, limit)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM policies ORDER BY publish_time DESC, id DESC LIMIT ?",
+                (limit,)).fetchall()
+        result = {
+            "count": len(rows), "keyword": kw_clean,
+            "policies": [_policy_row_to_dict(r) for r in rows],
+        }
+        return json.dumps(result, ensure_ascii=False)
+    finally:
+        conn.close()
+
+
+# ================= 大宗商品 =================
+
+# 新浪外盘期货代码 → 展示名（yfinance 被限流时回退用）；cat 为商品大类
+# 商品实时缓存：页面/对照图频繁请求，冷启动慢因境内 yfinance 被墙限流逐个回退新浪。
+# TTL 内直接返回上次结果，避免每次访问都串行拉 9 个商品（首访后即快）。
+_COMMODITY_TTL = 180
+_commodity_cache = {"ts": 0.0, "data": None}
+
+_COMMODITY_SINA = {
+    "crude_oil": {"symbol": "CL=F", "sina": "hf_CL", "name": "纽约原油", "cat": "能源"},
+    "brent": {"symbol": "BZ=F", "sina": "hf_OIL", "name": "布伦特原油", "cat": "能源"},
+    "natgas": {"symbol": "NG=F", "sina": "hf_NG", "name": "美国天然气", "cat": "能源"},
+    "gold": {"symbol": "GC=F", "sina": "hf_GC", "name": "纽约黄金", "cat": "金属"},
+    "silver": {"symbol": "SI=F", "sina": "hf_SI", "name": "纽约白银", "cat": "金属"},
+    "copper": {"symbol": "HG=F", "sina": "hf_HG", "name": "COMEX铜", "cat": "金属", "sina_factor": 0.01},
+    "corn": {"symbol": "ZC=F", "sina": "hf_C", "name": "美国玉米", "cat": "农产品"},
+    "wheat": {"symbol": "ZW=F", "sina": "hf_W", "name": "美国小麦", "cat": "农产品"},
+    "bitcoin": {"symbol": "BTC-USD", "sina": "hf_BTC", "name": "比特币期货", "cat": "另类"},
+}
+
+
+@activity.task("商品实时")
+def _fetch_commodities_all():
+    """拉取全部商品实时价并入库，返回 JSON 字符串（无缓存）。"""
+    out = {}
+    for key, meta in _COMMODITY_SINA.items():
+        item = _fetch_one_commodity(meta)
+        item["key"] = key
+        item["cat"] = meta["cat"]
+        out[key] = item
+    _store_commodities(out)
+    return json.dumps(out, ensure_ascii=False)
+
+
+def _refresh_commodities():
+    """后台刷新商品缓存：stale-while-revalidate 的刷新端，保持数据新鲜。"""
+    try:
+        _commodity_cache["data"] = _fetch_commodities_all()
+        _commodity_cache["ts"] = time.time()
+    except Exception as e:
+        log.warning("商品后台刷新失败: %s", e)
+    finally:
+        _commodity_cache["refreshing"] = False
+
+
+def get_commodities():
+    """大宗商品实时价：9 商品（能源/金属/农产品/另类）。返回 JSON 字符串。
+
+    优先 yfinance（last/previous_close）；被限流时回退新浪外盘 hf_ 接口
+    （取最新价 index0、昨结算 index7 算涨跌幅，index4/5 为日内高/低）。
+    任一标的失败仅记录并置 null，不影响其它。
+
+    缓存策略 stale-while-revalidate：TTL 内直接返回缓存；过期立即返回旧值并
+    后台刷新（不阻塞页面）。境内 yfinance 被墙限流逐个回退慢（十秒级），
+    无 stale 时过期后的首次访问会同步等待，表现为页面访问很慢。
+    返回：{"crude_oil":{price,change_pct,change,high,low,...}, ...}。
+    """
+    now = time.time()
+    cache = _commodity_cache
+    if cache["data"] is not None:
+        if now - cache["ts"] < _COMMODITY_TTL:
+            return cache["data"]
+        if not cache.get("refreshing"):
+            cache["refreshing"] = True
+            threading.Thread(target=_refresh_commodities, daemon=True).start()
+        return cache["data"]
+    data = _fetch_commodities_all()
+    cache["data"] = data
+    cache["ts"] = now
+    return data
+
+
+def _store_commodities(items):
+    """把当日商品收盘写入 commodities 表（累积历史，供近 N 日涨跌/联动对照）。"""
+    today = datetime.date.today().isoformat()
+    try:
+        conn = get_conn()
+        try:
+            for key, it in items.items():
+                if it.get("price") is not None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO commodities (code, date, close, name) VALUES (?,?,?,?)",
+                        (key, today, it["price"], it.get("name", "")))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        log.warning("商品入库失败: %s", e)
+
+
+# 新浪外盘期货全量日 K（GlobalFuturesService）：品种前缀 → 代码映射。
+# 比特币无新浪外盘历史（无对应），回退本地 commodities 表累积。
+_SINA_GLOBAL_SYMBOL = {
+    "crude_oil": "CL", "brent": "OIL", "natgas": "NG",
+    "gold": "GC", "silver": "SI", "copper": "HG",
+    "corn": "C", "wheat": "W",
+}
+_SINA_GLOBAL_HIST = {}  # code -> {"ts": float, "data": [(date, close)]}
+_SINA_GLOBAL_HIST_TTL = 6 * 3600
+
+
+def _sina_global_hist(code):
+    """新浪外盘期货全量日 K，返回 [(date, close)]；无对应/失败返回 []。带 6h 缓存。"""
+    sym = _SINA_GLOBAL_SYMBOL.get(code)
+    if not sym:
+        return []
+    now = time.time()
+    ent = _SINA_GLOBAL_HIST.get(code)
+    if ent and now - ent["ts"] < _SINA_GLOBAL_HIST_TTL:
+        return ent["data"]
+    try:
+        url = ("https://stock.finance.sina.com.cn/futures/api/jsonp.php/"
+               "var%20_=/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=" + sym)
+        r = creq.get(url, timeout=15)
+        t = r.text
+        i = t.find("([")
+        j = t.rfind("])")
+        if i < 0 or j <= i:
+            return []
+        arr = json.loads(t[i + 1:j + 1])
+        data = [(x["date"], float(x["close"])) for x in arr if x.get("close")]
+        _SINA_GLOBAL_HIST[code] = {"ts": now, "data": data}
+        return data
+    except Exception as e:
+        log.warning("新浪商品历史 %s 失败: %s", code, e)
+        return []
+
+
+def _commodity_realtime_price(code):
+    """从 get_commodities 缓存取实时价，用于历史等比对齐（单位统一）。"""
+    try:
+        d = json.loads(get_commodities())
+        return (d.get(code) or {}).get("price")
+    except Exception:
+        return None
+
+
+def get_commodities_history(code, days=30):
+    """商品近 N 日历史 [(date, close)]。
+
+    优先新浪外盘全量日 K（_sina_global_hist），等比缩放对齐当前实时价（单位统一，
+    与行情表/对照图一致）；无对应（比特币）或无数据时回退本地 commodities 表累积。
+    """
+    hist = _sina_global_hist(code)
+    if hist:
+        rt = _commodity_realtime_price(code)
+        if rt and hist[-1][1]:
+            factor = rt / hist[-1][1]
+            hist = [(d, c * factor) for d, c in hist]
+        if days and days > 0:
+            hist = hist[-int(days):]
+        return hist
+    try:
+        conn = get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT date, close FROM commodities WHERE code=? ORDER BY date",
+                (code,)).fetchall()
+            if days and days > 0:
+                rows = rows[-int(days):]
+            return [(r["date"], r["close"]) for r in rows if r["close"] is not None]
+        finally:
+            conn.close()
+    except Exception as e:
+        log.warning("商品历史 %s 读取失败: %s", code, e)
+        return []
+
+
+def _fetch_one_commodity(meta):
+    """取单个商品：先 yfinance，限流/失败则回退新浪。返回 dict 或 {error}。"""
+    sym, sina, name = meta["symbol"], meta["sina"], meta["name"]
+    try:
+        import yfinance as yf
+        fi = yf.Ticker(sym).fast_info
+        price = float(fi["last_price"])
+        prev = float(fi["previous_close"])
+        if price and prev:
+            def _fi(k):
+                try:
+                    return fi[k]
+                except Exception:
+                    return None
+            hi, lo = _fi("day_high"), _fi("day_low")
+            return {"symbol": sym, "name": name, "price": round(price, 3),
+                    "prev": round(prev, 3),
+                    "change": round(price - prev, 3),
+                    "change_pct": round((price - prev) / prev * 100, 2),
+                    "high": round(hi, 3) if hi else None,
+                    "low": round(lo, 3) if lo else None,
+                    "source": "yfinance"}
+    except Exception as e:
+        log.info("商品 %s yfinance 失败，回退新浪: %s", sym, type(e).__name__)
+    return _fetch_commodity_sina(meta)
+
+
+def _fetch_commodity_sina(meta):
+    """新浪外盘期货回退：hq_str_hf_XX="最新,,买,卖,高,低,时间,昨结算,..."。
+    sina_factor：单位换算（如 COMEX 铜新浪报美分/磅，展示需美元/磅 ÷100）。"""
+    sina, sym, name = meta["sina"], meta["symbol"], meta["name"]
+    factor = meta.get("sina_factor", 1.0)
+    try:
+        r = creq.get("https://hq.sinajs.cn/list=" + sina, headers=se.HEADERS,
+                     impersonate="chrome", timeout=10)
+        r.encoding = "gbk"
+        p = r.text.split('"')[1].split(",")
+        price, prev = float(p[0]), float(p[7])
+        hi = float(p[4]) if len(p) > 4 and p[4] else None
+        lo = float(p[5]) if len(p) > 5 and p[5] else None
+        t = p[6] if len(p) > 6 else ""
+        return {"symbol": sym, "name": name,
+                "price": round(price * factor, 3),
+                "prev": round(prev * factor, 3),
+                "change": round((price - prev) * factor, 3) if prev else None,
+                "change_pct": round((price - prev) / prev * 100, 2) if prev else 0.0,
+                "high": round(hi * factor, 3) if hi else None,
+                "low": round(lo * factor, 3) if lo else None,
+                "time": t, "source": "sina"}
+    except Exception as e:
+        log.warning("商品 %s 新浪回退也失败: %s", name, e)
+        return {"symbol": sym, "name": name, "price": None,
+                "change_pct": None, "error": "fetch_failed"}
+
+
+# ================= 全球股市与汇率（全球宏观监控网络） =================
+
+# 全球核心指数 + 港股核心标的（yfinance 代码 → 展示名；sina 为限流回退代码）
+_GLOBAL_INSTRUMENTS = {
+    "indices": [
+        {"symbol": "^HSI", "name": "恒生指数", "sina": "b_HSI", "fmt": "idx"},
+        {"symbol": "^N225", "name": "日经225", "sina": "int_nikkei", "fmt": "idx"},
+        {"symbol": "^FTSE", "name": "英国富时100", "sina": "b_FTSE", "fmt": "idx"},
+        {"symbol": "^GDAXI", "name": "德国DAX", "sina": "b_DAX", "fmt": "idx"},
+    ],
+    "hk_stocks": [
+        {"symbol": "1810.HK", "name": "小米集团", "sina": "hk01810", "fmt": "hk"},
+        {"symbol": "3690.HK", "name": "美团", "sina": "hk03690", "fmt": "hk"},
+    ],
+}
+
+# 科技产业代表标的（美股巨头 + 半导体/AI ETF）：行情统一走 yfinance 批量拉取，
+# 单标的失败仅置 null，不阻塞整体（与 get_global_markets 同风格）。
+_TECH_INSTRUMENTS = {
+    "tech_giants": [
+        {"symbol": "NVDA", "name": "英伟达"},
+        {"symbol": "MSFT", "name": "微软"},
+        {"symbol": "AAPL", "name": "苹果"},
+    ],
+    "tech_etfs": [
+        {"symbol": "SOXX", "name": "半导体ETF"},
+        {"symbol": "BOTZ", "name": "AI创新ETF"},
+    ],
+}
+
+# 科技产业动态关键词（get_tech_news 关键词抓取路径用）
+_TECH_NEWS_KEYWORDS = ["AI", "ChatGPT", "Semiconductor", "Tech breakthrough",
+                       "算力", "芯片", "半导体", "人工智能"]
+
+# 核心汇率对（yfinance 代码 → 展示名 + 单对影响备注；sina 为回退代码）
+_FX_IMPACT_NOTE = (
+    "汇率变动对进出口及外资流向的影响：本币贬值利好出口、抬升进口成本；"
+    "美元走强通常吸引外资流向美元资产、引发非美市场（A股/港股）外资流出，"
+    "并以美元计价压制黄金。")
+_FOREX_PAIRS = [
+    {"symbol": "DX-Y.NYB", "name": "美元指数", "sina": "DINIW",
+     "note": "美元指数走强代表美元对一篮子货币升值，通常压制非美资产与黄金。"},
+    {"symbol": "USDCNY=X", "name": "美元兑人民币", "sina": "fx_susdcny",
+     "note": "美元兑人民币上升（人民币贬值）利好中国出口、但可能加速外资流出A股。"},
+    {"symbol": "USDCNH=X", "name": "美元兑离岸人民币", "sina": "fx_susdcnh",
+     "note": "离岸人民币反映国际资金对人民币的定价；贬值加剧外资流出新兴市场。"},
+    {"symbol": "JPY=X", "name": "美元兑日元", "sina": "fx_susdjpy",
+     "note": "美元兑日元上升（日元贬值）可能引发竞争性贬值或避险情绪，资金流向美股或黄金。"},
+    {"symbol": "EURUSD=X", "name": "欧元兑美元", "sina": "fx_seurusd",
+     "note": "欧元兑美元下跌（欧元贬值）反映美元相对走强，压制非美风险资产。"},
+    {"symbol": "EURJPY=X", "name": "欧元兑日元", "sina": "fx_seurjpy",
+     "note": "欧元兑日元反映欧洲与日本两大发达市场的相对强弱与套息交易风险。"},
+    {"symbol": "GBPUSD=X", "name": "英镑兑美元", "sina": "fx_sgbpusd",
+     "note": "英镑兑美元反映英国经济与货币政策预期，英央行立场影响欧元区与英镑资产。"},
+    {"symbol": "AUDUSD=X", "name": "澳元兑美元", "sina": "fx_saudusd",
+     "note": "澳元作为商品货币，与大宗商品价格、中国需求高度相关，是风险偏好晴雨表。"},
+    {"symbol": "CAD=X", "name": "美元兑加元", "sina": "fx_susdcad",
+     "note": "加元为石油货币，美元兑加元走强反映油价疲弱或避险情绪，压制加元资产。"},
+    {"symbol": "CHF=X", "name": "美元兑瑞郎", "sina": "fx_susdchf",
+     "note": "瑞郎是传统避险货币；美元兑瑞郎走弱反映避险资金流入瑞郎。"},
+]
+
+
+def _sina_idx(sina, sym, name):
+    """新浪全球指数回退：hq_str_XX="名称,最新,涨跌点,涨跌幅,..."。"""
+    try:
+        r = creq.get("https://hq.sinajs.cn/list=" + sina, headers=se.HEADERS,
+                     impersonate="chrome", timeout=10)
+        r.encoding = "gbk"
+        p = r.text.split('"')[1].split(",")
+        price, chg = float(p[1]), float(p[3])
+        return {"symbol": sym, "name": name, "price": round(price, 2),
+                "change_pct": chg, "source": "sina"}
+    except Exception as e:
+        log.warning("全球指数 %s 新浪回退失败: %s", name, e)
+        return {"symbol": sym, "name": name, "price": None,
+                "change_pct": None, "source": "error"}
+
+
+def _sina_hk(sina, sym, name):
+    """新浪港股回退：hq_str_hkXXXXX="EN,中文名,昨收,开,高,低,最新,涨跌额,涨跌幅,..."。"""
+    try:
+        r = creq.get("https://hq.sinajs.cn/list=" + sina, headers=se.HEADERS,
+                     impersonate="chrome", timeout=10)
+        r.encoding = "gbk"
+        p = r.text.split('"')[1].split(",")
+        price, prev, chg = float(p[6]), float(p[2]), float(p[8])
+        return {"symbol": sym, "name": p[1] or name, "price": round(price, 3),
+                "change_pct": chg, "source": "sina"}
+    except Exception as e:
+        log.warning("港股 %s 新浪回退失败: %s", name, e)
+        return {"symbol": sym, "name": name, "price": None,
+                "change_pct": None, "source": "error"}
+
+
+def _sina_fx(sina, sym, name, note):
+    """新浪外汇回退：hq_str_fx_X="时间,昨收,开,最新,最高,最低,..."。"""
+    try:
+        r = creq.get("https://hq.sinajs.cn/list=" + sina, headers=se.HEADERS,
+                     impersonate="chrome", timeout=10)
+        r.encoding = "gbk"
+        p = r.text.split('"')[1].split(",")
+        rate, prev = float(p[3]), float(p[1])
+        chg = round((rate - prev) / prev * 100, 2) if prev else None
+        return {"symbol": sym, "name": name, "rate": round(rate, 4),
+                "change_pct": chg, "impact_note": note, "source": "sina"}
+    except Exception as e:
+        log.warning("汇率 %s 新浪回退失败: %s", name, e)
+        return {"symbol": sym, "name": name, "rate": None,
+                "change_pct": None, "impact_note": note, "source": "error"}
+
+
+def _yf_batch(symbols):
+    """yfinance 批量取收盘价：返回 {symbol:{last,prev}}。仅取最近几个交易日。
+
+    统一用一次 download 批量拉取（逐个 Ticker 会成倍放大被限流概率）。
+    """
+    import yfinance as yf
+    import pandas as pd
+    if isinstance(symbols, str):
+        symbols = [symbols]
+    df = yf.download(symbols, period="5d", interval="1d",
+                     progress=False, threads=False, auto_adjust=False)
+    out = {}
+    if df is None or df.empty:
+        return out
+    def _pick(close_series, sym):
+        s = close_series.dropna()
+        if len(s) == 0:
+            return
+        last = float(s.iloc[-1])
+        prev = float(s.iloc[-2]) if len(s) >= 2 else None
+        out[sym] = {"last": last, "prev": prev}
+    if isinstance(df.columns, pd.MultiIndex):
+        for sym in symbols:
+            try:
+                _pick(df["Close"][sym], sym)
+            except Exception:
+                continue
+    else:
+        try:
+            _pick(df["Close"], symbols[0])
+        except Exception:
+            pass
+    return out
+
+
+@activity.task("全球指数/美股")
+def get_global_markets():
+    """全球核心指数 + 港股核心标的实时行情。返回极简 JSON 字符串。
+
+    优先 yfinance 批量拉取；单个标的失败仅置 null，不影响其他。
+    返回 {"indices":[...], "hk_stocks":[...]}，每项 {symbol,name,price,change_pct}。
+    """
+    all_syms = [i["symbol"] for items in _GLOBAL_INSTRUMENTS.values() for i in items]
+    quotes = {}
+    try:
+        quotes = _yf_batch(all_syms)
+    except Exception as e:
+        log.warning("全球行情 yfinance 批量拉取失败: %s", e)
+    out = {}
+    for sec, items in _GLOBAL_INSTRUMENTS.items():
+        lst = []
+        for it in items:
+            q = quotes.get(it["symbol"]) or {}
+            price, prev = q.get("last"), q.get("prev")
+            if price and prev:
+                chg = round((price - prev) / prev * 100, 2)
+                lst.append({"symbol": it["symbol"], "name": it["name"],
+                            "price": round(price, 2), "change_pct": chg,
+                            "source": "yfinance"})
+            else:  # yfinance 缺失（限流/无数据）→ 新浪回退
+                fn = _sina_hk if it.get("fmt") == "hk" else _sina_idx
+                lst.append(fn(it["sina"], it["symbol"], it["name"]))
+        out[sec] = lst
+    return json.dumps(out, ensure_ascii=False)
+
+
+# 全球流动性代理标的：(yfinance 代码, 中文名, 是否为美债收益率)
+# 美债收益率 ^TNX/^TYX/^IRX 为 CBOE 报价（实际收益率×10），展示时 /10 还原为百分比。
+_LIQ_TTL = 180
+_liq_cache = {"ts": 0.0, "data": None}
+
+_LIQUIDITY_INSTRUMENTS = [
+    ("DX-Y.NYB", "美元指数 DXY", False),
+    ("^TNX", "美债10年期收益率", True),
+    ("^TYX", "美债30年期收益率", True),
+    ("^IRX", "美债3月期收益率", True),
+    ("BTC-USD", "比特币 BTC", False),
+    ("GC=F", "COMEX黄金期货", False),
+]
+
+
+# 流动性标的的新浪回退映射：仅 DXY 与 COMEX 黄金期货在新浪有对应代码。
+# 美债收益率(^TNX/^TYX/^IRX)与比特币(BTC-USD)新浪无对应，回退时诚实标 degraded，不伪造数值。
+_LIQ_SINA_FALLBACK = {
+    "DX-Y.NYB": {"sina": "DINIW", "last_i": 1, "prev_i": 7, "name_i": 9, "div": 1},
+    "GC=F":     {"sina": "hf_GC", "last_i": 0, "prev_i": 7, "name_i": 13, "div": 1},
+    # 新浪外盘 hf_BTC（比特币期货）字段结构同 hf_GC：现价0 / 昨收7 / 名称13
+    "BTC-USD":  {"sina": "hf_BTC", "last_i": 0, "prev_i": 7, "name_i": 13, "div": 1},
+}
+
+
+def _sina_liquidity(sym):
+    """新浪回退取单个流动性标的，返回 {last,prev} 或 None。"""
+    spec = _LIQ_SINA_FALLBACK.get(sym)
+    if not spec:
+        return None
+    try:
+        r = creq.get("https://hq.sinajs.cn/list=" + spec["sina"],
+                     headers=se.HEADERS, impersonate="chrome", timeout=8)
+        r.encoding = "gbk"
+        p = r.text.split('"')[1].split(",")
+        last = float(p[spec["last_i"]])
+        prev = float(p[spec["prev_i"]]) if p[spec["prev_i"]] else None
+        return {"last": last, "prev": prev}
+    except Exception as e:
+        log.warning("流动性 %s 新浪回退失败: %s", sym, e)
+        return None
+
+
+# 美债收益率回退：读已入库的东财数据（macro_series US_YLD_*）。库值已是真实百分比，
+# ×10 模拟 yfinance ^TNX/^TYX 的 CBOE×10 格式，is_yield 的 /10 自动还原。
+_BOND_YIELD_SID = {"^TNX": "US_YLD_10Y", "^TYX": "US_YLD_30Y"}
+
+
+def _bond_yield_fallback(sym):
+    """从 macro_series 读美债收益率最新两条（仅 10Y/30Y 有东财对应；3M 无境内源）。"""
+    sid = _BOND_YIELD_SID.get(sym)
+    if not sid:
+        return None
+    try:
+        conn = get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT date, value FROM macro_series WHERE series_id=? "
+                "ORDER BY date DESC LIMIT 2", (sid,)).fetchall()
+        finally:
+            conn.close()
+        if not rows or rows[0][1] is None:
+            return None
+        last = rows[0][1]
+        prev = rows[1][1] if len(rows) > 1 and rows[1][1] is not None else None
+        return {"last": last * 10, "prev": prev * 10 if prev is not None else None}
+    except Exception as e:
+        log.warning("流动性 %s 美债回退失败: %s", sym, e)
+        return None
+
+
+@activity.task("全球流动性")
+def _fetch_liquidity_all():
+    """现打网络拉取全球流动性代理指标（无缓存），返回 JSON 字符串。
+
+    风险偏好粗判：美元跌 + 比特币涨 → risk-on；美元涨 + 比特币跌 → risk-off。
+    yfinance 限流时 DXY/黄金期货走新浪回退；美债收益率/比特币无新浪对应则标
+    degraded（source="不可用"），不伪造数值。慢源（现打网络）。
+    """
+    import source_health as sh
+    syms = [s for s, _, _ in _LIQUIDITY_INSTRUMENTS]
+    yf_ok = False
+    try:
+        quotes = _yf_batch(syms)
+        yf_ok = bool(quotes)
+    except Exception as e:
+        log.warning("全球流动性 yfinance 批量拉取失败: %s", e)
+        quotes = {}
+    items = []
+    degraded = []
+    for sym, name, is_yield in _LIQUIDITY_INSTRUMENTS:
+        q = quotes.get(sym) or {}
+        src = "yfinance"
+        last, prev = q.get("last"), q.get("prev")
+        if last is None:  # yfinance 被墙（境内常态）→ 回退：新浪(DXY/黄金/BTC) 或 库内东财美债(10Y/30Y)
+            fb = _sina_liquidity(sym)
+            if fb:
+                last, prev, src = fb["last"], fb["prev"], "sina"
+            else:
+                fb = _bond_yield_fallback(sym)
+                if fb:
+                    last, prev, src = fb["last"], fb["prev"], "eastmoney"
+        if last is None:
+            unit = "%" if is_yield else ""
+            items.append({"symbol": sym, "name": name, "level": None,
+                          "change_pct": None, "unit": unit,
+                          "source": "不可用"})
+            degraded.append(name)
+            continue
+        level = round(last / 10, 3) if is_yield else round(last, 2)
+        chg = round((last - prev) / prev * 100, 2) if prev else None
+        items.append({"symbol": sym, "name": name, "level": level,
+                      "change_pct": chg, "unit": "%" if is_yield else "",
+                      "source": src})
+    d = {it["symbol"]: it for it in items}
+    dxy_chg = (d.get("DX-Y.NYB") or {}).get("change_pct")
+    btc_chg = (d.get("BTC-USD") or {}).get("change_pct")
+    appetite = "neutral"
+    if dxy_chg is not None and btc_chg is not None:
+        if dxy_chg < 0 and btc_chg > 0:
+            appetite = "risk-on"
+        elif dxy_chg > 0 and btc_chg < 0:
+            appetite = "risk-off"
+    # 主源 Yahoo 被墙是境内常态：DXY 与 COMEX 黄金有回退真值即视为数据可用，不误报不可达。
+    usable = (any(it["symbol"] == "DX-Y.NYB" and it["source"] != "不可用" for it in items)
+              and any(it["symbol"] == "GC=F" and it["source"] != "不可用" for it in items))
+    sh.record("yfinance-流动性", usable,
+              "" if usable else "主源 Yahoo 被墙且回退失败，DXY/黄金数据缺失")
+    return json.dumps({"items": items, "risk_appetite": appetite,
+                       "degraded": degraded}, ensure_ascii=False)
+
+
+def _refresh_liquidity():
+    """后台刷新流动性缓存：stale-while-revalidate 的刷新端。"""
+    try:
+        _liq_cache["data"] = _fetch_liquidity_all()
+        _liq_cache["ts"] = time.time()
+    except Exception as e:
+        log.warning("流动性后台刷新失败: %s", e)
+    finally:
+        _liq_cache["refreshing"] = False
+
+
+def get_global_liquidity():
+    """全球流动性代理指标（stale-while-revalidate 缓存）。返回 JSON 字符串。
+
+    TTL 内直接返回缓存；过期立即返回旧值并后台刷新（不阻塞页面）。
+    境内 yfinance 被墙限流是慢因，同步重拉会让页面等十几秒。
+    """
+    now = time.time()
+    cache = _liq_cache
+    if cache["data"] is not None:
+        if now - cache["ts"] < _LIQ_TTL:
+            return cache["data"]
+        if not cache.get("refreshing"):
+            cache["refreshing"] = True
+            threading.Thread(target=_refresh_liquidity, daemon=True).start()
+        return cache["data"]
+    data = _fetch_liquidity_all()
+    cache["data"] = data
+    cache["ts"] = now
+    return data
+
+
+def get_event_tag_counts(hours=24):
+    """近 N 小时入库新闻按分类（事件标签）计数，用于事件雷达。
+
+    只读本地 news 表（published 存为 'YYYY-MM-DD HH:MM:SS'，可与 SQLite datetime 比较）。
+    返回 JSON 字符串：{"window_hours":N, "total":n,
+    "tag_counts":{分类:条数}, "by_region":{地域:条数}}。本地快源。
+    """
+    hours = max(1, min(int(hours or 24), 168))
+    conn = get_conn()
+    try:
+        # published/created_at 已统一为本地 naive 时刻，与 datetime('now') 的 UTC
+        # 相比会差时区偏移，必须先转 localtime 再划窗口
+        rows = conn.execute(
+            "SELECT category, region, COUNT(*) AS c FROM news "
+            "WHERE published >= datetime('now', 'localtime', ?) "
+            "GROUP BY category, region",
+            ("-%d hours" % int(hours),)).fetchall()
+    finally:
+        conn.close()
+    tag_counts, by_region, total = {}, {}, 0
+    for r in rows:
+        c, rg, n = r["category"], r["region"], r["c"]
+        tag_counts[c] = tag_counts.get(c, 0) + n
+        by_region[rg] = by_region.get(rg, 0) + n
+        total += n
+    return json.dumps({"window_hours": hours, "total": total,
+                       "tag_counts": tag_counts, "by_region": by_region},
+                      ensure_ascii=False)
+
+
+_MACRO_REGIONS = ("CN", "US", "EU", "JP")
+
+
+def get_macro_indicators(region="all"):
+    """分区域宏观指标：近期政策事件 + 7 日政策频次（+ 美国利率/美元代理）。
+
+    注：本地无 CPI/PMI 等经济数据源，故不产出该类数据（避免编造）；
+    以「政策事件密度」与「利率/美元代理」作为宏观松紧的可得代理。
+    返回 JSON 字符串：{"regions":{区域码:{recent_policies[], policy_count_7d,
+    rates_proxy(仅US)}}, "note": str}。
+    """
+    region = str(region or "all").strip().upper()
+    regions = _MACRO_REGIONS if region in ("ALL", "") else (region,)
+    conn = get_conn()
+    out = {}
+    try:
+        for rg in regions:
+            recent = conn.execute(
+                "SELECT title, source, publish_time FROM policies "
+                "WHERE region=? ORDER BY publish_time DESC, id DESC LIMIT 5",
+                (rg,)).fetchall()
+            c7 = conn.execute(
+                "SELECT COUNT(*) FROM policies WHERE region=? "
+                "AND publish_time >= datetime('now', 'localtime', '-7 days')",
+                (rg,)).fetchone()[0]
+            out[rg] = {"recent_policies": [dict(r) for r in recent],
+                       "policy_count_7d": c7}
+    except sqlite3.OperationalError as e:
+        return json.dumps({"error": str(e)}, ensure_ascii=False)
+    finally:
+        conn.close()
+    if "US" in out:
+        try:
+            liq = json.loads(get_global_liquidity())
+            out["US"]["rates_proxy"] = {
+                it["symbol"]: {"name": it["name"], "level": it["level"],
+                               "change_pct": it["change_pct"]}
+                for it in liq.get("items", [])
+                if it["symbol"] in ("DX-Y.NYB", "^TNX", "^IRX")}
+        except Exception as e:
+            out["US"]["rates_proxy"] = {"error": str(e)}
+    return json.dumps({"regions": out,
+                       "note": "本地无 CPI/PMI 源，宏观松紧以政策频次+利率/美元代理衡量"},
+                      ensure_ascii=False)
+
+
+def get_macro_snapshot():
+    """宏观仪表盘快照：真实 CPI/PMI/PPI/利率/VIX/LPR 等结构化序列（来自 macro_data）。
+
+    返回 JSON 字符串：{series:{series_id:{name,unit,points[{date,value}...]}},
+    real_rate, calendar_next, updated_at}。供 MacroAgent/IndustryAgent/VolatilityAgent 用。
+    """
+    try:
+        import macro_data
+        return json.dumps(macro_data.get_macro_snapshot(), ensure_ascii=False)
+    except Exception as e:
+        return json.dumps({"error": str(e)}, ensure_ascii=False)
+
+
+def get_volatility():
+    """波动率/恐慌代理：CBOE VIX（真实序列，来自 macro_data）+ 事件热度。
+
+    VIX 无真值或过旧时诚实返回 error 字段（不估算）。返回 JSON 字符串。
+    """
+    out = {"vix": None, "vix_change_pct": None, "source": "error",
+           "note": ""}
+    try:
+        import macro_data
+        ser = macro_data.get_macro_series("VIX", days=30)
+        pts = ser.get("points") or []
+        if len(pts) >= 2:
+            last = float(pts[-1][1])
+            prev = float(pts[-2][1])
+            out = {"vix": round(last, 2),
+                   "vix_change_pct": round((last - prev) / prev * 100, 2)
+                   if prev else None,
+                   "source": "CBOE官方CSV",
+                   "note": "近30日真实收盘，非估算"}
+        elif pts:
+            out = {"vix": round(float(pts[-1][1]), 2),
+                   "source": "CBOE官方CSV", "note": "仅1点，无涨跌可比"}
+    except Exception as e:
+        out["note"] = str(e)
+    return json.dumps(out, ensure_ascii=False)
+
+
+def quant_vix_percentile(series, window=None):
+    """VIX 历史分位（恐慌程度）：委托 quant_calc 纯函数计算，Agent 只提交序列。
+
+    返回 JSON 字符串；样本不足/零方差时 status=blocked（不估算）。
+    """
+    import quant_calc
+    return json.dumps(quant_calc.vix_percentile(series, window=window),
+                      ensure_ascii=False)
+
+
+def get_tech_sector_data():
+    """科技产业行情：科技巨头（NVDA/MSFT/AAPL）+ 半导体/AI ETF（SOXX/BOTZ）。
+
+    复用 _yf_batch 批量拉取，返回结构与 get_global_markets 一致（分区结构化 dict）。
+    单标的失败仅置 null 并记录，不抛异常、不阻塞整体。
+    返回 {"tech_giants":[...], "tech_etfs":[...]}，每项
+    {symbol,name,price,change_pct,source}。
+    """
+    all_syms = [i["symbol"] for items in _TECH_INSTRUMENTS.values() for i in items]
+    try:
+        quotes = _yf_batch(all_syms)
+    except Exception as e:
+        log.warning("科技行情 yfinance 批量拉取失败: %s", e)
+        quotes = {}
+    out = {}
+    for sec, items in _TECH_INSTRUMENTS.items():
+        lst = []
+        for it in items:
+            q = quotes.get(it["symbol"]) or {}
+            price, prev = q.get("last"), q.get("prev")
+            if price and prev:
+                chg = round((price - prev) / prev * 100, 2)
+                lst.append({"symbol": it["symbol"], "name": it["name"],
+                            "price": round(price, 2), "change_pct": chg,
+                            "source": "yfinance"})
+            else:
+                # 单标的失败：降级为 null（不抛、不阻塞），保留占位保证结构稳定
+                log.warning("科技标的 %s 行情缺失（限流/无数据）", it["symbol"])
+                lst.append({"symbol": it["symbol"], "name": it["name"],
+                            "price": None, "change_pct": None, "source": "error"})
+        out[sec] = lst
+    return out
+
+
+def get_tech_news(limit=10):
+    """科技产业动态：Hacker News（Algolia API）按关键词抓取入库，返回库内最新科技新闻。
+
+    入库风格与 ingest_news_akshare 一致（同 news 表列）；去重用 url + title。
+    网络失败不阻塞：抓取失败时仍返回库内已有科技新闻。返回 get_latest_news 的结构。
+    """
+    limit = max(1, min(int(limit or 10), 50))
+    now = timeutil.now_local()
+    query = " OR ".join(["AI", "semiconductor", "chip", "tech breakthrough"])
+    try:
+        r = creq.get("https://hn.algolia.com/api/v1/search",
+                     params={"query": query, "tags": "story",
+                             "hitsPerPage": min(50, limit * 3)},
+                     timeout=10, impersonate="chrome")
+        hits = r.json().get("hits", []) if r.status_code == 200 else []
+    except Exception as e:
+        log.warning("Hacker News 抓取失败: %s", e)
+        hits = []
+    rows = []
+    for h in hits:
+        title = str(h.get("title") or "").strip()
+        if not title:
+            continue
+        url = str(h.get("url") or "").strip()
+        summary = str(h.get("story_text") or h.get("summary") or "").strip()[:500]
+        published = timeutil.norm_local(h.get("created_at")) or now
+        rows.append((title, summary, url, _hash(url), _hash(title),
+                     "Hacker News", classify_news(title, summary),
+                     detect_region(title, summary), published, now))
+    if rows:
+        conn = get_conn()
+        try:
+            # 应用层去重：跳过库内已存在的 url / title
+            cand_urls = [r0[2] for r0 in rows if r0[2]]
+            cand_titles = [r0[0] for r0 in rows]
+            ex_urls, ex_titles = set(), set()
+            if cand_urls:
+                q = "SELECT url FROM news WHERE url IN (%s)" % ",".join("?" * len(cand_urls))
+                ex_urls = {x[0] for x in conn.execute(q, cand_urls).fetchall()}
+            if cand_titles:
+                q = "SELECT title FROM news WHERE title IN (%s)" % ",".join("?" * len(cand_titles))
+                ex_titles = {x[0] for x in conn.execute(q, cand_titles).fetchall()}
+            new_rows = [r0 for r0 in rows
+                        if (not r0[2] or r0[2] not in ex_urls)
+                        and r0[0] not in ex_titles]
+            before = conn.execute("SELECT COUNT(*) FROM news").fetchone()[0]
+            conn.executemany(
+                "INSERT OR IGNORE INTO news "
+                "(title,summary,url,url_hash,title_hash,source,category,region,"
+                "published,created_at,hash_done) VALUES (?,?,?,?,?,?,?,?,?,?,1)", new_rows)
+            conn.commit()
+            added = conn.execute("SELECT COUNT(*) FROM news").fetchone()[0] - before
+            log.info("科技新闻入库：抓 %d 条，新增 %d 条", len(rows), added)
+        finally:
+            conn.close()
+    return get_latest_news(limit=limit, category="科技")
+
+
+@activity.task("汇率")
+def get_forex_data():
+    """核心汇率对实时行情（美元指数、USDCNY、JPY、EURUSD）。返回极简 JSON 字符串。
+
+    每个汇率对强制携带 impact_note（汇率变动对进出口及外资流向的影响）。
+    返回 {"pairs":[{symbol,name,rate,change_pct,impact_note}], "impact_note":...}。
+    """
+    symbols = [p["symbol"] for p in _FOREX_PAIRS]
+    quotes = {}
+    try:
+        quotes = _yf_batch(symbols)
+    except Exception as e:
+        log.warning("汇率 yfinance 批量拉取失败: %s", e)
+    pairs = []
+    for p in _FOREX_PAIRS:
+        q = quotes.get(p["symbol"]) or {}
+        rate, prev = q.get("last"), q.get("prev")
+        if rate and prev:
+            chg = round((rate - prev) / prev * 100, 2)
+            pairs.append({"symbol": p["symbol"], "name": p["name"],
+                          "rate": round(rate, 4), "change_pct": chg,
+                          "impact_note": p.get("note") or _FX_IMPACT_NOTE,
+                          "source": "yfinance"})
+        else:  # yfinance 缺失 → 新浪回退
+            pairs.append(_sina_fx(p["sina"], p["symbol"], p["name"],
+                                  p.get("note") or _FX_IMPACT_NOTE))
+    return json.dumps({"pairs": pairs, "impact_note": _FX_IMPACT_NOTE},
+                      ensure_ascii=False)
+
+
+def get_forex_pair(code):
+    """查单个汇率对（供 --search / ForexAgent 定向查询）。code 如 'USDCNY'/'JPY'/'EURUSD'/'DXY'。
+
+    返回 {found:bool, pair:{...}}。code 模糊匹配 yfinance 代码或展示名。
+    """
+    data = json.loads(get_forex_data())
+    c = str(code or "").strip().upper()
+    aliases = {"DXY": "DX-Y.NYB", "USDCNY": "USDCNY=X", "USDJPY": "JPY=X",
+               "JPY": "JPY=X", "EURUSD": "EURUSD=X", "USDCNH": "USDCNH=X",
+               "EURJPY": "EURJPY=X", "GBPUSD": "GBPUSD=X", "AUDUSD": "AUDUSD=X",
+               "USDCAD": "CAD=X", "USDCHF": "CHF=X", "CAD": "CAD=X",
+               "CHF": "CHF=X", "CNY": "USDCNY=X", "CNH": "USDCNH=X"}
+    target = aliases.get(c, c)
+    for p in data["pairs"]:
+        if p["symbol"].upper() == target or p["name"].upper() == c \
+                or target.rstrip("=X").upper() in p["symbol"].upper():
+            return json.dumps({"found": True, "pair": p}, ensure_ascii=False)
+    return json.dumps({"found": False, "query": code}, ensure_ascii=False)
+
+
+def get_fx_currencies():
+    """全量货币清单（供 Agent / WebUI 下拉）。复用 core_engine.fx_currencies。
+
+    返回 {"usable":[可算历史的币种], "all":[板块内全部币种],
+           "pairs":{货币对:中文名}, "max_days":3000}。
+    """
+    try:
+        import core_engine as ce
+        return json.dumps(ce.fx_currencies(), ensure_ascii=False)
+    except Exception as e:
+        log.warning("货币清单抓取失败: %s", e)
+        return json.dumps({"usable": [], "all": [], "pairs": {}, "max_days": 3000},
+                          ensure_ascii=False)
+
+
+def get_fx_history(base="USD", quote="CNY", days=365):
+    """任意货币对历史汇率（Agent 工具）。rate = 1 base = ? quote。
+
+    以美元为中介三角换算（USDXxx），支持全量币种对；days 受 3000 天上限约束
+    （东财日频 K 线追溯硬上限，约 11 年）。返回 JSON 字符串：
+    {base,quote,days,rate_first,rate_last,change_pct,hist:[[date,rate],...]}。
+    """
+    try:
+        import core_engine as ce
+        days = max(1, min(int(days or 365), ce.FX_MAX_DAYS))
+        hist = ce.fx_history(base, quote, days)
+    except Exception as e:
+        log.warning("外汇历史抓取失败 %s/%s: %s", base, quote, e)
+        return json.dumps({"found": False, "error": str(e)[:120],
+                          "base": base, "quote": quote}, ensure_ascii=False)
+    if not hist:
+        return json.dumps({"found": False, "base": str(base).upper(),
+                          "quote": str(quote).upper()}, ensure_ascii=False)
+    base, quote = str(base or "").upper(), str(quote or "").upper()
+    first, last = hist[0][1], hist[-1][1]
+    chg = round((last - first) / first * 100, 2) if first else 0.0
+    return json.dumps({
+        "found": True, "base": base, "quote": quote, "pair": base + "/" + quote,
+        "days": len(hist), "rate": round(last, 6), "rate_first": round(first, 6),
+        "change_pct": chg,
+        "high": round(max(r for _, r in hist), 6),
+        "low": round(min(r for _, r in hist), 6),
+        "from": hist[0][0], "to": hist[-1][0],
+        "hist": [[d, round(r, 6)] for d, r in hist]},
+        ensure_ascii=False)
+
+
+# ================= 精确计算桥接（quant_calc） =================
+# Agent 经这些 quant_* 工具获得真值；数值一律由 quant_calc 纯函数算出，
+# 本层只做 JSON 序列化与调用留痕，供报告层引用，杜绝 LLM 编造数字。
+
+def _quant_bridge(name, fn, payload):
+    """统一桥接：记录调用 -> 调 quant_calc -> 记录结果状态 -> 回 JSON。"""
+    log.info("[quant] call %s args=%s", name, payload)
+    try:
+        res = fn(**payload)
+    except TypeError as e:
+        res = {"status": "blocked", "reason": "参数不匹配: %s" % e}
+    log.info("[quant] result %s status=%s", name, res.get("status"))
+    return json.dumps(res, ensure_ascii=False)
+
+
+def quant_real_rate(nominal, cpi):
+    """费雪实际利率 (1+nominal)/(1+cpi)-1。"""
+    return _quant_bridge("quant_real_rate", qc.real_rate,
+                         {"nominal": nominal, "cpi": cpi})
+
+
+def quant_corr_30d(series_a, series_b):
+    """两列序列（如黄金/纳指ETF）的 30 日 Pearson 相关系数。"""
+    return _quant_bridge("quant_corr_30d", qc.rolling_corr_30d,
+                         {"series_a": series_a, "series_b": series_b})
+
+
+def quant_rsi(prices, period=14):
+    """Wilder RSI。"""
+    return _quant_bridge("quant_rsi", qc.rsi, {"prices": prices, "period": period})
+
+
+def quant_macd(prices):
+    """MACD(12,26,9)。"""
+    return _quant_bridge("quant_macd", qc.macd, {"prices": prices})
+
+
+def quant_npv(rate, cashflows):
+    """净现值 sum(cf_t/(1+rate)^t)。"""
+    return _quant_bridge("quant_npv", qc.npv,
+                         {"rate": rate, "cashflows": cashflows})
+
+
+def get_recent_history(tickers, days=30):
+    """取若干标的近 days 个交易日收盘序列（yfinance），供技术指标/相关性计算。
+
+    返回 {"histories": {ticker: [close,...]}, "dates": {ticker: [date,...]},
+    "source": "yfinance"|"error"}；histories 保持纯收盘列表（旧调用兼容），
+    dates 供调用方做交易日对齐（不同市场休市日不同，长度不齐时按日期取交集）。
+    失败优雅降级，不抛出。
+    """
+    tickers = tickers if isinstance(tickers, (list, tuple)) else [tickers]
+    out, dates, ok = {}, {}, False
+    try:
+        import yfinance as yf
+        for t in tickers:
+            h = yf.Ticker(t).history(period="%dd" % days, interval="1d")
+            closes, ds = [], []
+            if h is not None and not h.empty and "Close" in h:
+                sub = h["Close"].dropna()
+                closes = [round(float(v), 4) for v in sub.tolist()]
+                ds = [str(i)[:10] for i in sub.index]
+            if closes:
+                ok = True
+            out[t] = closes
+            dates[t] = ds
+        return json.dumps({"histories": out, "dates": dates,
+                           "source": "yfinance" if ok else "error"},
+                          ensure_ascii=False)
+    except Exception as e:
+        log.warning("get_recent_history 失败: %s", e)
+        return json.dumps({"histories": out, "dates": dates, "source": "error",
+                           "error": str(e)}, ensure_ascii=False)
+
+
+# ================= CLI（手动重建底座用） =================
+
+if __name__ == "__main__":
+    import argparse
+    p = argparse.ArgumentParser(description="数据底座抓取入库")
+    p.add_argument("--all", action="store_true", help="全量抓取新闻+股票+基金+政策")
+    p.add_argument("--news", action="store_true")
+    p.add_argument("--news-rss", action="store_true", help="全球新闻 RSS 入库")
+    p.add_argument("--stocks", action="store_true")
+    p.add_argument("--global-stocks", action="store_true", help="全球股市(港股/日股/欧股)入库")
+    p.add_argument("--funds", action="store_true")
+    p.add_argument("--policies", action="store_true")
+    a = p.parse_args()
+    if a.all:
+        print(json.dumps(ingest_all(), ensure_ascii=False, indent=2))
+    else:
+        if a.news:
+            ingest_news_akshare()
+        if a.news_rss:
+            ingest_news_rss()
+        if a.stocks:
+            ingest_stocks()
+        if a.global_stocks:
+            ingest_global_stocks()
+        if a.funds:
+            ingest_funds()
+        if a.policies:
+            ingest_policies()
+        if not (a.news or a.news_rss or a.stocks or a.global_stocks
+                or a.funds or a.policies):
+            p.print_help()

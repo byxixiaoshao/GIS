@@ -1,0 +1,966 @@
+"""FastAPI + htmx 前端（替代 Streamlit 的局部刷新版）。
+
+复用 monitor 根目录引擎的只读函数；数据层零改动。与 Streamlit 并行跑在不同端口。
+"""
+import html
+import json
+import logging
+import os
+import sys
+import threading
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request, Query
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+_HERE = os.path.dirname(os.path.abspath(__file__)) # webapp/
+_ROOT = os.path.dirname(_HERE) # monitor/（引擎 stock_engine/fund_engine/market_data/ui/news_engine）
+for _p in (_HERE, _ROOT):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+import chart  # noqa: E402  纯数据图表配置（ECharts），无 plotly/streamlit 依赖
+import deps  # noqa: E402
+
+# ---- 启动后台线程：首次全量入库全市场宇宙，随后周期增量刷新报价/新闻/政策 ----
+# 非阻塞：服务立即起，初始化在 daemon 线程跑。UNIVERSE_BG=0 关停；UNIVERSE_REFRESH_SEC 调间隔。
+_stop = threading.Event()
+_bg_thread = None
+
+
+def _run_bg_cycle(full):
+    """后台一次数据初始化/刷新。full=True 含全市场宇宙全量，否则仅刷新报价。"""
+    lg = logging.getLogger("universe")
+    import tools_api  # noqa: E402  惰性导入，避免拖慢 app 启动
+    import universe_engine  # noqa: E402
+    try:
+        if full:
+            lg.info("启动初始化：全市场宇宙入库 …")
+            lg.info("宇宙入库 %s", universe_engine.ingest_all_universe())
+        else:
+            lg.info("周期增量：刷新全市场报价 …")
+            universe_engine.refresh_universe_quotes()
+    except Exception as e:  # 线程永不因单次失败退出
+        lg.error("宇宙入库失败: %s", e)
+    # 全球数据落运行时库：tools.db 的港/日/欧等标的进 stock.db、全球新闻进 news.db，
+    # 使 /stocks /news 页可见；启动即算，不等到访问。随后为有日K源的全球标的算技术指标。
+    try:
+        lg.info("全球数据同步到运行时库 %s", universe_engine.sync_global_to_runtime())
+        if full:
+            lg.info("全球标的指标 %s", universe_engine.compute_global_indicators())
+    except Exception as e:
+        lg.error("全球同步失败: %s", e)
+    try:
+        lg.info("ingest_all（自选K线+新闻+政策）…")
+        lg.info("ingest_all %s", tools_api.ingest_all())
+    except Exception as e:
+        lg.error("ingest_all 失败: %s", e)
+    # 宏观结构化数据：轻量（FRED/VIX/日历）每轮入库；重接口（中国宏观/资金流/
+    # 估值/贵金属）自带 24h 节流，启动全量时 force 执行，周期轮按节流自动跳过。
+    try:
+        import macro_data  # noqa: E402
+        lg.info("宏观轻量 %s", macro_data.ingest_macro_light())
+        lg.info("宏观全量 %s", macro_data.ingest_macro_heavy(force=full))
+    except Exception as e:
+        lg.error("宏观入库失败: %s", e)
+
+
+def _background_refresh_loop():
+    lg = logging.getLogger("universe")
+    interval = int(os.environ.get("UNIVERSE_REFRESH_SEC", "600"))
+    first = True
+    while not _stop.is_set():
+        try:
+            _run_bg_cycle(full=first)
+        except Exception as e:  # 兜底，绝不让线程崩
+            lg.error("后台周期异常: %s", e)
+        first = False
+        if _stop.wait(timeout=interval):
+            break
+    lg.info("后台刷新线程退出")
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    global _bg_thread
+    if os.environ.get("UNIVERSE_BG", "1") != "0":
+        _stop.clear()
+        _bg_thread = threading.Thread(target=_background_refresh_loop,
+                                      name="bg-refresh", daemon=True)
+        _bg_thread.start()
+        logging.getLogger("universe").info("后台刷新线程已启动")
+        # 标的详情全量抓取（按需优先队列 + 增量）：独立后台线程，
+        # 启动先构建待抓队列（增量），再循环逐只抓取；用户访问时 prioritize 排前。
+        if os.environ.get("DETAIL_BG", "1") != "0":
+            try:
+                import detail_fetcher
+                detail_fetcher.fetcher.build_queue()
+                _det_thread = threading.Thread(
+                    target=detail_fetcher.fetcher.loop, name="detail-fetcher", daemon=True)
+                _det_thread.start()
+                logging.getLogger("universe").info("标的详情抓取线程已启动，队列 %d",
+                                                     detail_fetcher.fetcher.status()["queue"])
+            except Exception as e:
+                logging.getLogger("universe").error("标的详情抓取线程启动失败: %s", e)
+        # 新闻按需加载：启动时确保近 5 天全量（不足则新浪 7x24 翻页补足，
+        # 后台渐进，不阻塞启动；后续按需查询走 news_engine.ensure_recent_days）
+        if os.environ.get("NEWS_BG", "1") != "0":
+            try:
+                def _news_warmup():
+                    try:
+                        import news_engine
+                        news_engine.ensure_recent_days(days=5, min_count=2000)
+                        logging.getLogger("universe").info("新闻近5天全量预热完成")
+                    except Exception as e:
+                        logging.getLogger("universe").warning("新闻预热失败: %s", e)
+                threading.Thread(target=_news_warmup, name="news-warmup", daemon=True).start()
+            except Exception as e:
+                logging.getLogger("universe").error("新闻预热线程启动失败: %s", e)
+        # 大宗商品/流动性预热：冷启动后台预取（yfinance 被墙限流回退慢），
+        # 页面首访命中 TTL 缓存即快，不阻塞启动也不阻塞首访同步拉取。
+        try:
+            def _comm_warmup():
+                try:
+                    import tools_api
+                    tools_api.get_commodities()
+                    tools_api.get_global_liquidity()
+                    logging.getLogger("universe").info("大宗商品/流动性预热完成")
+                except Exception as e:
+                    logging.getLogger("universe").warning("商品/流动性预热失败: %s", e)
+            threading.Thread(target=_comm_warmup, name="comm-warmup", daemon=True).start()
+        except Exception as e:
+            logging.getLogger("universe").error("商品预热线程启动失败: %s", e)
+        # 宏观/地缘预热：预取慢源（全球指数/汇率/商品/地缘风险）填充 deps 缓存，
+        # 页面首访/主块轮询直接命中，不在访问时才现拉网络。
+        try:
+            def _web_warmup():
+                try:
+                    import deps
+                    deps.macro_geo(24)  # commodities/global_markets/forex/geo_risk
+                    import macro_data
+                    macro_data.get_macro_snapshot()
+                    logging.getLogger("universe").info("宏观/地缘预热完成")
+                except Exception as e:
+                    logging.getLogger("universe").warning("宏观/地缘预热失败: %s", e)
+            threading.Thread(target=_web_warmup, name="web-warmup", daemon=True).start()
+        except Exception as e:
+            logging.getLogger("universe").error("宏观预热线程启动失败: %s", e)
+    try:
+        yield
+    finally:
+        _stop.set()
+        if _bg_thread is not None:
+            # 后台线程里跑的是全宇宙入库 + 网络抓取，单轮可达数十秒；
+            # 5s 等不到就放弃 join，daemon 线程随进程退出即可。
+            _bg_thread.join(timeout=30)
+
+
+app = FastAPI(title="信息栈", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=os.path.join(_HERE, "static")), name="static")
+# 静态资源版本号（基于可编辑文件 mtime）：改 app.js/theme.css 后重启即变 URL，强制浏览器拉新。
+_STATIC_DIR = os.path.join(_HERE, "static")
+STATIC_VER = str(int(max(
+    (os.path.getmtime(os.path.join(_STATIC_DIR, rel)) for rel in ("js/app.js", "css/theme.css")
+     if os.path.exists(os.path.join(_STATIC_DIR, rel))), default=0)))
+templates = Jinja2Templates(directory=os.path.join(_HERE, "templates"))
+templates.env.globals["STATIC_VER"] = STATIC_VER
+
+
+@app.middleware("http")
+async def _static_no_cache(request, call_next):
+    """缓存策略：静态资源 no-cache（迭代期改 app.js/theme.css 后须拿到新文件）；
+    页面响应 no-store（防浏览器缓存旧内容/旧告警黄牌）。"""
+    response = await call_next(request)
+    if request.url.path.startswith("/static"):
+        response.headers["Cache-Control"] = "no-cache"
+    else:
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+def _render(request, name, **ctx):
+    """渲染模板；若 ctx 含 page/pages 则自动注入分页窗口供 pager 使用。"""
+    ctx.setdefault("request", request)
+    if "page" in ctx and "pages" in ctx:
+        ctx.setdefault("page_window", _page_window(ctx["page"], ctx["pages"]))
+    return templates.TemplateResponse(request, name, ctx)
+
+
+def _page_window(page, pages, radius=2):
+    """返回带省略占位(None)的页码窗口，如 [1,'...',4,5,6,'...',20]。"""
+    if pages <= 7 + 2 * radius:
+        return list(range(1, pages + 1))
+    keep = {1, pages, page}
+    keep.update(range(page - radius, page + radius + 1))
+    keep = {p for p in keep if 1 <= p <= pages}
+    ordered = sorted(keep)
+    out = []
+    prev = 0
+    for p in ordered:
+        if prev and p - prev > 1:
+            out.append(None)
+        out.append(p)
+        prev = p
+    return out
+
+
+templates.env.globals["deps_page_window"] = _page_window
+
+
+def _src_warnings():
+    """顶部黄牌：当前不可达的数据源（尽力而为，读库失败返回空）。"""
+    try:
+        return deps.source_warnings()
+    except Exception:
+        return []
+
+
+templates.env.globals["source_warnings"] = _src_warnings
+
+
+def _is_htmx(request: Request) -> bool:
+    return request.headers.get("HX-Request") == "true"
+
+
+def _chg_cls(v):
+    if v is None:
+        return "flat"
+    return "up" if v > 0 else ("down" if v < 0 else "flat")
+
+
+def _arrow(v):
+    if v is None:
+        return ""
+    return "▲" if v > 0 else ("▼" if v < 0 else "—")
+
+
+def chg_html(v, digits=2):
+    if v is None:
+        return '<span class="flat">—</span>'
+    return f'<span class="{_chg_cls(v)}">{_arrow(v)} {v:+.{digits}f}%</span>'
+
+
+def chg_pill(v, digits=2):
+    """卡片里的涨跌胶囊（表格仍用 chg_html 的纯色文字）。"""
+    if v is None:
+        return '<span class="pill pill--num">—</span>'
+    cls = "up" if v > 0 else ("down" if v < 0 else "")
+    return f'<span class="pill pill--num pill--{cls}">{_arrow(v)} {v:+.{digits}f}%</span>'
+
+
+def state_pill(s):
+    """技术形态标签：多头/空头着色，其余中性。s 来自库，插入 HTML 前转义。"""
+    if not s:
+        return '<span class="flat">—</span>'
+    s = str(s)
+    cls = "up" if "多" in s else ("down" if "空" in s else "")
+    return f'<span class="pill pill--{cls}">{html.escape(s)}</span>'
+
+
+def safe_url(u):
+    """URL 白名单：只放行 http/https（外部抓取的 url 可能被注入 javascript: 等），
+    其余一律退化为 '#'；放行的也做 HTML 属性转义。"""
+    u = str(u or "").strip()
+    low = u.lower()
+    if low.startswith("http://") or low.startswith("https://"):
+        return html.escape(u, quote=True)
+    return "#"
+
+
+def _risk_level(score):
+    """地缘风险指数 → 量测条配色档位。"""
+    if score is None:
+        return "calm"
+    return "hot" if score >= 70 else ("warm" if score >= 40 else "calm")
+
+
+def _last_update(rows):
+    """快照里最新的时间戳。updated_at 为主；兼容修复前的旧行（时间在 bars、updated_at 填 0）。"""
+    vals = [str(v) for r in rows for v in (r.get("updated_at"), r.get("bars"))
+            if v and len(str(v)) >= 10]
+    return max(vals) if vals else ""
+
+
+def assets_text(raw):
+    """LLM 落库的影响资产是 JSON 数组字符串，展示时去掉括号和引号。"""
+    s = (raw or "").strip()
+    if s.startswith("["):
+        try:
+            items = json.loads(s)
+        except ValueError:
+            return s
+        if isinstance(items, list):
+            return " · ".join(str(x).strip() for x in items if str(x).strip())
+    return s
+
+
+templates.env.globals["chg_html"] = chg_html
+templates.env.globals["chg_pill"] = chg_pill
+templates.env.globals["state_pill"] = state_pill
+templates.env.globals["risk_level"] = _risk_level
+templates.env.globals["sparkline"] = chart.sparkline
+templates.env.globals["assets_text"] = assets_text
+# 模板里写 href="{{ url | safe_url }}"（过滤 javascript:/data: 等 scheme）
+templates.env.filters["safe_url"] = safe_url
+
+
+def _risk_tier(score):
+    """地缘风险指数分级：(标签, CSS 类)。与 finance_macro 的分级口径一致。"""
+    if score is None:
+        return ("—", "flat")
+    if score >= 70:
+        return ("避险情绪极强", "down")
+    if score >= 40:
+        return ("避险情绪偏强", "down")
+    if score >= 15:
+        return ("避险情绪温和", "flat")
+    return ("地缘环境平稳", "flat")
+
+
+templates.env.globals["risk_tier"] = _risk_tier
+
+
+def _macro_ctx(hours=24):
+    """汇总宏观/地缘展示所需的派生量（商品卡片 + 风险条 + 驱动新闻）。"""
+    m = deps.macro_geo(hours=hours)
+    c = m["commodities"] or {}
+    comms = []
+    for key, cn in (("crude_oil", "纽约原油"), ("copper", "COMEX 铜")):
+        it = c.get(key) or {}
+        comms.append({
+            "name": "%s · %s" % (cn, it.get("symbol", "")),
+            "price": it.get("price"),
+            "chg": it.get("change_pct"),
+            "sub": "来源：" + (it.get("source") or "—"),
+        })
+    risk = m["geo_risk"] or {}
+    score = risk.get("score")
+    label, cls = _risk_tier(score)
+    # 全球指数 + 港股（indices + hk_stocks）
+    gm = m.get("global_markets") or {}
+    gidx = []
+    for sec in ("indices", "hk_stocks"):
+        for it in gm.get(sec) or []:
+            if it.get("price") is not None:
+                gidx.append({
+                    "name": it.get("name", ""),
+                    "price": it.get("price"),
+                    "chg": it.get("change_pct"),
+                    "sub": "来源：" + (it.get("source") or "—"),
+                })
+    # 外汇汇率（含强制影响备注）
+    fxd = m.get("forex") or {}
+    fx = []
+    for it in fxd.get("pairs") or []:
+        if it.get("rate") is not None:
+            fx.append({
+                "name": it.get("name", ""),
+                "price": it.get("rate"),
+                "chg": it.get("change_pct"),
+                "sub": str(it.get("impact_note") or ""),
+            })
+    return {
+        "comms": comms,
+        "gidx": gidx,
+        "gidx_available": any(x["price"] is not None for x in gidx),
+        "fx": fx,
+        "fx_available": any(x["price"] is not None for x in fx),
+        "risk": risk,
+        "risk_score": score,
+        "risk_hits": risk.get("hits", 0),
+        "risk_detail": risk.get("hits_detail") or [],
+        "risk_label": label,
+        "risk_cls": cls,
+        "hours": hours,
+        "comms_available": any(x["price"] is not None for x in comms),
+    }
+
+
+@app.get("/", response_class=HTMLResponse)
+def home(request: Request):
+    snap = deps.market_snapshot()
+    by_name = {d["name"]: d for d in snap}
+    gold = by_name.get("黄金", {})
+    sp = by_name.get("标普500", {})
+    return _render(request, "pages/home.html", title="首页概览", active="home",
+                   gold=gold, sp=sp, snap=snap)
+
+
+@app.get("/partials/home-live", response_class=HTMLResponse)
+def home_live(request: Request):
+    """首页统计条 + 核心走势片段（htmx 每 30s 局部刷新，不整页重跑）。"""
+    snap = deps.market_snapshot()
+    by_name = {d["name"]: d for d in snap}
+    gold = by_name.get("黄金", {})
+    sp = by_name.get("标普500", {})
+    news = deps.load_news(400, hours=24)  # 统计条与「24小时」口径一致，只数近一天
+    events = deps.load_events(4)
+    tot = deps.news_count(24)  # 不受 400 行截断影响的真实计数
+    src_cnt = len({r[2] for r in news})
+    tones = [r[4] for r in news if r[4] is not None]
+    avg_tone = sum(tones) / len(tones) if tones else 0.0
+    tone_label = "偏利多" if avg_tone > 0.05 else ("偏利空" if avg_tone < -0.05 else "中性")
+    tone_cls = "up" if avg_tone > 0.05 else ("down" if avg_tone < -0.05 else "")
+    histories = [(d["name"], d.get("history") or []) for d in snap if d.get("history")]
+    chart_json = chart.price_chart(histories)
+    import datetime
+    return _render(request, "partials/home_live.html", title="首页概览",
+                   gold=gold, sp=sp, snap=snap, tot=tot, src_cnt=src_cnt,
+                   avg_tone=avg_tone, tone_label=tone_label, tone_cls=tone_cls,
+                   events=events, chart_json=chart_json,
+                   now=datetime.datetime.now().strftime("%H:%M:%S"))
+
+
+@app.get("/stocks", response_class=HTMLResponse)
+def stocks_page(request: Request):
+    return _render(request, "pages/stocks.html", title="股票 / ETF 行情", active="stocks",
+                   markets=["全部", "A股", "美股", "港股", "日股", "欧股", "美洲", "亚太"],
+                   sort_opts=["涨跌幅", "名称", "最新价", "RSI(14)", "20日偏离度"],
+                   tech_opts=["全部", "MACD多头", "MACD空头", "RSI超买(>70)", "RSI超卖(<30)", "均线多头", "均线空头"])
+
+
+@app.get("/partials/stocks-table", response_class=HTMLResponse)
+def stocks_table(request: Request,
+                 market: str = Query("全部"),
+                 sort: str = Query("涨跌幅"),
+                 tech: str = Query("全部"),
+                 kw: str = Query(""),
+                 page: int = Query(1)):
+    # dict(r) 复制一行：snapshot 有 TTL 缓存，直接原地改会污染下一个请求看到的缓存行
+    all_rows = [dict(r) for r in deps.stock_snapshot()]
+    for r in all_rows:
+        ma20 = r.get("ma20")
+        r["ma_dev20"] = ((r["price"] - ma20) / ma20 * 100) if ma20 else None
+        r["chg_pct"] = r.get("change_pct")  # 统一字段名
+    if market == "A股":
+        rows = [r for r in all_rows if r["market"] == "A股"]
+    elif market == "美股":
+        rows = [r for r in all_rows if r["market"] == "美股"]
+    elif market in ("港股", "日股", "欧股", "美洲", "亚太"):
+        rows = [r for r in all_rows if r["market"] == market]
+    else:
+        rows = all_rows
+
+    if tech == "MACD多头":
+        rows = [r for r in rows if r.get("macd_state") == "多头"]
+    elif tech == "MACD空头":
+        rows = [r for r in rows if r.get("macd_state") == "空头"]
+    elif tech == "RSI超买(>70)":
+        rows = [r for r in rows if (r.get("rsi") or 0) > 70]
+    elif tech == "RSI超卖(<30)":
+        rows = [r for r in rows if (r.get("rsi") or 100) < 30]
+    elif tech == "均线多头":
+        rows = [r for r in rows if r.get("ma_state") == "多头"]
+    elif tech == "均线空头":
+        rows = [r for r in rows if r.get("ma_state") == "空头"]
+
+    if kw:
+        kl = kw.strip().lower()
+        rows = [r for r in rows if kl in str(r.get("name", "")).lower()
+                or kl in str(r.get("symbol", "")).lower()]
+
+    sort_field = {"涨跌幅": "chg_pct", "名称": "name", "最新价": "price",
+                  "RSI(14)": "rsi", "20日偏离度": "ma_dev20"}.get(sort, "chg_pct")
+    rows = sorted(rows, key=lambda r: (r.get(sort_field) if r.get(sort_field) is not None else -1e18),
+                  reverse=True)
+    page_rows, pages, page, total = deps.paginate(rows, page)
+    return _render(request, "partials/stocks_table.html", title="股票",
+                   rows=page_rows, page=page, pages=pages, total=total,
+                   market=market, sort=sort, tech=tech,
+                   sort_opts=["涨跌幅", "名称", "最新价", "RSI(14)", "20日偏离度"],
+                   tech_opts=["全部", "MACD多头", "MACD空头", "RSI超买(>70)", "RSI超卖(<30)", "均线多头", "均线空头"],
+                   last=_last_update(all_rows))
+
+
+@app.get("/funds", response_class=HTMLResponse)
+def funds_page(request: Request):
+    return _render(request, "pages/funds.html", title="基金行情", active="funds",
+                   ftypes=["全部", "ETF（场内）", "场外基金"],
+                   sort_opts=["涨跌幅", "名称", "最新价/净值", "盘中估算"])
+
+
+@app.get("/partials/funds-table", response_class=HTMLResponse)
+def funds_table(request: Request,
+                ftype: str = Query("全部"),
+                sort: str = Query("涨跌幅"),
+                kw: str = Query(""),
+                page: int = Query(1)):
+    rows = [dict(r) for r in deps.fund_snapshot()]  # 同 stocks_table：避免污染缓存行
+    for r in rows:
+        r["chg_pct"] = r.get("change_pct")
+    if ftype == "ETF（场内）":
+        rows = [r for r in rows if r.get("type") == "etf"]
+    elif ftype == "场外基金":
+        rows = [r for r in rows if r.get("type") == "offsite"]
+
+    if kw:
+        kl = kw.strip().lower()
+        rows = [r for r in rows if kl in str(r.get("name", "")).lower()
+                or kl in str(r.get("code", "")).lower()]
+    sort_field = {"涨跌幅": "chg_pct", "名称": "name", "最新价/净值": "price",
+                  "盘中估算": "est_change_pct"}.get(sort, "chg_pct")
+    rows = sorted(rows, key=lambda r: (r.get(sort_field) if r.get(sort_field) is not None else -1e18),
+                  reverse=True)
+    page_rows, pages, page, total = deps.paginate(rows, page)
+    return _render(request, "partials/funds_table.html", title="基金",
+                   rows=page_rows, page=page, pages=pages, total=total,
+                   ftype=ftype, sort=sort,
+                   sort_opts=["涨跌幅", "名称", "最新价/净值", "盘中估算"])
+
+
+@app.get("/trends", response_class=HTMLResponse)
+def trends_page(request: Request):
+    snap = deps.market_snapshot()
+    names = [m["name"] for m in snap if m.get("history")]
+    selected = request.query_params.getlist("sel") or names[:2]
+    return _render(request, "pages/trends.html", title="金价走势", active="trends",
+                   names=names, selected=selected)
+
+
+@app.get("/partials/trends-chart", response_class=HTMLResponse)
+def trends_chart(request: Request):
+    dated = deps.dated_history()  # [{name, dates, closes, source}]
+    selected = request.query_params.getlist("sel")
+    series = [(m["name"], m["dates"], m["closes"])
+              for m in dated if m["name"] in selected and m["closes"]]
+    return _render(request, "partials/trends_chart.html", title="金价走势",
+                   chart_json=chart.dated_chart(series))
+
+
+@app.get("/events", response_class=HTMLResponse)
+def events_page(request: Request):
+    return _render(request, "pages/events.html", title="高影响事件", active="events",
+                   dirs=["全部", "bull", "bear", "中性"],
+                   horizons=deps.HORIZON_FILTERS)
+
+
+@app.get("/commodities", response_class=HTMLResponse)
+def commodities_page(request: Request):
+    import tools_api
+    raw = json.loads(tools_api.get_commodities())
+    items = []
+    for k, v in raw.items():
+        hist = tools_api.get_commodities_history(k, 21)
+        def _pct(n):
+            if n <= 0 or len(hist) < n + 1:
+                return None
+            base = hist[-(n + 1)][1]
+            return round((hist[-1][1] - base) / base * 100, 2) if base else None
+        v["chg5"] = _pct(5)
+        v["chg20"] = _pct(20)
+        items.append(v)
+    names = [it["name"] for it in items]
+    selected = request.query_params.getlist("sel") or [it["key"] for it in items[:3]]
+    geo = deps.geo_risk(24)
+    liq = json.loads(tools_api.get_global_liquidity())
+    dxy = next((it for it in liq.get("items", []) if it.get("symbol") == "DX-Y.NYB"), None)
+    return _render(request, "pages/commodities.html", title="大宗商品联动",
+                   active="commodities", items=items, names=names, selected=selected,
+                   geo=geo, dxy=dxy)
+
+
+@app.get("/partials/commodities-chart", response_class=HTMLResponse)
+def commodities_chart(request: Request):
+    import tools_api
+    dated = deps.dated_history()  # [{name, dates, closes, source}]
+    gold = next((m for m in dated if m["name"] == "黄金" and m["closes"]), None)
+    selected = request.query_params.getlist("sel")
+    series = []
+    for code in selected:
+        if code in tools_api._COMMODITY_SINA:
+            meta = tools_api._COMMODITY_SINA[code]
+            hist = tools_api.get_commodities_history(code, 365)
+            if hist:
+                series.append((meta["name"], [d for d, _ in hist], [c for _, c in hist]))
+    if gold:
+        series.append((gold["name"], gold["dates"], gold["closes"]))
+    return _render(request, "partials/commodities_chart.html", title="大宗商品联动",
+                   chart_json=chart.dated_chart(series))
+
+
+@app.get("/partials/events-list", response_class=HTMLResponse)
+def events_list(request: Request,
+                direction: str = Query("全部"),
+                min_mag: int = Query(5),
+                kw: str = Query(""),
+                horizon: str = Query("全部"),
+                relevance: int = Query(0),
+                sort: str = Query("最新"),
+                page: int = Query(1)):
+    rows = deps.load_events_full(500)
+    kw = kw.strip()
+
+    def _dir_of(r):
+        """方向字段可能同时含 bull/bear（LLM 偶尔给混合结论），按利多优先归类，保证统计自洽。"""
+        d = (r[2] or "").lower()
+        return "bull" if "bull" in d else ("bear" if "bear" in d else "neutral")
+
+    if direction in ("bull", "bear", "中性"):
+        want = "neutral" if direction == "中性" else direction
+        rows = [r for r in rows if _dir_of(r) == want]
+    rows = [r for r in rows if (r[3] or 0) >= min_mag]
+    # D：影响区间 / 相关性筛选（老事件新列为 NULL，仅匹配「全部」/低阈值）
+    if horizon not in ("全部", ""):
+        rows = [r for r in rows if r[6] == horizon]
+    if relevance and relevance > 0:
+        rows = [r for r in rows if (r[8] or 0) >= relevance]
+    if kw:
+        rows = [r for r in rows if kw.lower() in str(r[0]).lower() or kw.lower() in str(r[1]).lower()]
+    # D：排序（最新=默认 id 倒序）
+    if sort == "影响度高→低":
+        rows = sorted(rows, key=lambda r: (r[3] or 0), reverse=True)
+    elif sort == "相关性高→低":
+        rows = sorted(rows, key=lambda r: (r[8] if r[8] is not None else -1), reverse=True)
+    elif sort == "区间短→长":
+        rows = sorted(rows, key=lambda r: (r[7] if r[7] is not None else 999))
+    elif sort == "可信度高→低":
+        rows = sorted(rows, key=lambda r: (r[9] if r[9] is not None else -1), reverse=True)
+    # 方向/影响度统计（基于筛选后全量，与 Streamlit 版一致）
+    nbull = sum(1 for r in rows if _dir_of(r) == "bull")
+    nbear = sum(1 for r in rows if _dir_of(r) == "bear")
+    nneutral = len(rows) - nbull - nbear
+    mags = [r[3] for r in rows if r[3] is not None]
+    avg_mag = sum(mags) / len(mags) if mags else 0.0
+    page_rows, pages, page, total = deps.paginate(rows, page, page_size=20)
+    return _render(request, "partials/events_list.html", title="高影响事件",
+                   rows=page_rows, page=page, pages=pages, total=total,
+                   direction=direction, min_mag=min_mag, kw=kw,
+                   horizon=horizon, relevance=relevance, sort=sort,
+                   nbull=nbull, nbear=nbear, nneutral=nneutral, avg_mag=avg_mag)
+
+
+@app.get("/news", response_class=HTMLResponse)
+def news_page(request: Request):
+    sources = ["全部"] + sorted({r[2] for r in deps.load_news(3000)})
+    return _render(request, "pages/news.html", title="财经新闻", active="news",
+                   sources=sources)
+
+
+@app.get("/partials/news-table", response_class=HTMLResponse)
+def news_table(request: Request,
+               kw: str = Query(""),
+               source: str = Query("全部"),
+               sort: str = Query("最新"),
+               hours: int = Query(24),
+               page: int = Query(1)):
+    kw = kw.strip()
+    if kw:
+        # 搜索语义是「全量历史里找」，不受时间窗口限制
+        matched = {r[0] for r in deps.news_search(kw, limit=3000) if r[0]}  # 按标题匹配
+        rows = [r for r in deps.load_news(3000) if r[0] in matched]
+        hours = 0
+    else:
+        # 默认近 24 小时；hours=0 表示全部
+        rows = deps.load_news(3000, hours=hours or None)
+    sources = ["全部"] + sorted({r[2] for r in rows})
+    if source != "全部":
+        rows = [r for r in rows if r[2] == source]
+    if sort == "情绪高→低":
+        rows = sorted(rows, key=lambda r: (r[4] if r[4] is not None else -999), reverse=True)
+    elif sort == "情绪低→高":
+        rows = sorted(rows, key=lambda r: (r[4] if r[4] is not None else 999))
+    page_rows, pages, page, total = deps.paginate(rows, page)
+    return _render(request, "partials/news_table.html", title="新闻",
+                   rows=page_rows, page=page, pages=pages, total=total,
+                   kw=kw, source=source, sort=sort, sources=sources, hours=hours)
+
+
+@app.get("/policies", response_class=HTMLResponse)
+def policies_page(request: Request):
+    all_rows = deps.load_policies()
+    sources = ["全部"] + deps.policy_sources(all_rows)
+    return _render(request, "pages/policies.html", title="宏观政策", active="policies",
+                   sources=sources)
+
+
+@app.get("/partials/policies-table", response_class=HTMLResponse)
+def policies_table(request: Request,
+                   kw: str = Query(""),
+                   source: str = Query("全部"),
+                   region: str = Query("全部"),
+                   page: int = Query(1)):
+    kw = kw.strip()
+    rows = deps.load_policies()
+    sources = ["全部"] + deps.policy_sources(rows)
+    if kw:
+        k = kw.lower()
+        rows = [r for r in rows
+                if k in (r.get("title") or "").lower()
+                or k in (r.get("content") or "").lower()]
+    if source != "全部":
+        rows = [r for r in rows if r.get("source") == source]
+    if region not in ("全部", "国内", "海外"):
+        # region 为具体地区码（CN/US/EU/UK/JP/KR/HK/ME/OT），细分筛选
+        code = region.strip().upper()
+        rows = [r for r in rows
+                if str(r.get("region") or "").strip().upper() == code]
+    elif region == "国内":
+        # fetch_policies 写入的是 CN/US/EU/JP/... 码；upper() 兼容历史小写残留
+        rows = [r for r in rows if str(r.get("region") or "").strip().upper() == "CN"]
+    elif region == "海外":
+        rows = [r for r in rows if str(r.get("region") or "").strip().upper() != "CN"]
+    page_rows, pages, page, total = deps.paginate(rows, page)
+    return _render(request, "partials/policies_table.html", title="宏观政策",
+                   rows=page_rows, page=page, pages=pages, total=total,
+                   kw=kw, source=source, region=region, sources=sources)
+
+
+@app.get("/macro-geo", response_class=HTMLResponse)
+def macro_geo_page(request: Request):
+    """宏观仪表盘（macro_data 结构化序列，服务端渲染，随页面加载刷新）。"""
+    try:
+        import macro_data  # noqa: E402
+        macro = macro_data.get_macro_snapshot()
+    except Exception as e:
+        logging.getLogger("web").warning("宏观快照失败: %s", e)
+        macro = {"series": {}, "real_rate": {"real_rate": None},
+                 "calendar_next": {"events": []}, "updated_at": None}
+    return _render(request, "pages/macro_geo.html", title="宏观 · 地缘政治",
+                   active="macro-geo", macro=macro)
+
+
+@app.get("/partials/macro-geo-refresh", response_class=HTMLResponse)
+def macro_geo_refresh(request: Request, hours: int = Query(24)):
+    """宏观/地缘主块（htmx 每 60s 刷新 + 手动刷新按钮的目标）。"""
+    return _render(request, "partials/macro_geo_refresh.html",
+                   title="宏观 · 地缘政治", m=_macro_ctx(hours), hours=hours)
+
+
+@app.get("/fx", response_class=HTMLResponse)
+def fx_page(request: Request):
+    """汇率大板块：任意币种实时行情 + 自选币种对的历史汇率图表。"""
+    import deps
+    return _render(request, "pages/fx.html", title="汇率", active="fx",
+                    currencies=deps.fx_currency_list(),
+                    default_base="USD", default_quote="CNY")
+
+
+@app.get("/partials/fx-chart", response_class=HTMLResponse)
+def fx_chart(request: Request, base: str = "USD", quote: str = "CNY", days: int = 0):
+    """自选币种对历史汇率图表（切换 base/quote/range 后局部替换并重绘同一图表）。
+
+    days=0 表示全部可用历史；上限 FX_MAX_DAYS（东财日频 K 线追溯硬上限）。"""
+    import deps
+    d = deps.fx_pair_chart(base, quote, days)
+    return _render(request, "partials/fx_chart.html", title="汇率",
+                   spec=d["spec"], max_days=d["max_days"],
+                   currencies=d["currencies"])
+
+
+@app.get("/partials/fx-refresh", response_class=HTMLResponse)
+def fx_refresh(request: Request):
+    """汇率主块（htmx 每 30s 刷新 + 手动刷新按钮的目标）。"""
+    import deps
+    data = deps.forex()
+    pairs = data.get("pairs") or []
+    fx = []
+    for it in pairs:
+        if it.get("rate") is not None:
+            fx.append({
+                "name": it.get("name", ""),
+                "price": it.get("rate"),
+                "chg": it.get("change_pct"),
+                "sub": str(it.get("impact_note") or ""),
+            })
+    return _render(request, "partials/fx_refresh.html", title="汇率",
+                   m={"fx": fx,
+                      "fx_available": any(x["price"] is not None for x in fx),
+                      "fx_impact": data.get("impact_note") or ""})
+
+
+@app.get("/perf", response_class=HTMLResponse)
+def perf_page(request: Request):
+    """服务端性能监控：抓取速度 / DB写入速度 / 系统资源 / 守护进程（独立页面）。"""
+    return _render(request, "pages/perf.html", title="性能监控", active="perf")
+
+
+@app.get("/partials/perf-refresh", response_class=HTMLResponse)
+def perf_refresh(request: Request):
+    """性能主块（htmx 每 5s 刷新）。纯本地采集，不干扰被监控进程。"""
+    import performance
+    data = performance.snapshot()
+    return _render(request, "partials/perf_refresh.html", title="性能监控",
+                   m=data)
+
+
+@app.get("/detail", response_class=HTMLResponse)
+def detail_page(request: Request,
+                kind: str = Query("stock"),
+                code: str = Query("")):
+    stocks = deps.stock_snapshot()
+    funds = deps.fund_snapshot()
+    if not code:
+        if kind == "stock" and stocks:
+            code = stocks[0]["symbol"]
+        elif funds:
+            code = funds[0]["code"]
+    return _render(request, "pages/detail.html", title="标的详情", active="detail",
+                   kind=kind, code=code, stocks=stocks, funds=funds)
+
+
+@app.get("/partials/detail-main", response_class=HTMLResponse)
+def detail_main(request: Request,
+                kind: str = Query("stock"),
+                code: str = Query("")):
+    """工具栏（类型+标的选择）+ 主体容器。切「类型」时重渲染此块，
+    使 code 下拉框跟随新 kind 重新填充（修基金看不了的问题）。"""
+    stocks = deps.stock_snapshot()
+    funds = deps.fund_snapshot()
+    items = stocks if kind == "stock" else funds
+    field = "symbol" if kind == "stock" else "code"
+    valid = {it[field] for it in items}
+    if code not in valid:
+        code = items[0][field] if items else ""
+    return _render(request, "partials/detail_main.html", title="标的详情",
+                   kind=kind, code=code, stocks=stocks, funds=funds)
+
+
+@app.get("/partials/detail-body", response_class=HTMLResponse)
+def detail_body(request: Request,
+                kind: str = Query("stock"),
+                code: str = Query(""),
+                page: int = Query(1)):
+    # 用户查看某标的详情 → 若该标的日K未抓完，立刻提到全量抓取队列队首（加载排前）
+    if kind == "stock" and code:
+        try:
+            import detail_fetcher
+            detail_fetcher.fetcher.prioritize(code)
+        except Exception:
+            pass
+    dates, closes, meta = deps.instrument_history(kind, code)
+    related, terms = deps.related_news(kind, code, meta)
+    chart_json = chart.trend_chart(dates, closes, name=meta.get("name", ""))
+    hi = max(closes) if closes else None
+    lo = min(closes) if closes else None
+    # 相关新闻默认只保留前 10 条，往下用户手动加载（分页 page_size=10）
+    page_rows, pages, page, total = deps.paginate(related, page, page_size=10)
+    return _render(request, "partials/detail_body.html", title="标的详情",
+                   kind=kind, code=code, meta=meta, dates=dates, closes=closes,
+                   chart_json=chart_json, hi=hi, lo=lo,
+                   related=page_rows, page=page, pages=pages, total=total,
+                   terms=terms)
+
+
+# ================= 多因子雷达（/factors + JSON API）=================
+
+def _liquidity_ctx(hours=24):
+    """Tab 1：全球流动性 + 事件雷达 + 地缘风险（派生量汇总）。"""
+    liq = deps.global_liquidity() or {}
+    radar = deps.event_tag_counts(hours) or {}
+    risk = deps.geo_risk(hours) or {}
+    score = risk.get("score")
+    label, cls = _risk_tier(score)
+    items = liq.get("items") or []
+    return {
+        "items": items,
+        "liq_available": any(it.get("level") is not None for it in items),
+        "risk_appetite": liq.get("risk_appetite") or "neutral",
+        "radar": radar,
+        "tag_counts": radar.get("tag_counts") or {},
+        "radar_total": radar.get("total", 0),
+        "risk": risk,
+        "risk_score": score,
+        "risk_label": label,
+        "risk_cls": cls,
+        "risk_hits": risk.get("hits", 0),
+        "risk_detail": risk.get("hits_detail") or [],
+        "hours": hours,
+    }
+
+
+def _sentiment_ctx():
+    """Tab 2：市场广度（涨跌家数）+ 新闻情绪（均值口径同首页）。"""
+    breadth = deps.market_breadth() or {}
+    news = deps.load_news(400)
+    tones = [r[4] for r in news if r[4] is not None]
+    avg_tone = sum(tones) / len(tones) if tones else 0.0
+    tone_label = "偏利多" if avg_tone > 0.05 else ("偏利空" if avg_tone < -0.05 else "中性")
+    tone_cls = "up" if avg_tone > 0.05 else ("down" if avg_tone < -0.05 else "")
+    return {
+        "breadth": breadth,
+        "avg_tone": avg_tone,
+        "tone_label": tone_label,
+        "tone_cls": tone_cls,
+        "tot": len(news),
+        "src_cnt": len({r[2] for r in news}),
+        "news_sample": news[:10],
+    }
+
+
+@app.get("/factors", response_class=HTMLResponse)
+def factors_page(request: Request, hours: int = Query(24)):
+    """多因子雷达页：两 tab（流动性 & 事件雷达 / 情绪·资金·广度）。"""
+    return _render(request, "pages/factors.html", title="多因子雷达",
+                   active="factors", hours=hours)
+
+
+@app.get("/partials/factors-liquidity", response_class=HTMLResponse)
+def factors_liquidity(request: Request, hours: int = Query(24)):
+    """Tab 1 局部：全球流动性卡片 + 事件雷达标签条 + 地缘风险条。"""
+    return _render(request, "partials/factors_liquidity.html",
+                   title="多因子雷达", **_liquidity_ctx(hours))
+
+
+@app.get("/partials/factors-sentiment", response_class=HTMLResponse)
+def factors_sentiment(request: Request):
+    """Tab 2 局部：市场广度 + 新闻情绪。"""
+    return _render(request, "partials/factors_sentiment.html",
+                   title="多因子雷达", **_sentiment_ctx())
+
+
+@app.get("/api/activity")
+def activity_status():
+    """topbar「服务端正在抓取」状态：当前活动抓取任务（无则空列表）。"""
+    import activity
+    return {"active": activity.snapshot()}
+
+
+@app.get("/api/dashboard_data")
+def api_dashboard_data(hours: int = Query(24)):
+    """多因子仪表盘聚合 JSON：流动性 + 事件雷达 + 广度 + 情绪。"""
+    liq = _liquidity_ctx(hours)
+    sent = _sentiment_ctx()
+    import datetime
+    return {
+        "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "liquidity": {
+            "items": liq["items"],
+            "risk_appetite": liq["risk_appetite"],
+            "available": liq["liq_available"],
+        },
+        "event_radar": {
+            "window_hours": hours,
+            "total": liq["radar_total"],
+            "tag_counts": liq["tag_counts"],
+            "geo_risk_score": liq["risk_score"],
+            "geo_risk_label": liq["risk_label"],
+        },
+        "breadth": sent["breadth"],
+        "sentiment": {
+            "avg_tone": round(sent["avg_tone"], 3),
+            "tone_label": sent["tone_label"],
+            "total_news": sent["tot"],
+            "sources": sent["src_cnt"],
+        },
+    }
+
+
+@app.get("/api/event_radar")
+def api_event_radar(hours: int = Query(24)):
+    """事件雷达 JSON：近 N 小时事件标签分布 + 地缘风险指数与命中明细。"""
+    radar = deps.event_tag_counts(hours) or {}
+    risk = deps.geo_risk(hours) or {}
+    label, _cls = _risk_tier(risk.get("score"))
+    return {
+        "window_hours": hours,
+        "total": radar.get("total", 0),
+        "tag_counts": radar.get("tag_counts") or {},
+        "by_region": radar.get("by_region") or {},
+        "geo_risk": {
+            "score": risk.get("score"),
+            "hits": risk.get("hits", 0),
+            "label": label,
+            "detail": risk.get("hits_detail") or [],
+        },
+    }

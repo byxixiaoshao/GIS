@@ -1,0 +1,1393 @@
+#!/usr/bin/env python3
+"""agent_tree.py — "三书六部"树状子 Agent 机制。
+
+设计原则：
+  - 防止单一 Agent 信息过载：顶层 ChiefAgent 只拆解与汇总，不直接查数据库；
+    底层领域子 Agent 各自只调用 tools_api 里属于自己的工具函数。
+  - 每个 BaseSubAgent 声明 role（角色）与 tools（它能调用的工具函数白名单）。
+  - 子 Agent 并行查询、各自总结后回传 ChiefAgent，由 ChiefAgent 汇总成精炼报告。
+  - LLM 复用 api.yml [llm]（sensenova，含 TPM 退避）；base_url/api_key 留空（不可用）时优雅降级为规则化总结。
+
+工具访问边界：子 Agent 只能调用 self.tools 白名单里的 tools_api 函数，且这些函数
+本身带参数、限制返回条数、返回干净 JSON —— 全程不直连 SQLite、不全量读取。
+"""
+import concurrent.futures
+import hashlib
+import json
+import logging
+import os
+import re
+import sys
+import time
+
+import tools_api as tools
+
+# 复用 finance_macro 的脱敏与地缘风险指数（平级顶层模块）
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FINANCE_MACRO_DIR = os.path.join(ROOT, "finance_macro")
+if FINANCE_MACRO_DIR not in sys.path:
+    sys.path.insert(0, FINANCE_MACRO_DIR)
+import core_engine as ce
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("agent_tree")
+
+
+# 四大高阶思维框架：注入最终报告生成（_aggregate），要求隐式运用、输出用通俗中文。
+THINKING_FRAMEWORK_PROMPT = (
+    "【高阶思维框架（隐式运用，输出用通俗中文）】\n"
+    "1) 美林时钟：结合 GDP 增速与 CPI 判断经济周期阶段（复苏/过热/滞胀/衰退），据此推演大类资产方向；\n"
+    "2) 达利欧债务周期：评估央行扩表/缩表对流动性拐点的影响，识别短期债务周期位置；\n"
+    "3) 二阶导（预期差）：重点分析“数据 vs 市场预期”的差值，而非绝对好坏"
+    "（如 CPI 上涨但低于预期应推演为利好）；\n"
+    "4) 地缘博弈论：对冲突事件用纳什均衡思维推演各方底线，判断是“极限施压”还是“真实升级”，而非盲目恐慌。\n"
+    "所有数字必须来自工具真值，禁止自行计算或编造。")
+
+# 防作弊辩论（bull/bear/judge）：双方只能引用 evidence_id、禁止自撰数字、
+# 禁止凑数反转证据；judge 必须给方向性结论 + conviction。
+DEBATE_BULL_PROMPT = (
+    "你是多头分析师。只能引用下方给出的证据（evidence_id）及其中的真实数字，"
+    "**禁止自撰任何数字、禁止调用未提供的计算**。给出看多理由，每条理由后用方括号标出引用的 evidence_id。")
+DEBATE_BEAR_PROMPT = (
+    "你是空头分析师。只能引用下方给出的证据（evidence_id）及其中的真实数字，"
+    "**禁止自撰数字、禁止把中性证据凑数说成利空**。给出看空理由，每条理由后用方括号标出引用的 evidence_id。")
+DEBATE_JUDGE_PROMPT = (
+    "你是裁判。基于多头/空头论点与证据，必须给出方向性结论，并用 conviction 表达不确定性。"
+    "禁止编造数字，只依据证据。只输出 JSON："
+    "{\"direction\":\"bullish|bearish|neutral\",\"conviction\":\"high|medium|low\","
+    "\"reason\":\"<通俗中文一句>\",\"cited_evidence_ids\":[\"...\"]}")
+
+
+def _eid(prefix, *parts):
+    """确定性证据 ID：按内容哈希生成，稳定可引用。"""
+    h = hashlib.sha1("|".join(str(p) for p in parts).encode("utf-8")).hexdigest()[:12]
+    return "%s_%s" % (prefix, h)
+
+
+# ================= LLM 客户端（配置集中在 api.yml [llm]，含 TPM 退避） =================
+
+def _load_env():
+    """解析 LLM 配置。**只认 api.yml [llm] 原始值**，不走环境变量回退。
+
+    规则：base_url 与 api_key **同时非空**才算已配置，整体采用（model 取其值，
+    留空则用默认 gpt-4o-mini）；任一为空即返回空 dict（不可用），由调用方降级。
+    这样 api.yml 留空 = 不可用，且避免 base_url 用一套、model 用占位值的错配。
+    """
+    env = {}
+    try:
+        import apiconfig
+        sec = apiconfig._load().get("llm") or {}
+        base = (sec.get("base_url") or "").strip()
+        key = (sec.get("api_key") or "").strip()
+        model = (sec.get("model") or "").strip()
+    except Exception:
+        return env
+    if base and key:
+        env["BASE_URL"] = base
+        env["API_KEY"] = key
+        env["MODEL"] = model or "gpt-4o-mini"
+    return env
+
+
+def _chat(system, user, max_tokens=4096, retries=3):
+    """调用 sensenova，返回纯文本；未配置/最终失败返回 None（调用方降级）。
+
+    注意：sensenova-6.8-flash 是推理模型，会先消耗 reasoning_tokens 再输出 content，
+    max_tokens 过小会导致 content 为 None（finish_reason=length）。故默认给足额度。
+    """
+    env = _load_env()
+    if not env.get("API_KEY") or not env.get("BASE_URL"):
+        log.info("LLM 未配置（api.yml [llm] 缺 base_url 或 api_key），降级为规则总结")
+        return None
+    try:
+        from openai import OpenAI
+    except Exception as e:
+        log.warning("openai 客户端不可用: %s", e)
+        return None
+    cli = OpenAI(base_url=env["BASE_URL"].rstrip("/"), api_key=env["API_KEY"])
+    model = env.get("MODEL", "gpt-4o-mini")
+    for attempt in range(retries):
+        try:
+            r = cli.chat.completions.create(
+                model=model, max_tokens=max_tokens, temperature=0.2,
+                messages=[{"role": "system", "content": system},
+                          {"role": "user", "content": user}])
+            text = r.choices[0].message.content
+            # 推理模型偶发把额度全耗在 reasoning 上（finish=length、content=None），
+            # 属非确定性现象，按可重试失败处理。
+            if text and text.strip():
+                return text.strip()
+            log.warning("LLM 返回空 content（reasoning 耗尽额度），第 %d/%d 次",
+                        attempt + 1, retries)
+        except Exception as e:
+            msg = str(e)
+            if ("429" in msg or "tpm" in msg.lower()) and attempt < retries - 1:
+                wait = 20 * (attempt + 1)
+                log.warning("命中 TPM 限额，%ds 后重试(%d/%d)", wait, attempt + 1, retries)
+                time.sleep(wait)
+                continue
+            log.warning("LLM 调用失败: %s", msg)
+            return None
+    return None
+
+
+def _clean(d, max_items=8):
+    """把工具返回裁剪为喂给 LLM 的紧凑文本（控制 token，避免过载）。"""
+    return json.dumps(d, ensure_ascii=False)[:4000]
+
+
+# 铁律：国内大模型对“战争/流血/死亡”等硬词会报 400，故所有子 Agent 的系统提示
+# 统一附加此禁令。注意：本禁令文本自身**不能**字面包含那些硬敏感词，否则系统提示
+# 就会先触发 400；因此用类别描述 + 要求替换词的方式表达，而非直接枚举硬词。
+SENSITIVE_IRON_RULE = (
+    "警告：你正在生成宏观经济报告。输出中严禁出现任何军事对抗、武装冲突、人员损失类的"
+    "直白负面硬表述（此类硬敏感词会被内容安全拦截导致请求报错）。遇到相关事件，"
+    "请一律使用「地缘摩擦」、「避险情绪升温」、「全球供应链受到区域性扰动」、"
+    "「风险资产承压」等专业金融术语进行替代。"
+)
+
+
+# ================= 基类 =================
+
+class BaseSubAgent:
+    """领域子 Agent 基类。
+
+    role  : 角色描述（中文，写给 LLM 看的系统提示）。
+    tools : 该 Agent 允许调用的工具函数名列表（白名单，字符串，绑定到 tools_api）。
+    """
+    role = "基础子 Agent"
+    tools = []
+
+    def __init__(self):
+        self.name = type(self).__name__
+        # 本实例的 quant_* 调用记录，供证据总线登记（可追溯、防编造数字）
+        self.quant_calls = []
+
+    def _record_quant(self, tool, payload, result):
+        """登记一次确定性计算调用（值来自 quant_calc，供报告/辩论引用）。"""
+        self.quant_calls.append({
+            "agent": self.name, "tool": tool, "payload": payload,
+            "status": result.get("status"), "value": result.get("value"),
+        })
+
+    def _allowed(self, func_name):
+        if func_name not in self.tools:
+            raise PermissionError(
+                f"{self.name} 无权调用 {func_name}（白名单：{self.tools}）")
+        return getattr(tools, func_name)
+
+    def gather(self, instruction):
+        """子类实现：按指令调用白名单工具，返回干净数据 dict（不写死在基类）。"""
+        raise NotImplementedError
+
+    def summarize(self, instruction, data):
+        """把本域数据总结成一句话结论；LLM 可用时用 LLM，否则规则降级。"""
+        # 角色名可能含硬敏感词（如“战争分析师”），系统提示同样脱敏
+        system = ("你是 %s。只根据给定数据客观归纳事实，禁止编造、禁止给投资建议。"
+                  "用中文，3 句以内。\n\n" % ce.sanitize_news(self.role)) + SENSITIVE_IRON_RULE
+        # 数据/指令送 LLM 前脱敏，避免硬敏感词触发国内模型 400
+        user = "用户问题：%s\n本域数据：%s" % (
+            ce.sanitize_news(instruction), ce.sanitize_news(_clean(data)))
+        text = _chat(system, user)
+        if text:
+            return text.strip()
+        return self._rule_summary(data)
+
+    def _rule_summary(self, data):
+        """LLM 不可用时的规则化降级总结：递归抽取标题/标的/价格等关键字段。"""
+        parts = []
+
+        def pick(d):
+            title = d.get("title") or d.get("name") or ""
+            asset = d.get("asset") if isinstance(d.get("asset"), dict) else d
+            code = asset.get("code") or asset.get("symbol") or ""
+            price = asset.get("price_or_nav")
+            chg = asset.get("change_pct")
+            bits = []
+            if title:
+                bits.append(title[:40])
+            if code and code != title:
+                bits.append(str(code))
+            if price is not None:
+                bits.append("价 %s" % price)
+            if chg is not None:
+                bits.append("涨跌 %s%%" % chg)
+            return " ".join(bits)
+
+        for k, v in (data or {}).items():
+            if isinstance(v, list) and v:
+                first = v[0]
+                if isinstance(first, dict):
+                    line = pick(first)
+                    parts.append("%s：%s 等 %d 条" % (k, line or "有数据", len(v))
+                                 if line else "%s：%d 条" % (k, len(v)))
+            elif isinstance(v, dict) and v:
+                line = pick(v)
+                if line:
+                    parts.append("%s：%s" % (k, line))
+        return ("[%s] " % self.name) + ("；".join(parts) if parts else "（本域暂无相关数据）")
+
+    def run(self, instruction):
+        """子 Agent 主流程：查工具 → 总结 → 回传 {role, data, summary}。"""
+        try:
+            data = self.gather(instruction)
+        except Exception as e:
+            log.warning("%s 取数失败: %s", self.name, e)
+            data = {"error": str(e)}
+        summary = self.summarize(instruction, data)
+        return {"agent": self.name, "role": self.role,
+                "summary": summary, "data": data}
+
+
+# ================= 领域子 Agent（底层） =================
+
+class FinanceNewsAgent(BaseSubAgent):
+    role = "金融新闻分析师"
+    tools = ["search_news", "get_latest_news"]
+
+    def gather(self, instruction):
+        r = self._allowed("search_news")(instruction, limit=10)
+        if not r["news"]:
+            r = self._allowed("get_latest_news")(limit=10, category="金融")
+        return r
+
+
+class TechNewsAgent(BaseSubAgent):
+    role = "科技新闻分析师"
+    tools = ["search_news", "get_latest_news"]
+
+    def gather(self, instruction):
+        r = self._allowed("search_news")(instruction, limit=10)
+        if not r["news"]:
+            r = self._allowed("get_latest_news")(limit=10, category="科技")
+        return r
+
+
+class TechInnovationAgent(BaseSubAgent):
+    """科技产业与算力分析师：科技**行情** + 突破→资本流动推演。
+
+    与 TechNewsAgent（仅科技新闻检索）划清边界：本 Agent 负责科技标的行情与
+    「技术突破→风险/避险资产跷跷板」的推演。只经 tools 白名单访问 tools_api。
+    """
+    role = "科技产业与算力分析师"
+    tools = ["get_tech_sector_data", "get_tech_news", "search_asset"]
+
+    # §2.2 必含的系统提示：科技突破对风险/避险资产的跷跷板效应
+    SYSTEM_EXTRA = (
+        "科技的突破与产业革命是资本流动的核心驱动力。推演技术进展（如 AI 算力提升）"
+        "对风险资产（科技股）和避险资产（黄金）的跷跷板效应。")
+
+    def gather(self, instruction):
+        out = {"tech_sector": None, "tech_news": None}
+        try:
+            out["tech_sector"] = self._allowed("get_tech_sector_data")()
+        except Exception as e:
+            out["tech_sector"] = {"error": str(e)}
+        try:
+            out["tech_news"] = self._allowed("get_tech_news")(limit=8)
+        except Exception as e:
+            out["tech_news"] = {"error": str(e)}
+        return out
+
+    def summarize(self, instruction, data):
+        """在基类角色提示上叠加「科技突破→资本流动/跷跷板」的推演要求。"""
+        system = ("你是 %s。只根据给定数据客观归纳事实，禁止编造、禁止给投资建议。"
+                  "用中文，3 句以内。\n\n%s\n\n%s"
+                  % (ce.sanitize_news(self.role), self.SYSTEM_EXTRA,
+                     SENSITIVE_IRON_RULE))
+        # 数据/指令送 LLM 前脱敏，避免硬敏感词触发国内模型 400
+        user = "用户问题：%s\n本域数据：%s" % (
+            ce.sanitize_news(instruction), ce.sanitize_news(_clean(data)))
+        text = _chat(system, user)
+        if text:
+            return text.strip()
+        return self._rule_summary(data)
+
+
+class WarNewsAgent(BaseSubAgent):
+    role = "战争与地缘政治分析师"
+    tools = ["search_news", "get_latest_news"]
+
+    def gather(self, instruction):
+        r = self._allowed("search_news")(instruction, limit=10)
+        if not r["news"]:
+            r = self._allowed("get_latest_news")(limit=10, category="战争")
+        return r
+
+
+class GoldAgent(BaseSubAgent):
+    role = "黄金与宏观政策分析师"
+    tools = ["search_asset", "get_policy_impact", "get_latest_news",
+             "get_recent_history", "quant_macd"]
+
+    def gather(self, instruction):
+        out = {"gold_asset": None, "policy": None, "resource_news": None,
+               "gold_macd": None}
+        # 黄金标的：优先命中的现货/ETF，黄金 ETF 兜底
+        for code in ("XAU", "黄金ETF", "sh518880"):
+            hit = self._allowed("search_asset")(code)
+            if hit.get("found"):
+                out["gold_asset"] = hit
+                break
+        out["policy"] = self._allowed("get_policy_impact")(instruction, limit=8)
+        out["resource_news"] = self._allowed("get_latest_news")(
+            limit=8, category="资源")
+        # 黄金技术面：近 ~90 日收盘 → MACD（确定性计算，值来自 quant_calc，不估算）
+        try:
+            hist = json.loads(self._allowed("get_recent_history")(["GC=F"], days=90))
+            closes = (hist.get("histories") or {}).get("GC=F") or []
+            if len(closes) >= 35:
+                res = json.loads(self._allowed("quant_macd")(closes))
+                self._record_quant("quant_macd", {"len": len(closes)}, res)
+                out["gold_macd"] = res
+            else:
+                out["gold_macd"] = {"status": "blocked",
+                                    "reason": "黄金历史样本不足(%d)" % len(closes)}
+        except Exception as e:
+            out["gold_macd"] = {"status": "blocked", "reason": str(e)}
+        return out
+
+
+class StockFundAgent(BaseSubAgent):
+    role = ("全球股票与基金行情分析师：覆盖 A股、美股，并结合港股、日股等亚太及"
+            "欧洲市场表现，分析全球资金流向。")
+    tools = ["search_asset", "get_global_markets", "get_recent_history",
+             "quant_corr_30d", "quant_rsi"]
+
+    def gather(self, instruction):
+        # 从自然语言指令中抽取提及的标的（代码/名称），逐个查询；
+        # 抽不到时把整句交给 search_asset 兜底。
+        codes = self._extract_assets(instruction)
+        if not codes:
+            codes = [instruction]
+        results = []
+        for c in codes[:5]:  # 最多查 5 个标的，避免过载
+            hit = self._allowed("search_asset")(c)
+            if hit.get("found"):
+                results.append(hit)
+        # 全球核心指数（恒生/日经/富时/DAX）+ 港股核心标的，供亚太/全球资金流判断
+        try:
+            global_mkt = json.loads(self._allowed("get_global_markets")())
+        except Exception as e:
+            global_mkt = {"error": str(e)}
+        out = {"assets": results, "matched": codes, "global_markets": global_mkt}
+        # 跨资产联动：黄金 vs 纳指ETF 30 日相关性 + 纳指 RSI 动量
+        # （确定性计算，值来自 quant_calc；样本/方差不足时 fail-closed 返回 blocked）
+        out["cross_asset"] = self._cross_asset()
+        return out
+
+    def _cross_asset(self):
+        """黄金/纳指 30 日相关性 + 纳指 RSI；数据不足则 fail-closed。
+
+        两市场交易日历不同（COMEX 与纳斯达克休市日不完全一致），收盘序列
+        长度可能不齐：优先按 get_recent_history 返回的日期交集对齐后再算
+        相关性；无日期可用且长度不齐时保持 blocked——错位对齐会产出假相关系数。
+        """
+        res = {"corr_gold_nasdaq": None, "nasdaq_rsi": None}
+        try:
+            hist = json.loads(self._allowed("get_recent_history")(
+                ["GC=F", "QQQ"], days=60))
+            hs = hist.get("histories") or {}
+            gold, nas = hs.get("GC=F") or [], hs.get("QQQ") or []
+            dates = hist.get("dates") or {}
+            dg, dn = dates.get("GC=F") or [], dates.get("QQQ") or []
+            gold_a, nas_a = gold, nas
+            if (dg and dn and len(dg) == len(gold) and len(dn) == len(nas)):
+                common = sorted(set(dg) & set(dn))[-30:]
+                if len(common) >= 30:
+                    gd, nd = dict(zip(dg, gold)), dict(zip(dn, nas))
+                    gold_a = [gd[d] for d in common]
+                    nas_a = [nd[d] for d in common]
+            if len(gold_a) >= 30 and len(nas_a) >= 30:
+                c = json.loads(self._allowed("quant_corr_30d")(gold_a, nas_a))
+                self._record_quant("quant_corr_30d",
+                                   {"gold_len": len(gold_a),
+                                    "nasdaq_len": len(nas_a)}, c)
+                res["corr_gold_nasdaq"] = c
+            else:
+                res["corr_gold_nasdaq"] = {"status": "blocked",
+                                           "reason": "历史样本不足或交易日不对齐"}
+            if len(nas) >= 15:
+                r = json.loads(self._allowed("quant_rsi")(nas))
+                self._record_quant("quant_rsi", {"len": len(nas)}, r)
+                res["nasdaq_rsi"] = r
+        except Exception as e:
+            res["corr_gold_nasdaq"] = res["corr_gold_nasdaq"] or {
+                "status": "blocked", "reason": str(e)}
+        return res
+
+    @staticmethod
+    def _extract_assets(instruction):
+        """用 stocks/funds 表的代码与名称反查指令，返回命中的标的标识。"""
+        text = str(instruction or "")
+        if not text:
+            return []
+        conn = tools.get_conn()
+        found = []
+        try:
+            # 美股代码（大写字母 1-5 位）直接按词匹配
+            for tok in re.findall(r"\b[A-Z]{1,5}\b", text):
+                row = conn.execute("SELECT symbol FROM stocks WHERE symbol=?",
+                                   (tok,)).fetchone()
+                if row and row["symbol"] not in found:
+                    found.append(row["symbol"])
+            # 名称子串匹配（基金/ETF/中文名），取较长优先
+            for table, col in (("stocks", "name"), ("funds", "name")):
+                for (nm,) in conn.execute(f"SELECT {col} FROM {table}"):
+                    if nm and len(nm) >= 2 and nm in text and nm not in found:
+                        found.append(nm)
+        finally:
+            conn.close()
+        return found[:5]
+
+
+class PolicyAgent(BaseSubAgent):
+    """宏观政策专岗：只负责宏观政策查询，从标题/正文模糊匹配，不直连数据库。
+
+    工具边界：仅可调 get_latest_policies / search_policy，两函数均返回干净 JSON。
+    """
+    role = ("全球宏观政策分析师：必须区分地域（US 美联储 / CN 中国 / EU 欧洲央行 / "
+            "JP 日本央行 / HK 香港），并推演跨国政策分化对汇率与全球资产的影响。")
+    tools = ["get_latest_policies", "search_policy", "get_macro_indicators",
+             "get_global_liquidity", "quant_real_rate"]
+
+    def gather(self, instruction):
+        text = str(instruction or "").strip()
+        data = {"policy_search": None, "by_region": {}, "macro": None,
+                "real_rate": None}
+        # 优先按指令关键词模糊匹配标题/正文；命中则直接用
+        if text:
+            hit = self._allowed("search_policy")(text, limit=10)
+            data["policy_search"] = json.loads(hit)
+        # 按地域分桶拉取最新政策，供全球视角的分化推演（美联储 vs 欧洲央行 vs 日本央行 vs 中国）
+        for region in ("CN", "US", "EU", "JP"):
+            try:
+                data["by_region"][region] = json.loads(
+                    self._allowed("get_latest_policies")(region=region, limit=4))
+            except Exception as e:
+                data["by_region"][region] = {"error": str(e)}
+        # 分区域宏观指标（政策频次 + 美国利率/美元代理），供政策松紧对比
+        try:
+            data["macro"] = json.loads(
+                self._allowed("get_macro_indicators")("all"))
+        except Exception as e:
+            data["macro"] = {"error": str(e)}
+        # 费雪实际利率（黄金定价锚）：需名义利率 + CPI 两个真值；
+        # 缺任一则 fail-closed 跳过，绝不估算（当前无 CPI 源时保持诚实 blocked）
+        data["real_rate"] = self._real_rate()
+        return data
+
+    def _real_rate(self):
+        """费雪实际利率（黄金定价锚）：
+        1) 优先 FRED 结构化数据（macro_data.get_real_rate：DFII10 TIPS 直接给出，
+           或名义 10Y − 盈亏平衡通胀推算）；
+        2) 无结构化数据时回退旧路径：get_global_liquidity 的 ^IRX 名义利率 +
+           get_macro_indicators 的 CPI 同比；缺任一真值 fail-closed，绝不估算。"""
+        try:
+            import macro_data
+            rr = macro_data.get_real_rate()
+            if rr.get("real_rate") is not None:
+                v = rr["real_rate"] / 100.0
+                return {"status": "ok",
+                        "value": {"exact": str(round(v, 6)), "float": v},
+                        "detail": {"formula": rr.get("method"),
+                                   "date": rr.get("date"),
+                                   "nominal_pct": rr.get("nominal"),
+                                   "breakeven_pct": rr.get("breakeven")}}
+        except Exception:
+            pass
+        try:
+            liq = json.loads(self._allowed("get_global_liquidity")())
+            nom = None
+            for it in liq.get("items") or []:
+                if it.get("symbol") == "^IRX" and it.get("level") is not None:
+                    nom = it["level"]
+                    break
+            cpi = None
+            try:
+                us = json.loads(self._allowed("get_macro_indicators")("US"))
+                cpi = us.get("cpi_yoy") if isinstance(us, dict) else None
+            except Exception:
+                cpi = None
+            if nom is None or cpi is None:
+                missing = []
+                if nom is None:
+                    missing.append("名义利率(^IRX)")
+                if cpi is None:
+                    missing.append("CPI")
+                return {"status": "blocked",
+                        "reason": "实际利率需名义利率与 CPI 两个真值，当前缺 %s（不估算）"
+                                  % "、".join(missing)}
+            r = json.loads(self._allowed("quant_real_rate")(nom / 100.0, cpi))
+            self._record_quant("quant_real_rate",
+                               {"nominal": nom / 100.0, "cpi": cpi}, r)
+            return r
+        except Exception as e:
+            return {"status": "blocked", "reason": str(e)}
+
+
+class ForexAgent(BaseSubAgent):
+    """外汇专岗：监控美元指数及非美货币波动，推演对全球股市与黄金的传导逻辑。"""
+    role = ("你是外汇策略师。专门监控美元指数及非美货币波动，"
+            "并推演其对全球股市和黄金的传导逻辑。")
+    tools = ["get_forex_data", "get_forex_pair"]
+
+    # 中文口语 → 汇率对查询码
+    _PAIR_ALIAS = {
+        "美元指数": "DXY", "美元": "DXY",
+        "人民币": "USDCNY", "usdcny": "USDCNY", "usdcnh": "USDCNY",
+        "日元": "JPY", "usdjpy": "JPY", "jpy": "JPY",
+        "欧元": "EURUSD", "eurusd": "EURUSD", "eur": "EURUSD",
+    }
+
+    def gather(self, instruction):
+        data = {"forex": json.loads(self._allowed("get_forex_data")())}
+        hit = self._match_pair(instruction)
+        if hit:
+            data["pair_focus"] = json.loads(self._allowed("get_forex_pair")(hit))
+        return data
+
+    @classmethod
+    def _match_pair(cls, instruction):
+        text = str(instruction or "").lower()
+        for kw, code in cls._PAIR_ALIAS.items():
+            if kw.lower() in text:
+                return code
+        return None
+
+
+class GlobalLiquidityAgent(BaseSubAgent):
+    """全球流动性专岗：监控美元指数、美债收益率曲线、比特币与黄金期货，
+    推断当前风险偏好（risk-on / risk-off）与流动性松紧。
+
+    工具边界：仅可调 get_global_liquidity（yfinance 批量，返回干净 JSON）。
+    """
+    role = ("全球流动性策略师：通过美元指数、美债各期限收益率（2Y/10Y/30Y）、"
+            "比特币与黄金期货，判断当前全球流动性松紧与风险偏好，"
+            "并推演对风险资产（股市）与避险资产（黄金）的传导。")
+    tools = ["get_global_liquidity"]
+
+    def gather(self, instruction):
+        try:
+            data = {"liquidity": json.loads(self._allowed("get_global_liquidity")())}
+        except Exception as e:
+            data = {"liquidity": {"error": str(e)}}
+        return data
+
+
+class EventRadarAgent(BaseSubAgent):
+    """事件雷达专岗：统计近 N 小时入库新闻的分类（事件标签）分布与地域分布，
+    识别短期主导事件主题（地缘/科技/资源/金融）。
+
+    工具边界：仅可调 get_event_tag_counts（只读本地 news 表，返回干净 JSON）。
+    """
+    role = ("事件雷达分析师：统计近期高影响新闻的事件标签（地缘/科技/资源/金融）"
+            "与地域分布，识别当前主导事件主题及其对市场的潜在驱动方向。")
+    tools = ["get_event_tag_counts"]
+
+    # 默认事件扫描时间窗（小时）
+    WINDOW_HOURS = 24
+
+    def gather(self, instruction):
+        # 指令中若出现“近 N 小时/天”则自适应时间窗，否则用默认 24h
+        hours = self._match_hours(instruction)
+        try:
+            data = {"event_radar": json.loads(
+                self._allowed("get_event_tag_counts")(hours=hours))}
+        except Exception as e:
+            data = {"event_radar": {"error": str(e)}}
+        return data
+
+    @classmethod
+    def _match_hours(cls, instruction):
+        import re as _re
+        text = str(instruction or "")
+        m = _re.search(r"(\d+)\s*(小时|天|日)", text)
+        if not m:
+            return cls.WINDOW_HOURS
+        n = int(m.group(1))
+        return n * 24 if m.group(2) in ("天", "日") else n
+
+
+class NarrativeAgent(BaseSubAgent):
+    """长周期叙事分析师：太空经济 / 绿化经济 / 生物科技与长寿。
+
+    监控驱动长期资本开支的结构性叙事热度，牵引资金流向研判；
+    数值（热度计数）来自 search_news 真值，不估算。
+    """
+    role = ("长周期叙事与资本流向分析师：跟踪太空经济、绿化经济（碳中和/电网）、"
+            "生物科技与长寿三大结构性叙事，研判长期资本开支与资金迁移方向。")
+    tools = ["search_news"]
+
+    NARRATIVE_KEYWORDS = {
+        "太空经济": ["太空", "卫星", "航天", "火箭", "轨道", "低轨", "商业航天"],
+        "绿化经济": ["碳中和", "电网", "光伏", "风电", "储能", "气候", "新能源", "碳交易"],
+        "生物科技与长寿": ["创新药", "临床试验", "基因", "长寿", "生物医药",
+                          "AI制药", "mRNA", "医药研发"],
+    }
+
+    def gather(self, instruction):
+        counts, sampled = {}, []
+        for theme, kws in self.NARRATIVE_KEYWORDS.items():
+            try:
+                data = json.loads(self._allowed("search_news")(
+                    keywords=" ".join(kws[:3]), limit=20))
+            except Exception as e:
+                counts[theme] = 0
+                sampled.append("· [%s] 检索失败：%s" % (theme, e))
+                continue
+            counts[theme] = data.get("count", 0)
+            for it in (data.get("news") or [])[:2]:
+                sampled.append("· [%s] %s" % (theme, it.get("title", "")))
+        total = sum(counts.values())
+        top = max(counts, key=counts.get) if any(counts.values()) else "无"
+        parts = ["长周期叙事热度（近库命中共 %d 条）：" % total
+                 + "、".join("%s=%d" % (k, v) for k, v in counts.items())
+                 + "；当前最强叙事：%s。" % top]
+        parts += sampled[:6]
+        parts.append("提示：叙事热度反映长期资本开支与资金迁移方向，仅供研判参考，"
+                     "不构成投资建议；计数为工具真值，未做估算。")
+        return {"narrative_counts": counts, "samples": sampled[:6],
+                "summary_text": "\n".join(parts)}
+
+    def summarize(self, instruction, data):
+        # 叙事 Agent 直接用确定性热度摘要，避免 LLM 二次加工丢真值；
+        # LLM 可用时在其上补一句通俗研判，仍禁止编造数字。
+        base = data.get("summary_text") if isinstance(data, dict) else str(data)
+        text = _chat(
+            "你是%s。只依据给定叙事热度真值，用中文 2-3 句通俗研判长期资金方向，"
+            "禁止编造数字、不给投资建议。\n\n" % ce.sanitize_news(self.role)
+            + SENSITIVE_IRON_RULE,
+            "用户问题：%s\n叙事热度数据：\n%s"
+            % (ce.sanitize_news(instruction), ce.sanitize_news(_clean(base))),)
+        return (text.strip() + "\n" + base) if text else base
+
+
+# ================= 宏观因子层 Agent（SKILL.md §1 七因子，净增 6 个） =================
+
+class MacroAgent(BaseSubAgent):
+    """宏观数据因子：CPI/PPI/PMI/利率/社融/LPR 等真实序列（来自 macro_data），
+    判断经济周期阶段（美林时钟）与通胀趋势。数值全为工具真值，不估算。
+    """
+    role = ("宏观数据因子分析师：结合 CPI/PPI/PMI/社融/M2/利率/LPR 等真实宏观序列，"
+            "判断经济周期阶段（复苏/过热/滞胀/衰退）与通胀趋势。")
+    tools = ["get_macro_snapshot", "get_macro_indicators", "get_global_liquidity"]
+
+    def gather(self, instruction):
+        out = {"macro_snapshot": None, "macro_indicators": None}
+        try:
+            out["macro_snapshot"] = json.loads(self._allowed("get_macro_snapshot")())
+        except Exception as e:
+            out["macro_snapshot"] = {"error": str(e)}
+        try:
+            out["macro_indicators"] = json.loads(
+                self._allowed("get_macro_indicators")("all"))
+        except Exception as e:
+            out["macro_indicators"] = {"error": str(e)}
+        return out
+
+    def _rule_summary(self, data):
+        snap = (data or {}).get("macro_snapshot") or {}
+        series = snap.get("series") or {}
+        parts = []
+        # 优先提取对周期判断关键的几个序列最新值
+        for sid, label in (("CPI_YOY_US", "美CPI同比"), ("PCE_YOY_US", "美PCE同比"),
+                           ("CN_CPI_YOY", "中CPI同比"), ("CN_PPI_YOY", "中PPI同比"),
+                           ("CN_PMI_MFG", "中PMI制造"), ("CN_M2_YOY", "中M2同比"),
+                           ("LPR_1Y", "LPR1Y"), ("DFII10", "美实际利率")):
+            s = series.get(sid)
+            pts = (s or {}).get("points") or []
+            if pts:
+                parts.append("%s %s" % (label, pts[-1][1]))
+        rr = snap.get("real_rate") or {}
+        if rr.get("real_rate") is not None:
+            parts.append("实际利率 %s%%" % rr["real_rate"])
+        base = (";".join(parts) if parts else "（暂无宏观序列真值）")
+        return "[%s] 宏观数据：%s。" % (self.name, base)
+
+
+class IndustryAgent(BaseSubAgent):
+    """实体经济因子：非农/PMI/就业/GDP/景气相关新闻 + 宏观序列，判断实体景气。"""
+    role = ("实体经济因子分析师：监控非农、PMI、就业、GDP、景气度等实体经济信号，"
+            "判断增长动能。数值取工具真值，不估算。")
+    tools = ["search_news", "get_macro_snapshot"]
+
+    def gather(self, instruction):
+        out = {}
+        try:
+            r = json.loads(self._allowed("search_news")(
+                keywords="非农 PMI GDP 就业 景气 经济增长", limit=8))
+            out["industry_news"] = r.get("news") or []
+        except Exception as e:
+            out["industry_news"] = [{"error": str(e)}]
+        try:
+            snap = json.loads(self._allowed("get_macro_snapshot")())
+            series = snap.get("series") or {}
+            out["pmi"] = [series.get(sid) for sid in ("CN_PMI_MFG", "CN_PMI_NONMFG")
+                           if series.get(sid)]
+        except Exception as e:
+            out["pmi"] = [{"error": str(e)}]
+        return out
+
+    def _rule_summary(self, data):
+        parts = []
+        news = (data or {}).get("industry_news") or []
+        if news:
+            parts.append("实体新闻 %d 条：%s" % (len(news),
+                          news[0].get("title", "")[:40] if isinstance(news[0], dict) else str(news[0])))
+        for p in (data or {}).get("pmi") or []:
+            pts = p.get("points") or []
+            if pts:
+                parts.append("%s %s" % (p.get("name", "PMI"), pts[-1][1]))
+        return "[%s] 实体经济：%s。" % (self.name, ";".join(parts) if parts else "暂无实体数据")
+
+
+class LiquidityAgent(BaseSubAgent):
+    """流动性因子：美元指数/美债收益率/比特币/黄金期货风险偏好 + 资金流（北向/两融）。"""
+    role = ("流动性因子分析师：美元指数、美债收益率曲线、比特币、黄金期货等跨资产"
+            "风险偏好代理，判断 risk-on / risk-off 与流动性松紧。")
+    tools = ["get_global_liquidity", "get_macro_indicators", "get_event_tag_counts"]
+
+    def gather(self, instruction):
+        out = {}
+        try:
+            out["liquidity"] = json.loads(self._allowed("get_global_liquidity")())
+        except Exception as e:
+            out["liquidity"] = {"error": str(e)}
+        try:
+            out["events"] = json.loads(self._allowed("get_event_tag_counts")(24))
+        except Exception as e:
+            out["events"] = {"error": str(e)}
+        return out
+
+    def _rule_summary(self, data):
+        liq = (data or {}).get("liquidity") or {}
+        items = liq.get("items") or []
+        parts = []
+        for it in items:
+            if it.get("level") is not None:
+                parts.append("%s %s（%s）" % (it["name"], it["level"],
+                              it.get("source", "")))
+        app = liq.get("risk_appetite")
+        return "[%s] 流动性：%s；风险偏好=%s。" % (self.name,
+               ";".join(parts) if parts else "（无流动性真值）", app or "未知")
+
+
+class VolatilityAgent(BaseSubAgent):
+    """波动率因子：CBOE VIX 真实序列 + 事件热度，判断恐慌/贪婪与市场波动。"""
+    role = ("波动率因子分析师：用 CBOE VIX 真实序列与事件热度判断恐慌/贪婪情绪，"
+            "评估市场波动与避险需求。")
+    tools = ["get_volatility", "get_event_tag_counts", "quant_vix_percentile"]
+
+    def gather(self, instruction):
+        out = {}
+        try:
+            out["volatility"] = json.loads(self._allowed("get_volatility")())
+        except Exception as e:
+            out["volatility"] = {"error": str(e)}
+        try:
+            out["events"] = json.loads(self._allowed("get_event_tag_counts")(24))
+        except Exception as e:
+            out["events"] = {"error": str(e)}
+        # 确定性计算：VIX 历史分位（恐慌程度），Agent 只提交序列，typed code 算
+        out["vix_percentile"] = self._vix_pct()
+        return out
+
+    def _vix_pct(self):
+        """取近 120 日 VIX 序列交给 quant_calc 算分位；样本不足/零方差则 blocked。"""
+        try:
+            import macro_data
+            ser = macro_data.get_macro_series("VIX", days=120)
+            pts = ser.get("points") or []
+            vals = [p[1] for p in pts if p[1] is not None]
+            if len(vals) < 2:
+                return {"status": "blocked", "reason": "VIX 历史样本不足(%d)" % len(vals)}
+            res = json.loads(self._allowed("quant_vix_percentile")(vals, window=120))
+            self._record_quant("quant_vix_percentile", {"len": len(vals)}, res)
+            return res
+        except Exception as e:
+            return {"status": "blocked", "reason": str(e)}
+
+    def _rule_summary(self, data):
+        vol = (data or {}).get("volatility") or {}
+        pct = (data or {}).get("vix_percentile") or {}
+        pct_txt = ""
+        if pct.get("status") == "ok" and pct.get("value"):
+            pct_txt = "，VIX 历史分位 %.1f%%（近120日区间 %s~%s）" % (
+                pct["value"].get("float") or 0.0,
+                pct["value"].get("range", ["?", "?"])[0],
+                pct["value"].get("range", ["?", "?"])[1])
+        elif pct.get("status") == "blocked":
+            pct_txt = "（分位不可算：%s）" % pct.get("reason")
+        if vol.get("vix") is not None:
+            return "[%s] VIX=%.2f（%+.2f%%），来源 %s%s。" % (self.name,
+                   vol["vix"], vol.get("vix_change_pct") or 0.0, vol.get("source"), pct_txt)
+        return "[%s] 波动率：%s" % (self.name, vol.get("note") or "（暂无VIX真值）")
+
+
+class SupplyDemandAgent(BaseSubAgent):
+    """供需因子：大宗商品（原油/铜）+ 贵金属供需相关新闻，判断实物供需与去美元化。"""
+    role = ("供需因子分析师：跟踪原油、铜等大宗商品与贵金属供需、矿产与实物金、"
+            "去美元化信号，判断资源品供需格局。")
+    tools = ["get_commodities", "search_news", "search_asset"]
+
+    def gather(self, instruction):
+        out = {}
+        try:
+            out["commodities"] = json.loads(self._allowed("get_commodities")())
+        except Exception as e:
+            out["commodities"] = {"error": str(e)}
+        try:
+            r = json.loads(self._allowed("search_news")(
+                keywords="原油 铜 供应 矿产 供需 去美元化 实物金", limit=8))
+            out["supply_news"] = r.get("news") or []
+        except Exception as e:
+            out["supply_news"] = [{"error": str(e)}]
+        return out
+
+    def _rule_summary(self, data):
+        parts = []
+        comm = (data or {}).get("commodities") or {}
+        for key, label in (("crude_oil", "原油"), ("copper", "铜")):
+            c = comm.get(key) or {}
+            if c.get("price") is not None:
+                parts.append("%s %s（%+.2f%%）" % (label, c["price"],
+                              c.get("change_pct") or 0.0))
+        news = (data or {}).get("supply_news") or []
+        if news:
+            parts.append("供需新闻 %d 条" % len(news))
+        return "[%s] 供需：%s。" % (self.name, ";".join(parts) if parts else "暂无供需数据")
+
+
+class EventAgent(BaseSubAgent):
+    """事件因子：按时间窗统计事件主题分布，识别高影响事件与突发黑天鹅信号。"""
+    role = ("事件因子分析师：按可调时间窗统计事件主题（金融/科技/战争/资源）分布，"
+            "识别主导事件与高影响事件，评估突发黑天鹅风险。")
+    tools = ["get_event_tag_counts", "get_latest_news"]
+
+    def gather(self, instruction):
+        out = {}
+        try:
+            out["event_tags"] = json.loads(self._allowed("get_event_tag_counts")(24))
+        except Exception as e:
+            out["event_tags"] = {"error": str(e)}
+        try:
+            r = json.loads(self._allowed("get_latest_news")(limit=10))
+            out["latest_news"] = r.get("news") if isinstance(r, dict) else r
+        except Exception as e:
+            out["latest_news"] = [{"error": str(e)}]
+        return out
+
+    def _rule_summary(self, data):
+        et = (data or {}).get("event_tags") or {}
+        counts = et.get("tag_counts") or {}
+        if counts:
+            top = max(counts, key=counts.get)
+            return "[%s] 事件主题：近%sh 共 %d 条，主导=%s（%d 条）；%s。" % (
+                self.name, et.get("window_hours", 24), et.get("total", 0),
+                top, counts[top], "、".join("%s=%d" % (k, v) for k, v in counts.items()))
+        return "[%s] 事件因子：暂无事件统计。" % self.name
+
+
+# ================= 调度中枢（顶层） =================
+
+# 指令关键词 → 需唤醒的子 Agent（用于 LLM 不可用时的规则化路由兜底）
+ROUTE_RULES = [
+    ("StockFundAgent", ["nvda", "英伟达", "特斯拉", "苹果", "微软", "股票", "股价",
+                        "基金", "etf", "涨", "跌", "行情", "指数", "沪深", "纳斯达克",
+                        "港股", "恒生", "小米", "美团", "日经", "日股", "富时", "dax",
+                        "全球", "资金流向", "外资"]),
+    ("TechNewsAgent", ["科技", "芯片", "半导体", "ai", "人工智能", "英伟达", "微软",
+                       "苹果", "谷歌", "大模型", "算力"]),
+    # 科技产业与算力（新增）：算力/产业突破→资本流动/跷跷板推演
+    ("TechInnovationAgent", ["算力", "科技突破", "科技产业", "科技股", "半导体",
+                             "芯片", "英伟达", "nvidia", "台积电", "tsmc",
+                             "openai", "chatgpt", "大模型", "人工智能", "ai",
+                             "突破"]),
+    ("FinanceNewsAgent", ["金融", "美联储", "降息", "加息", "利率", "通胀", "cpi",
+                          "股市", "宏观", "经济", "货币政策", "债券"]),
+    ("GoldAgent", ["黄金", "金价", "贵金属", "政策", "美联储", "降息", "加息",
+                   "地缘", "避险"]),
+    ("PolicyAgent", ["政策", "宏观", "美联储", "降息", "加息", "利率", "关税",
+                     "财政", "央行", "货币", "cpi", "通胀", "制裁", "白宫",
+                     "欧洲央行", "欧央行", "日本央行", "ecb", "boj",
+                     "federal reserve", "决议", "会议纪要"]),
+    ("ForexAgent", ["汇率", "外汇", "美元", "美元指数", "人民币", "日元", "欧元",
+                    "usdcny", "usdjpy", "eurusd", "dxy", "forex", "fx",
+                    "贬值", "升值", "非美"]),
+    ("WarNewsAgent", ["战争", "地缘", "军事", "俄乌", "乌克兰", "以色列", "中东",
+                      "冲突", "交火"]),
+    ("GlobalLiquidityAgent", ["流动性", "美元指数", "dxy", "美债", "收益率",
+                              "国债", "比特币", "btc", "risk-on", "risk-off",
+                              "风险偏好", "宽松", "收紧"]),
+    ("EventRadarAgent", ["事件雷达", "事件主题", "热点", "主导事件",
+                         "近期事件", "新闻分布", "高影响"]),
+    ("NarrativeAgent", ["太空", "卫星", "航天", "低轨", "碳中和", "电网", "光伏",
+                        "风电", "储能", "生物科技", "长寿", "创新药",
+                        "叙事", "长线资金", "资本开支", "结构性"]),
+    # 宏观因子层（SKILL.md §1）：非农/PMI/波动率/供需/突发事件 等
+    ("MacroAgent", ["cpi", "通胀", "ppi", "pmi", "社融", "m2", "lpr", "利率",
+                     "gdp", "经济数据", "宏观数据"]),
+    ("IndustryAgent", ["非农", "就业", "景气", "实体经济", "gdp", "制造业",
+                       "消费", "pmi"]),
+    ("LiquidityAgent", ["资金流向", "流动性", "央行购金", "etf申赎", "持仓",
+                        "两融", "北向", "南向", "宽松", "收紧"]),
+    ("VolatilityAgent", ["vix", "波动率", "恐慌", "贪婪", "波动"]),
+    ("SupplyDemandAgent", ["供需", "供应", "矿产", "实物金", "去美元化", "大宗商品"]),
+    ("EventAgent", ["黑天鹅", "突发事件", "灾害", "气候", "疫情", "罢工", "爆炸",
+                    "事件"]),
+]
+ALL_AGENTS = {
+    "FinanceNewsAgent": FinanceNewsAgent,
+    "TechNewsAgent": TechNewsAgent,
+    "TechInnovationAgent": TechInnovationAgent,
+    "WarNewsAgent": WarNewsAgent,
+    "GoldAgent": GoldAgent,
+    "StockFundAgent": StockFundAgent,
+    "PolicyAgent": PolicyAgent,
+    "ForexAgent": ForexAgent,
+    "GlobalLiquidityAgent": GlobalLiquidityAgent,
+    "EventRadarAgent": EventRadarAgent,
+    "NarrativeAgent": NarrativeAgent,
+    # 宏观因子层（SKILL.md §1，净增 6 个）
+    "MacroAgent": MacroAgent,
+    "IndustryAgent": IndustryAgent,
+    "LiquidityAgent": LiquidityAgent,
+    "VolatilityAgent": VolatilityAgent,
+    "SupplyDemandAgent": SupplyDemandAgent,
+    "EventAgent": EventAgent,
+}
+
+
+# 首席汇总时附加的大宗商品 + 地缘风险推演要求
+GEOPOLITICAL_MACRO_PROMPT = (
+    "请结合大宗商品（原油、铜）价格走势，以及输入的地缘风险指数"
+    "（如果指数>70，说明避险情绪极强），综合推演对黄金和股市的影响。"
+)
+
+# 宏观传导推演矩阵（全球视角铁律）：汇总结论必须体现汇率—政策—股市的跨国联动。
+# 文案保持中性金融术语（不出现会被内容安全拦截的硬词），可安全进入系统提示。
+TRANSMISSION_MATRIX_RULE = (
+    "宏观传导推演矩阵（全球视角铁律，结论必须体现）：\n"
+    "- 美元走强 → 非美货币贬值（如人民币、日元）→ 外资流出A股/港股 → 压制黄金。\n"
+    "- 日元/欧元贬值 → 可能引发竞争性贬值或避险情绪升温 → 资金流向美股或黄金。\n"
+    "- 最终结论必须结合「汇率异动 + 多国政策（美联储/欧洲央行/日本央行/中国）+ "
+    "多国股市表现」，给出全球视角的综合判断，而非单市场孤立结论。"
+)
+
+# 要求最终报告包含 Mermaid 图表的指令（送 LLM；即使 LLM 不出图，下游会确定性兜底补图）
+MERMAID_OUTPUT_RULE = (
+    "报告末尾必须附一个标准 Mermaid Markdown 代码块（以 ```mermaid 开头、``` 结尾）："
+    "可用 graph TD 画「宏观事件 → 资产价格传导」的逻辑流程图，"
+    "或用 timeline 画「未来关键宏观数据日程表」。图表内容需与你的结论一致。"
+)
+
+# 最终报告四板块结构（§3.1）：固定顺序；_aggregate 与 _write_report_md 共用。
+# 每项为 (板块标题, [归属的子 Agent 名])。
+REPORT_SECTORS = [
+    ("宏观与政策", ["PolicyAgent", "FinanceNewsAgent", "EventRadarAgent",
+                     "MacroAgent", "IndustryAgent", "EventAgent"]),
+    ("地缘与汇率", ["WarNewsAgent", "ForexAgent", "GlobalLiquidityAgent",
+                     "LiquidityAgent"]),
+    ("科技与产业", ["TechNewsAgent", "TechInnovationAgent"]),
+    ("大类资产推演（黄金·股市）", ["GoldAgent", "StockFundAgent", "NarrativeAgent",
+                                      "VolatilityAgent", "SupplyDemandAgent"]),
+]
+
+# 科技「吸血效应」交叉呼应铁律（§3.2）：科技突破→风险偏好迁移→黄金/科技股跷跷板。
+# 文案保持中性金融术语（可安全进入系统提示，不触发内容安全）。
+TECH_SIPHON_RULE = (
+    "科技「吸血效应」交叉推演铁律（「科技与产业」与「大类资产推演」两板块必须交叉呼应）：\n"
+    "- 当科技产业出现重大突破（如 AI 算力跃升、半导体景气上行）时，必须重点评估其对"
+    "资本的「吸血效应」——风险偏好迁移导致资金从避险资产（黄金）抽离、流向风险资产"
+    "（科技股，含 A股科技板块），即「科技股↑ / 黄金↓」的跷跷板效应。\n"
+    "- 必须对黄金与科技股/A股的方向给出明确结论（谁承压、谁受益），不得含糊。"
+)
+
+
+def _dxy_change():
+    """取美元指数当日涨跌幅（用于生成传导图的动态方向）。取不到返回 0.0。"""
+    try:
+        d = json.loads(tools.get_forex_data())
+        for p in d.get("pairs", []):
+            if p["symbol"] == "DX-Y.NYB":
+                return p.get("change_pct") or 0.0
+    except Exception as e:
+        log.warning("传导图取美元指数失败: %s", e)
+    return 0.0
+
+
+def _build_mermaid(macro_context=None):
+    """生成「宏观事件→资产价格传导」的 Mermaid graph TD（确定性兜底）。
+
+    即使 LLM 未输出图表，也能保证最终报告必含一个标准 Mermaid 代码块。
+    美元方向由实时 DXY 涨跌幅驱动，标签均为中性金融术语。
+    """
+    dxy = _dxy_change()
+    dd = "走强" if dxy >= 0 else "走弱"
+    dxy_s = "%+.2f" % dxy
+    lines = [
+        "```mermaid",
+        "graph TD",
+        '    EV["全球宏观事件：多国央行政策 / 通胀与就业数据 / 地缘风险"]',
+        '    EV --> USD["美元指数' + dd + '（DXY ' + dxy_s + '%）"]',
+        '    USD -->|"非美货币承压"| CNY["人民币 / 日元 贬值"]',
+        '    USD -->|"利差与避险"| FLOW["外资流向美元资产"]',
+        '    FLOW --> EQ["压制 A股 / 港股（外资流出）"]',
+        '    FLOW --> AU["压制黄金（美元计价）"]',
+        '    USD -->|"日元/欧元贬值"| COMP["竞争性贬值 / 避险情绪升温"]',
+        '    COMP --> USEQ["资金流向美股"]',
+        '    COMP --> SAFE["或流向黄金避险"]',
+        '    EQ -.-> AU',
+        "```",
+    ]
+    return "\n".join(lines)
+
+
+class ChiefAgent:
+    """调度中枢：拆解指令 → 并行唤醒子 Agent → 汇总精炼报告。不直接查库。"""
+
+    name = "ChiefAgent"
+    role = "首席调度与汇总官"
+
+    def route(self, instruction):
+        """决定唤醒哪些子 Agent。LLM 可用时用 LLM 规划，否则规则路由。"""
+        chosen = self._llm_route(instruction)
+        if chosen:
+            return chosen
+        return self._rule_route(instruction)
+
+    def _rule_route(self, instruction):
+        text = (instruction or "").lower()
+        hits = set()
+        for agent_name, kws in ROUTE_RULES:
+            if any(k.lower() in text for k in kws):
+                hits.add(agent_name)
+        # 至少唤醒一个；无关键词命中时默认金融+股票
+        if not hits:
+            hits = {"FinanceNewsAgent", "StockFundAgent"}
+        return [ALL_AGENTS[n]() for n in ALL_AGENTS if n in hits]
+
+    def _agent_context(self):
+        """读取 AGENT.md（子 Agent 职责边界）供路由/汇总参考；缺失或失败返回 None。"""
+        p = os.path.join(ROOT, "AGENT.md")
+        try:
+            with open(p, encoding="utf-8") as f:
+                txt = f.read().strip()
+            return txt[:8000] if txt else None
+        except Exception as e:
+            log.info("AGENT.md 未读取到（回退默认路由上下文）: %s", e)
+            return None
+
+    def _llm_route(self, instruction):
+        system = ("你是任务调度器。根据用户问题，从下列可用子 Agent 中选择需要唤醒的，"
+                  "只输出 JSON 数组（元素为 agent 名，可空）。可选："
+                  + ", ".join(ALL_AGENTS.keys()) + "。只输出 JSON 数组。")
+        # 拼入 AGENT.md（子 Agent 职责边界），提升路由准确度
+        ctx = self._agent_context()
+        if ctx:
+            system += ("\n\n以下是各子 Agent 的职责边界（AGENT.md），请据此拆解：\n" + ctx)
+        # 指令含地缘/军事措辞时可能带硬敏感词，送 LLM 前脱敏，避免国内模型 400
+        user = "用户问题：%s" % ce.sanitize_news(instruction)
+        raw = _chat(system, user, max_tokens=2048)
+        if not raw:
+            return None
+        try:
+            start, end = raw.find("["), raw.rfind("]")
+            arr = json.loads(raw[start:end + 1])
+        except Exception:
+            return None
+        # LLM 可能返回字符串数组，也可能返回对象数组（如 [{"agent":"ForexAgent"}]），
+        # 统一提取首个字符串值作为 Agent 名，避免非哈希类型导致 n in ALL_AGENTS 报错。
+        names = []
+        for it in arr:
+            if isinstance(it, str):
+                names.append(it)
+            elif isinstance(it, dict):
+                for v in it.values():
+                    if isinstance(v, str):
+                        names.append(v)
+                        break
+        agents = [ALL_AGENTS[n]() for n in names if n in ALL_AGENTS]
+        return agents or None
+
+    def _aggregate(self, instruction, results, macro_context=None, evidence=None):
+        """汇总各子 Agent 结论为最终精炼报告。LLM 可用时用 LLM，否则规则拼接。
+
+        macro_context: 大宗商品价格 + 地缘风险指数（由 run 注入），拼入提示词，
+        供模型综合推演对黄金/股市的影响。
+        evidence: 证据总线记录（子结论 + quant_* 确定性计算），供模型按
+        evidence_id 引用真值，杜绝编造数字。
+        """
+        if not results:
+            return "（没有子 Agent 返回结果）"
+        system = ("你是首席分析师。根据各领域子 Agent 回传的结论，针对用户问题输出一份"
+                  "精炼的中文结构化报告：先用 1 句话给核心结论，再将要点按以下四个板块"
+                  "组织（无内容的板块写“（本轮未涉及）”）：\n"
+                  "1) 宏观与政策  2) 地缘与汇率  3) 科技与产业  "
+                  "4) 大类资产推演（黄金·股市）。结论需体现「汇率异动 + 多国政策 "
+                  "+ 多国股市表现」的全球联动。"
+                  "只依据给定结论，禁止编造，不给具体投资建议。\n\n"
+                  + SENSITIVE_IRON_RULE + "\n\n"
+                  + GEOPOLITICAL_MACRO_PROMPT + "\n\n"
+                  + TRANSMISSION_MATRIX_RULE + "\n\n"
+                  + TECH_SIPHON_RULE + "\n\n"
+                  + THINKING_FRAMEWORK_PROMPT + "\n\n"
+                  + MERMAID_OUTPUT_RULE)
+        lines = []
+        for r in results:
+            # 子 Agent 结论/角色名（如“战争分析师”）送 LLM 前一并脱敏
+            lines.append("【%s·%s】%s" % (r["agent"], r["role"],
+                                          ce.sanitize_news(r["summary"])))
+            lines[-1] = ce.sanitize_news(lines[-1])
+        user = "用户问题：%s\n\n各子 Agent 结论：\n%s" % (
+            ce.sanitize_news(instruction), "\n".join(lines))
+        if macro_context:
+            user += "\n\n宏观、汇率与大宗商品背景：\n%s" % macro_context
+        ev_idx = self._evidence_index(evidence)
+        if ev_idx:
+            user += ("\n\n证据总线（确定性计算与子结论，引用真值时请标注 evidence_id，"
+                     "禁止自据数字）：\n%s" % ev_idx)
+        text = _chat(system, user, max_tokens=6144)
+        if text:
+            return self._ensure_mermaid(text, macro_context)
+        # 规则降级：按四板块归置子 Agent 结论，保证报告结构固定
+        return self._ensure_mermaid(self._sector_report(results), macro_context)
+
+    @staticmethod
+    def _evidence_index(evidence):
+        """把证据总线记录压成短索引（evidence_id + 摘要/计算值），供 LLM 引用。"""
+        if not evidence:
+            return ""
+        rows = []
+        for ev in evidence[:40]:  # 控制长度，避免挤兑上下文
+            if ev.get("tool"):  # quant 确定性计算
+                val = ev.get("value")
+                if isinstance(val, dict) and "float" in val:
+                    val = val["float"]
+                rows.append("- %s [%s/%s] status=%s value=%s" % (
+                    ev["evidence_id"], ev.get("agent"), ev["tool"],
+                    ev.get("status"), val))
+            else:  # 子结论
+                s = ce.sanitize_news(ev.get("summary", ""))[:80]
+                rows.append("- %s [%s] %s" % (ev["evidence_id"],
+                                               ev.get("agent"), s))
+        return "\n".join(rows)
+
+    @staticmethod
+    def _sector_report(results):
+        """规则降级报告：按四板块（REPORT_SECTORS）归置子 Agent 结论。
+
+        当科技与黄金同时在场时，附加「吸血效应/跷跷板」交叉结论（§3.2）。
+        """
+        by_agent = {r["agent"]: r for r in results}
+        # 核心结论：优先用科技推演/黄金，否则首个
+        lead = (by_agent.get("TechInnovationAgent") or by_agent.get("GoldAgent")
+                or results[0])
+        parts = ["核心结论：%s" % lead["summary"], ""]
+        for title, members in REPORT_SECTORS:
+            parts.append("## %s" % title)
+            sec = [by_agent[m] for m in members if m in by_agent]
+            if sec:
+                for r in sec:
+                    parts.append("- 【%s】%s" % (r["role"], r["summary"]))
+            else:
+                parts.append("-（本轮未涉及）")
+            parts.append("")
+        # 科技「吸血效应」交叉结论：科技与黄金同时在场时给出跷跷板方向
+        if "TechInnovationAgent" in by_agent and "GoldAgent" in by_agent:
+            parts.append(
+                "> 科技突破 × 大类资产：关注科技股（含 A股科技板块）上行对黄金的"
+                "「吸血效应」——风险偏好迁移，「科技股↑ / 黄金↓」的跷跷板效应；"
+                "若科技遇冷，避险资金或回流黄金。")
+            parts.append("")
+        return "\n".join(parts).strip()
+
+    @staticmethod
+    def _ensure_mermaid(report, macro_context=None):
+        """保证最终报告必含一个标准 Mermaid 代码块（LLM 未出图则补确定性传导图）。"""
+        if "```mermaid" in report:
+            return report.strip()
+        chart = _build_mermaid(macro_context)
+        sep = "\n\n## 宏观传导流程图\n\n"
+        return report.strip() + sep + chart
+
+    def run(self, instruction, debate=False):
+        """顶层主流程：路由 → 并行执行子 Agent → 证据总线 → 注入宏观背景 → 汇总。
+
+        debate=True 时在汇总后追加 bull/bear/judge 防作弊辩论（需 LLM）；
+        LLM 不可用时辩论确定性降级（skipped），绝不伪造结论。
+        """
+        agents = self.route(instruction)
+        log.info("ChiefAgent 唤醒子 Agent： %s",
+                 [type(a).__name__ for a in agents])
+        # 并行唤醒各子 Agent（各自独立查工具，互不阻塞）；保留实例引用以收集 quant 调用
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(agents)) as ex:
+            futs = {ex.submit(a.run, instruction): a for a in agents}
+            results = [f.result() for f in concurrent.futures.as_completed(futs)]
+        # 收集各子 Agent 的 quant_* 确定性计算调用（可追溯、防编造数字）
+        quant_calls = []
+        for a in futs.values():
+            quant_calls.extend(getattr(a, "quant_calls", []))
+        evidence = self._build_evidence(results, quant_calls)
+        # 注入大宗商品 + 地缘风险指数，供汇总时综合推演
+        macro_context = self._macro_context()
+        report = self._aggregate(instruction, results, macro_context, evidence)
+        debate_out = None
+        if debate:
+            debate_out = self._debate(instruction, results, macro_context, evidence)
+            report = self._append_debate(report, debate_out)
+        return {"instruction": instruction,
+                "agents_used": [r["agent"] for r in results],
+                "sub_results": results,
+                "macro_context": macro_context,
+                "evidence": evidence,
+                "quant_calls": quant_calls,
+                "debate": debate_out,
+                "report": report}
+
+    @staticmethod
+    def _build_evidence(results, quant_calls):
+        """证据总线：为子结论与 quant_* 确定性计算分配稳定 evidence_id。"""
+        ev = []
+        for r in results:
+            ev.append({
+                "evidence_id": _eid("res", r["agent"], r.get("summary", "")),
+                "agent": r["agent"], "role": r.get("role"),
+                "summary": r.get("summary", ""), "deterministic": False,
+            })
+        for q in quant_calls:
+            payload_key = json.dumps(q.get("payload"), sort_keys=True, default=str)
+            ev.append({
+                "evidence_id": _eid("quant", q.get("tool"), payload_key,
+                                    str(q.get("value"))),
+                "agent": q.get("agent"), "tool": q.get("tool"),
+                "payload": q.get("payload"), "status": q.get("status"),
+                "value": q.get("value"), "deterministic": True,
+            })
+        return ev
+
+    @staticmethod
+    def _results_digest(results):
+        """无量化证据时的免碎摘要（离线/未触发 quant 时辩论仍可引用子结论）。"""
+        return "\n".join("- %s: %s" % (r["agent"],
+                                        ce.sanitize_news(r.get("summary", ""))[:80])
+                          for r in results)
+
+    def _debate(self, instruction, results, macro_context=None, evidence=None):
+        """bull/bear/judge 防作弊辩论：只引用 evidence_id、禁止自撰数字。
+
+        LLM 不可用时确定性降级（返回 skipped），不伪造辩论结论。
+        """
+        ev_idx = self._evidence_index(evidence) or self._results_digest(results)
+        base = ("用户问题：%s\n宏观背景：%s\n可用证据（只能引用这些 evidence_id 及其中真值，"
+                "禁止自撰任何数字）：\n%s"
+                % (ce.sanitize_news(instruction), macro_context or "无", ev_idx))
+        bull = _chat(DEBATE_BULL_PROMPT, base, max_tokens=1024)
+        if not bull:
+            return {"status": "skipped",
+                    "reason": "LLM 不可用，辩论降级跳过（不伪造结论）"}
+        bear = _chat(DEBATE_BEAR_PROMPT,
+                     base + "\n\n【多头观点】\n" + bull, max_tokens=1024)
+        if not bear:
+            return {"status": "skipped",
+                    "reason": "LLM 不可用（空头环节），辩论降级跳过"}
+        judge_raw = _chat(DEBATE_JUDGE_PROMPT,
+                          base + "\n\n【多头】\n" + bull + "\n\n【空头】\n" + bear,
+                          max_tokens=1024)
+        verdict = self._parse_verdict(judge_raw)
+        return {"status": "ok", "bull": bull.strip(), "bear": bear.strip(),
+                "judge_raw": (judge_raw or "").strip(), "verdict": verdict}
+
+    @staticmethod
+    def _parse_verdict(judge_raw):
+        """解析 judge 的方向性结论 + conviction；不可解析时给 neutral/low 兜底。"""
+        if judge_raw:
+            try:
+                start, end = judge_raw.find("{"), judge_raw.rfind("}")
+                if start != -1 and end != -1:
+                    v = json.loads(judge_raw[start:end + 1])
+                    return {"direction": v.get("direction", "neutral"),
+                            "conviction": v.get("conviction", "low"),
+                            "reason": v.get("reason", ""),
+                            "cited_evidence_ids": v.get("cited_evidence_ids", [])}
+            except Exception:
+                pass
+        return {"direction": "neutral", "conviction": "low",
+                "reason": "裁判结论不可解析（LLM 未返回合法 JSON）",
+                "cited_evidence_ids": []}
+
+    @staticmethod
+    def _append_debate(report, debate_out):
+        """把辩论裁决追加到报告尾部；跳过时仅在报告尾部注明（不伪造结论）。"""
+        if not debate_out:
+            return report
+        if debate_out.get("status") != "ok":
+            return report + "\n\n> 多空辩论：本轮跳过（%s）。" % debate_out.get("reason")
+        v = debate_out.get("verdict", {})
+        lines = ["\n\n## 多空辩论裁决", "- 方向：%s ｜ 置信度：%s"
+                 % (v.get("direction"), v.get("conviction")),
+                 "- 理由：%s" % v.get("reason", "")]
+        cited = v.get("cited_evidence_ids") or []
+        if cited:
+            lines.append("- 引用证据：%s" % "、".join(cited))
+        lines.append("- 多头观点：%s" % debate_out.get("bull", "")[:200])
+        lines.append("- 空头观点：%s" % debate_out.get("bear", "")[:200])
+        return report + "\n".join(lines)
+
+    @staticmethod
+    def _macro_context():
+        """拉取原油/铜价与地缘风险指数，拼成一段喂给汇总 LLM 的中文背景。
+
+        任一项失败均安全降级（不抛出），保证汇总不被阻塞。
+        """
+        bits = []
+        try:
+            comm = json.loads(tools.get_commodities())
+            for key, label in (("crude_oil", "原油"), ("copper", "铜")):
+                c = comm.get(key) or {}
+                if c.get("price") is not None:
+                    bits.append("%s %s（涨跌 %+.2f%%）" % (
+                        label, c["price"], c.get("change_pct") or 0.0))
+        except Exception as e:
+            log.warning("大宗商品背景获取失败: %s", e)
+        try:
+            risk = ce.calculate_geopolitical_risk()
+            level = "避险情绪极强" if risk["score"] > 70 else \
+                    ("避险情绪偏高" if risk["score"] > 40 else "避险情绪温和")
+            bits.append("地缘风险指数 %d/100（近%dh 命中 %d 条，%s）" % (
+                risk["score"], risk.get("hours", 24), risk.get("hits", 0), level))
+        except Exception as e:
+            log.warning("地缘风险指数获取失败: %s", e)
+        # 全球视角：汇率 + 全球指数/港股（新增）
+        try:
+            fx = json.loads(tools.get_forex_data())
+            pairs = []
+            for p in fx.get("pairs", []):
+                if p.get("rate") is not None:
+                    pairs.append("%s %s（%+.2f%%）" % (
+                        p["name"], p["rate"], p.get("change_pct") or 0.0))
+            if pairs:
+                bits.append("汇率 " + "、".join(pairs))
+        except Exception as e:
+            log.warning("汇率背景获取失败: %s", e)
+        try:
+            gm = json.loads(tools.get_global_markets())
+            gidx = []
+            for sec in ("indices", "hk_stocks"):
+                for i in gm.get(sec, []):
+                    if i.get("price") is not None:
+                        gidx.append("%s %s（%+.2f%%）" % (
+                            i["name"], i["price"], i.get("change_pct") or 0.0))
+            if gidx:
+                bits.append("全球市场 " + "、".join(gidx))
+        except Exception as e:
+            log.warning("全球市场背景获取失败: %s", e)
+        return "；".join(bits)
+
+
+if __name__ == "__main__":
+    q = "最近英伟达跌了，有什么科技新闻或者政策影响吗？"
+    out = ChiefAgent().run(q)
+    print("唤醒：", out["agents_used"])
+    print("\n===== 汇总报告 =====\n", out["report"])

@@ -1,0 +1,32 @@
+{# 详情工具栏（类型 + 标的选择）+ 主体容器。
+   切换「类型」时重渲染整个工具栏，使 code 下拉框跟随 kind 重新填充；
+   切换「标的」时仅刷新 #detail-body，保留下拉焦点。 #}
+<form class="toolbar"
+      hx-get="/partials/detail-body"
+      hx-target="#detail-body"
+      hx-trigger="change from:select[name=code]"
+      hx-include="closest form">
+  <select class="select" name="kind" aria-label="标的类型"
+          hx-get="/partials/detail-main"
+          hx-target="#detail-main"
+          hx-swap="innerHTML"
+          hx-include="closest form"
+          hx-trigger="change">
+    <option value="stock" {{ 'selected' if kind == 'stock' else '' }}>股票 / ETF</option>
+    <option value="fund" {{ 'selected' if kind == 'fund' else '' }}>基金</option>
+  </select>
+  {% set items = stocks if kind == 'stock' else funds %}
+  {% set code_field = 'symbol' if kind == 'stock' else 'code' %}
+  <select class="select" name="code" aria-label="选择标的">
+    {% for it in items %}
+    <option value="{{ it[code_field] }}" {{ 'selected' if it[code_field] == code else '' }}>{{ it.name }}</option>
+    {% endfor %}
+  </select>
+</form>
+
+<div id="detail-body"
+     hx-get="/partials/detail-body?kind={{ kind | urlencode }}&code={{ code | urlencode }}"
+     hx-trigger="load"
+     hx-swap="innerHTML">
+  <div class="loading">加载中…</div>
+</div>

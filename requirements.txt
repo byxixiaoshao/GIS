@@ -1,0 +1,30 @@
+# 金融监控系统依赖。
+# 参考环境：容器内 /root/monitor-venv（已装好）；本文件供 Windows 本地重建环境用。
+# 未锁版本：以容器内现有版本为准；本地安装建议 python -m venv 后 pip install -r requirements.txt。
+
+# 数据抓取
+akshare          # tools_api 全量新闻/股票/基金
+yfinance         # finance_macro 美股/流动性行情
+feedparser       # RSS 解析（news_engine / core_engine）
+curl_cffi        # 带 TLS 指纹的 HTTP（Google News RSS 反爬）
+pandas           # GDELT timeline / K线指标计算
+
+# LLM / MCP
+openai           # 商汤 sensenova 兼容端点客户端
+mcp              # MCP server（stdio）
+
+# Web 前端（FastAPI + htmx 版，monitor/webapp）
+fastapi
+uvicorn
+jinja2
+cachetools       # webapp/deps.py TTL 缓存
+
+# 旧版 Streamlit UI（monitor/app.py，与 FastAPI 并行保留）
+streamlit
+plotly
+
+# CLI 渲染
+rich             # finance_macro/main.py 终端表格
+
+# 配置
+pyyaml           # apiconfig.py 的 YAML 配置读取

@@ -1,0 +1,38 @@
+{# 宏观政策表格局部（htmx 搜索/筛选/翻页只换此块） #}
+{% set region_names = {'CN': '中国', 'DOMESTIC': '中国', 'US': '美国', 'EU': '欧盟',
+  'UK': '英国', 'JP': '日本', 'KR': '韩国', 'HK': '香港', 'ME': '中东',
+  'INTL': '其他', 'OT': '其他'} %}
+<div class="note">共 {{ total }} 条 · 第 {{ page }}/{{ pages }} 页{% if kw %} · 关键词「{{ kw }}」{% endif %}{% if source != '全部' %} · 来源「{{ source }}」{% endif %}{% if region != '全部' %} · 地区「{{ region_names.get(region, region) }}」{% endif %}</div>
+<div class="tw tw--cards">
+  <table class="dt dt--text">
+    <thead><tr><th>时间</th><th>地区</th><th>标题 / 摘要</th><th>来源</th></tr></thead>
+    <tbody>
+      {% for p in rows %}
+      {% set rgu = (p.region or '')|trim|upper %}
+      <tr>
+        <td class="dim" data-label="时间">{{ (p.publish_time or '')[:16] }}</td>
+        <td data-label="地区">
+          {# region 码→中文地区名；兼容历史 domestic/intl 值 #}
+          {% set rn = region_names.get(rgu) %}
+          {% if rn %}
+            <span class="pill{% if rgu not in ('CN', 'DOMESTIC') %} pill--accent{% endif %}">{{ rn }}</span>
+          {% else %}—{% endif %}
+        </td>
+        <td class="wrap cell-main" data-label="标题">
+          <a class="ext" href="{{ (p.url or '#') | safe_url }}" target="_blank" rel="noopener noreferrer">{{ p.title }}</a>
+          {% if p.content and p.content != p.title %}
+          <div class="note">{{ p.content[:120] }}{% if (p.content or '')|length > 120 %}…{% endif %}</div>
+          {% endif %}
+        </td>
+        <td class="dim" data-label="来源">{{ p.source or '—' }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="dim">没有符合条件的政策{% if not kw and source == '全部' and region == '全部' %}（数据为空，可先运行 fetch_policies.py 抓取入库）{% endif %}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% with base="/partials/policies-table", extra={'kw': kw, 'source': source, 'region': region}, target="#policies-table" %}
+{% include "partials/pager.html" %}
+{% endwith %}

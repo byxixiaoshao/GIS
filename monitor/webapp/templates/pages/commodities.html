@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block page_sub %}
+<p class="page-sub">全球大宗商品（能源 / 金属 / 农产品）行情与联动 · 能源—经济—政治影响参考 · 近5/20日自采集日起累积</p>
+{% endblock %}
+{% block content %}
+<div class="cards cards--row">
+  <div class="card">
+    <div class="card-label">地缘风险指数</div>
+    <div class="card-value">{{ geo.score }}</div>
+    <div class="card-sub">近24h · {{ geo.hits }} 条驱动</div>
+  </div>
+  <div class="card">
+    <div class="card-label">美元指数 DXY</div>
+    <div class="card-value">{{ dxy.level if dxy else '—' }}</div>
+    <div class="card-sub">{{ dxy.change_pct }}% 当日</div>
+  </div>
+</div>
+
+<div class="table-wrap">
+  <table class="dt">
+    <thead>
+      <tr><th>商品</th><th>最新</th><th>当日</th><th>日内区间</th><th>近5日</th><th>近20日</th></tr>
+    </thead>
+    <tbody>
+      {% for it in items %}
+      <tr>
+        <td class="commodity-cell">
+          <div class="commodity-name">{{ it.name }}</div>
+          <div class="commodity-cat">{{ it.cat }}</div>
+        </td>
+        <td class="num">{{ it.price }}</td>
+        <td class="{{ 'up' if (it.change_pct or 0) > 0 else 'down' if (it.change_pct or 0) < 0 else '' }}">
+          {% if it.change_pct is not none %}
+            {% if (it.change_pct or 0) > 0 %}▲{% elif (it.change_pct or 0) < 0 %}▼{% else %}—{% endif %} {{ it.change_pct }}%
+          {% else %}—{% endif %}
+        </td>
+        <td class="num dim">{{ it.high if it.high is not none else '—' }} / {{ it.low if it.low is not none else '—' }}</td>
+        <td class="{{ 'up' if (it.chg5 or 0) > 0 else 'down' if (it.chg5 or 0) < 0 else '' }}">{{ it.chg5 if it.chg5 is not none else '—' }}</td>
+        <td class="{{ 'up' if (it.chg20 or 0) > 0 else 'down' if (it.chg20 or 0) < 0 else '' }}">{{ it.chg20 if it.chg20 is not none else '—' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<p class="page-sub">联动对照（勾选商品，与黄金同图对比）</p>
+<form class="toolbar toolbar--chips"
+      hx-get="/partials/commodities-chart"
+      hx-target="#commodities-chart"
+      hx-trigger="change from:input[type=checkbox]"
+      hx-include="closest form">
+  {% for it in items %}
+  <label class="chip">
+    <input type="checkbox" name="sel" value="{{ it.key }}" {{ 'checked' if it.key in selected else '' }}>
+    <span class="chip-dot"></span>
+    <span class="chip-text">{{ it.name }}</span>
+  </label>
+  {% endfor %}
+</form>
+
+<div id="commodities-chart"
+     hx-get="/partials/commodities-chart?{% for k in selected %}sel={{ k | urlencode }}{% if not loop.last %}&{% endif %}{% endfor %}"
+     hx-trigger="load"
+     hx-swap="innerHTML">
+  <div class="loading">加载中…</div>
+</div>
+{% endblock %}

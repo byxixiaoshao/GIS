@@ -1,0 +1,32 @@
+# LLM 密钥（明文，绝不提交；.llm.env 已被下方 .* 覆盖，此处仅作说明）
+.llm.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行时产物
+logs/
+*.log
+
+# 本地数据库（含抓取数据，不入库）
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# md 输出目录：只忽略 CLI --mdoc 产物（用户手写文档不受影响）
+md/*_raw_*.md
+md/*_summary_*.md
+
+# 缓存
+cache/
+.pytest_cache/
+
+# 点开头条目：本地状态 / AI 配置 / 备份 / 外部项目等一律忽略；
+# .git 由 git 自身管理无需处理；.gitignore 本身必须保留（可提交）。
+.*
+!.gitignore

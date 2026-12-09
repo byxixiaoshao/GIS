@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block page_sub %}
+<p class="page-sub">ETF 为场内实时价 · 场外基金为最近净值 + 盘中估算 · 点击任意行查看详情 · 仅作研究参考</p>
+{% endblock %}
+{% block content %}
+<div class="filters"
+     hx-get="/partials/funds-table"
+     hx-target="#funds-table"
+     hx-trigger="change from:(.toolbar select), keyup delay:400ms from:(.search-row input[type=search]), submit"
+     hx-include="this">
+  <div class="search-row">
+    <input class="input" type="search" name="kw" placeholder="搜索代码/名称…" aria-label="搜索">
+  </div>
+  <div class="toolbar">
+    <select class="select" name="ftype" aria-label="基金类型">
+      {% for t in ftypes %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
+    </select>
+    <select class="select" name="sort" aria-label="排序">
+      {% for s in sort_opts %}<option value="{{ s }}">{{ s }}</option>{% endfor %}
+    </select>
+  </div>
+</div>
+
+<div id="funds-table" hx-get="/partials/funds-table" hx-trigger="load" hx-swap="innerHTML">
+  <div class="loading">加载中…</div>
+</div>
+{% endblock %}

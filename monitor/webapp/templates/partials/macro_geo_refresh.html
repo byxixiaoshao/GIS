@@ -1,0 +1,75 @@
+{# 宏观/地缘主块：大宗商品 + 全球指数 + 汇率 + 地缘风险指数 + 驱动新闻（每 60s 局部刷新） #}
+
+{% macro quote(it, digits=2) %}
+<div class="card card--{{ 'up' if (it.chg or 0) > 0 else ('down' if (it.chg or 0) < 0 else 'flat') }}">
+  <div class="card-name">{{ it.name }}</div>
+  <div class="card-price">{{ '{:,.{d}f}'.format(it.price, d=digits) if it.price is not none else '—' }}</div>
+  <div class="card-foot">{{ chg_pill(it.chg) | safe }}</div>
+  <div class="card-sub">{{ it.sub }}</div>
+</div>
+{% endmacro %}
+
+<div class="sec"><h2>大宗商品联动</h2></div>
+{% if m.comms_available %}
+<div class="cards">{% for it in m.comms %}{{ quote(it) }}{% endfor %}</div>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  大宗商品行情暂不可用（yfinance 与新浪外盘均未返回）
+</div>
+{% endif %}
+
+<div class="sec"><h2>全球指数 / 港股</h2></div>
+{% if m.gidx_available %}
+<div class="cards">{% for it in m.gidx %}{{ quote(it) }}{% endfor %}</div>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  全球指数 / 港股暂不可用（yfinance 与新浪外部源均未返回）
+</div>
+{% endif %}
+
+<div class="sec"><h2>外汇汇率</h2></div>
+{% if m.fx_available %}
+<div class="cards">{% for it in m.fx %}{{ quote(it, 4) }}{% endfor %}</div>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  外汇汇率暂不可用（yfinance 与新浪外部源均未返回）
+</div>
+{% endif %}
+
+<div class="sec"><h2>地缘风险指数</h2><span class="sec-note">近 {{ m.hours }} 小时</span></div>
+{% set score = m.risk_score %}
+<div class="stats">
+  <div class="stat"><div class="stat-val {{ m.risk_cls }}">{{ score if score is not none else '—' }}<span class="note"> / 100</span></div><div class="stat-label">风险指数</div></div>
+  <div class="stat"><div class="stat-val">{{ m.risk_hits }}</div><div class="stat-label">关键词命中</div></div>
+  <div class="stat"><div class="stat-val sm {{ m.risk_cls }}">{{ m.risk_label }}</div><div class="stat-label">避险情绪</div></div>
+</div>
+<div class="gauge gauge--risk" data-level="{{ risk_level(score) }}" role="img" aria-label="地缘风险指数 {{ score if score is not none else '无数据' }} / 100">
+  <div class="gauge-fill" style="width: {{ (score or 0) }}%"></div>
+</div>
+<p class="note">线性封顶：命中 {{ m.risk_hits }} 条，饱和阈值 15 条 → {{ score }}/100 · ≥70 避险情绪极强</p>
+
+<div class="sec"><h2>近期地缘驱动新闻</h2></div>
+{% if m.risk_detail %}
+<div class="tw tw--cards">
+  <table class="dt dt--text">
+    <thead><tr><th>时间</th><th>标题</th><th>来源</th></tr></thead>
+    <tbody>
+      {% for n in m.risk_detail %}
+      <tr>
+        <td class="dim" data-label="时间">{{ n.time }}</td>
+        <td class="wrap cell-main" data-label="标题">{{ n.title }}</td>
+        <td class="dim" data-label="来源">{{ n.source }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  近 {{ m.hours }} 小时无地缘风险关键词命中的新闻{% if m.risk.error %}（{{ m.risk.error }}）{% endif %}
+</div>
+{% endif %}

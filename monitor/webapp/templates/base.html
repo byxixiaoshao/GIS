@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0a0a0b">
+  <title>{{ title }} · 信息栈</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23f4f4f6' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='24' height='24' rx='6' fill='%230a0a0b' stroke='none'/%3E%3Cpath d='M3 12h4l2.5-6 5 12 2.5-6H21'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/css/theme.css?v={{ STATIC_VER }}">
+  <script src="/static/vendor/htmx.min.js" defer></script>
+  <script src="/static/vendor/echarts.min.js" defer></script>
+</head>
+<body>
+<!-- 图标精灵：内联 SVG，无外部依赖 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <g id="i-home"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></g>
+    <g id="i-stock"><path d="M3 20h18"/><path d="M6 20v-7M11 20V5M16 20v-10M21 20v-5"/></g>
+    <g id="i-fund"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/></g>
+    <g id="i-trend"><path d="m3 17 6-6 4 4 7-8"/><path d="M15 7h5v5"/></g>
+    <g id="i-event"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></g>
+    <g id="i-news"><path d="M4 4h12v16H4z"/><path d="M16 9h4v11h-4"/><path d="M7.5 8.5h5M7.5 12h5M7.5 15.5h3"/></g>
+    <g id="i-policy"><path d="M12 3v18"/><path d="M5 7h14"/><path d="M5 7 2.5 14h5L5 7Z"/><path d="M19 7l-2.5 7h5L19 7Z"/><path d="M8 21h8"/></g>
+    <g id="i-globe"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.8 3 2.8 15 0 18c-2.8-3-2.8-15 0-18Z"/></g>
+    <g id="i-fx"><path d="M4 7h13"/><path d="M13 3l4 4-4 4"/><path d="M20 17H7"/><path d="M11 13l-4 4 4 4"/></g>
+    <g id="i-commodity"><path d="M5 7c0-2.2 14-2.2 14 0v10c0 2.2-14 2.2-14 0V7Z"/><path d="M5 9.5h14"/><path d="M12 7v10"/></g>
+    <g id="i-gauge"><path d="M12 15l3-6"/><path d="M4 15a8 8 0 1 1 16 0"/><path d="M3 19h18"/></g>
+    <g id="i-radar"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5"/><path d="M12 12l6-6"/></g>
+    <g id="i-detail"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></g>
+    <g id="i-refresh"><path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M20 4v5h-5"/></g>
+    <g id="i-menu"><path d="M4 7h16M4 12h16M4 17h16"/></g>
+    <g id="i-close"><path d="m6 6 12 12M18 6 6 18"/></g>
+    <g id="i-more"><path d="M5 12h.01M12 12h.01M19 12h.01"/></g>
+    <g id="i-warn"><path d="M12 4 2.5 20h19L12 4Z"/><path d="M12 10v4.5M12 17.5v.01"/></g>
+    <g id="i-empty"><path d="M3 13h5l2 3h4l2-3h5"/><path d="M5 5h14l2 8v6H3v-6l2-8Z"/></g>
+    <g id="i-github"><path fill="currentColor" d="M12 .5C5.6.5.5 5.6.5 12c0 5.1 3.3 9.4 7.9 10.9.6.1.8-.3.8-.6v-2c-3.2.7-3.9-1.5-3.9-1.5-.5-1.3-1.3-1.7-1.3-1.7-1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.7 1.3 3.4 1 .1-.8.4-1.3.7-1.6-2.6-.3-5.3-1.3-5.3-5.7 0-1.3.5-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.1 0 0 1-.3 3.2 1.2a11 11 0 0 1 5.8 0c2.2-1.5 3.2-1.2 3.2-1.2.6 1.6.2 2.8.1 3.1.8.8 1.2 1.8 1.2 3.1 0 4.4-2.7 5.4-5.3 5.7.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6 4.6-1.5 7.9-5.8 7.9-10.9C23.5 5.6 18.4.5 12 .5Z"/></g>
+    <g id="i-pulse"><path d="M3 12h4l2.5-6 5 12 2.5-6H21"/></g>
+  </defs>
+</svg>
+
+<div class="progress" id="progress" aria-hidden="true"><i></i></div>
+<div class="scrim" id="scrim" aria-hidden="true"></div>
+
+<div class="app">
+  <aside class="side" id="side" aria-label="主导航">
+    <div class="brand">
+      <span class="brand-mark"><img src="/static/img/logo.png" alt="信息栈" class="brand-logo"></span>
+      <span>
+        <span class="brand-name">信息栈</span><br>
+        <span class="brand-sub">简易的信息收集系统</span>
+      </span>
+      <button class="btn btn--ghost btn--icon side-close" type="button" data-action="nav-close" aria-label="关闭导航">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><use href="#i-close"/></svg>
+      </button>
+    </div>
+
+    {% macro item(href, key, icon, label) %}
+      <a href="{{ href }}" class="{{ 'active' if active == key else '' }}" {% if active == key %}aria-current="page"{% endif %}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#{{ icon }}"/></svg>
+        {{ label }}
+      </a>
+    {% endmacro %}
+
+    <div class="nav-group">
+      <div class="nav-label">行情</div>
+      <nav class="nav">
+        {{ item('/', 'home', 'i-home', '首页概览') }}
+        {{ item('/stocks', 'stocks', 'i-stock', '股票 / ETF') }}
+        {{ item('/fx', 'fx', 'i-fx', '汇率') }}
+        {{ item('/funds', 'funds', 'i-fund', '基金') }}
+        {{ item('/trends', 'trends', 'i-trend', '金价走势') }}
+        {{ item('/commodities', 'commodities', 'i-commodity', '大宗商品') }}
+      </nav>
+    </div>
+    <div class="nav-group">
+      <div class="nav-label">资讯</div>
+      <nav class="nav">
+        {{ item('/events', 'events', 'i-event', '高影响事件') }}
+        {{ item('/news', 'news', 'i-news', '新闻') }}
+        {{ item('/policies', 'policies', 'i-policy', '政策') }}
+      </nav>
+    </div>
+    <div class="nav-group">
+      <div class="nav-label">宏观与工具</div>
+      <nav class="nav">
+        {{ item('/macro-geo', 'macro-geo', 'i-globe', '宏观地缘') }}
+        {{ item('/factors', 'factors', 'i-radar', '多因子雷达') }}
+        {{ item('/detail', 'detail', 'i-detail', '标的详情') }}
+        {{ item('/perf', 'perf', 'i-gauge', '性能监控') }}
+      </nav>
+    </div>
+
+    <div class="side-foot">
+      <div class="live"><span class="live-dot"></span>数据自动刷新中</div>
+      <div>仅作研究参考，不构成投资建议</div>
+      <a class="repo-link" href="https://github.com/byxixiaoshao/GIS" target="_blank" rel="noopener noreferrer">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><use href="#i-github"/></svg>
+        <span>开源仓库 · AGPL-3.0</span>
+      </a>
+    </div>
+  </aside>
+
+  <div class="main-wrap">
+    <header class="topbar">
+      <button class="btn btn--ghost btn--icon" type="button" data-action="nav-open" aria-label="打开导航">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><use href="#i-menu"/></svg>
+      </button>
+      <span class="topbar-title">{{ title }}</span>
+      <span class="topbar-activity" id="activity-status" aria-live="polite">空闲</span>
+      <button class="btn btn--ghost btn--icon" type="button" data-action="refresh" aria-label="刷新数据">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-refresh"/></svg>
+      </button>
+    </header>
+
+    <main class="main">
+      <header class="page-head">
+        <div>
+          <h1 class="page-title">{{ title }}</h1>
+          {% block page_sub %}{% endblock %}
+        </div>
+        <div class="page-actions">{% block page_actions %}{% endblock %}</div>
+      </header>
+
+      {% set _warns = source_warnings() %}
+      {% if _warns %}
+      <details class="alert">
+        <summary>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-warn"/></svg>
+          {{ _warns|length }} 个数据源暂时不可达 · {{ _warns[0].source }}：{{ _warns[0].reason }}
+        </summary>
+        <ul>
+          {% for w in _warns %}<li>{{ w.source }}：{{ w.reason }}</li>{% endfor %}
+        </ul>
+      </details>
+      {% endif %}
+
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+
+  <nav class="tabbar" aria-label="快捷导航">
+    <a href="/" class="{{ 'active' if active == 'home' else '' }}">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-home"/></svg>首页
+    </a>
+    <a href="/stocks" class="{{ 'active' if active == 'stocks' else '' }}">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-stock"/></svg>股票
+    </a>
+    <a href="/news" class="{{ 'active' if active == 'news' else '' }}">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-news"/></svg>新闻
+    </a>
+    <a href="/macro-geo" class="{{ 'active' if active == 'macro-geo' else '' }}">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-globe"/></svg>宏观
+    </a>
+    <button type="button" data-action="nav-open" class="{{ 'active' if active in ('funds','trends','commodities','events','policies','factors','detail') else '' }}">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><use href="#i-more"/></svg>更多
+    </button>
+  </nav>
+</div>
+
+<script src="/static/js/app.js?v={{ STATIC_VER }}" defer></script>
+</body>
+</html>

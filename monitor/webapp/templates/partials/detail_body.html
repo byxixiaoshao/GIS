@@ -1,0 +1,71 @@
+{# 标的详情主体局部（htmx 切换标的 / 相关新闻翻页只换此块） #}
+<div class="sec">
+  <h2>{{ meta.name or code }}</h2>
+  <span class="sec-note">{{ code }}</span>
+</div>
+
+{% if closes %}
+{% set span = closes[-1] - closes[0] %}
+{% set span_pct = (span / closes[0] * 100) if closes[0] else 0 %}
+<div class="stats">
+  <div class="stat"><div class="stat-val">{{ '{:,.2f}'.format(closes[-1]) }}</div><div class="stat-label">最新收盘</div></div>
+  <div class="stat"><div class="stat-val {{ 'up' if span_pct > 0 else ('down' if span_pct < 0 else '') }}">{{ '%+.2f%%' | format(span_pct) }}</div><div class="stat-label">区间涨跌</div></div>
+  <div class="stat"><div class="stat-val">{{ '{:,.2f}'.format(hi) if hi is not none else '—' }}</div><div class="stat-label">区间最高</div></div>
+  <div class="stat"><div class="stat-val">{{ '{:,.2f}'.format(lo) if lo is not none else '—' }}</div><div class="stat-label">区间最低</div></div>
+</div>
+
+{% if chart_json %}
+<div class="chart" data-chart='{{ chart_json | tojson }}' data-range-default="1y">
+  <div class="chart-tools">
+    <div class="seg" data-chart-range role="group" aria-label="时间区间">
+      <button type="button" data-range="1m">1月</button>
+      <button type="button" data-range="3m">3月</button>
+      <button type="button" data-range="6m">6月</button>
+      <button type="button" data-range="1y">1年</button>
+      <button type="button" data-range="all">全部</button>
+    </div>
+    <span class="note">拖拽或双指缩放 · 悬停查看数值</span>
+  </div>
+  <div class="chart-canvas"></div>
+</div>
+{% endif %}
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  暂无历史走势数据
+</div>
+{% endif %}
+
+<div class="sec"><h2>相关新闻</h2><span class="sec-note">共 {{ total }} 条</span></div>
+{% if related %}
+<div class="tw tw--cards">
+  <table class="dt dt--text">
+    <thead><tr><th>时间</th><th>标题</th><th>来源</th><th class="r">情绪</th></tr></thead>
+    <tbody>
+      {% for title, url, src, ts, tone in related %}
+      <tr>
+        <td class="dim" data-label="时间">{{ (ts or '')[:16] }}</td>
+        <td class="wrap cell-main" data-label="标题"><a class="ext" href="{{ url | safe_url }}" target="_blank" rel="noopener noreferrer">{{ title }}</a></td>
+        <td data-label="来源">{{ src }}</td>
+        <td class="r" data-label="情绪">
+          {% if tone is not none %}
+            <span class="pill pill--num pill--{{ 'up' if tone > 0 else ('down' if tone < 0 else '') }}">{{ '%+.3f' | format(tone) }}</span>
+          {% else %}<span class="flat">—</span>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  暂无相关新闻
+</div>
+{% endif %}
+
+{% with base="/partials/detail-body", extra={'kind': kind, 'code': code}, target="#detail-body" %}
+{% include "partials/pager.html" %}
+{% endwith %}
+
+{% if terms %}<p class="note">匹配关键词：{{ terms | join(' · ') }}</p>{% endif %}

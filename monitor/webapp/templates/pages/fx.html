@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block page_sub %}
+<p class="page-sub">任意货币之间的汇率换算与历史追溯 · 全量币种以美元为中介三角换算 · 日频历史可追溯到约 11 年前（东财外汇板块，145 个货币对）</p>
+{% endblock %}
+{% block page_actions %}
+<button class="btn" type="button" data-action="refresh">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-refresh"/></svg>
+  立即刷新
+</button>
+{% endblock %}
+{% block content %}
+<form class="toolbar"
+      hx-get="/partials/fx-chart"
+      hx-target="#fx-chart"
+      hx-swap="innerHTML"
+      hx-trigger="change from:select"
+      hx-include="closest form">
+  <label class="fx-pick">
+    <select name="base">
+      {% for c in currencies.usable %}
+      <option value="{{ c }}" {{ 'selected' if c == default_base else '' }}>{{ c }}{{ ' · ' ~ currencies.names[c] if c in currencies.names else '' }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button class="btn" type="button" id="fx-reverse">⇄ 反向</button>
+  <label class="fx-pick">
+    <select name="quote">
+      {% for c in currencies.usable %}
+      <option value="{{ c }}" {{ 'selected' if c == default_quote else '' }}>{{ c }}{{ ' · ' ~ currencies.names[c] if c in currencies.names else '' }}</option>
+      {% endfor %}
+    </select>
+  </label>
+</form>
+
+<p class="fx-note">共 {{ currencies.usable | length }} 个可换算币种 · 换算式：<b id="fx-formula">1 {{ default_base }} = ? {{ default_quote }}</b></p>
+
+<div id="fx-chart"
+     hx-get="/partials/fx-chart?base={{ default_base | urlencode }}&quote={{ default_quote | urlencode }}"
+     hx-trigger="load"
+     hx-swap="innerHTML">
+  <div class="loading">加载中…</div>
+</div>
+
+<div class="sec"><h2>实时汇率行情</h2><span class="sec-note">核心货币对 · 每 30 秒自动更新</span></div>
+<div id="fx-refresh" data-poll="30" data-poll-url="/partials/fx-refresh">
+  <div class="loading">加载中…</div>
+</div>
+
+<script>
+  // 反向：交换基础/报价币种并派发 change，由 htmx 重新拉取历史并重绘同一图表。
+  // 币种切换（含下拉组件选中）同步顶部换算式。
+  (function () {
+    var form = document.querySelector("form.toolbar");
+    function updateFormula() {
+      var sels = form ? form.querySelectorAll("select") : [];
+      var f = document.getElementById("fx-formula");
+      if (f && sels.length >= 2) f.textContent = "1 " + sels[0].value + " = ? " + sels[1].value;
+    }
+    function syncLabels() {
+      // 反向直接改 select.value（不经组件选中），需手动同步组件显示文本。
+      form.querySelectorAll(".ss").forEach(function (w) {
+        var sel = w.querySelector("select");
+        var lab = w.querySelector(".ss-label");
+        if (sel && lab && sel.selectedIndex >= 0)
+          lab.textContent = sel.options[sel.selectedIndex].textContent;
+      });
+    }
+    if (form) form.addEventListener("change", updateFormula);
+    var btn = document.getElementById("fx-reverse");
+    if (btn) {
+      btn.addEventListener("click", function () {
+        var sels = form ? form.querySelectorAll("select") : [];
+        if (sels.length < 2) return;
+        var a = sels[0], b = sels[1], t = a.value;
+        a.value = b.value; b.value = t;
+        updateFormula();
+        syncLabels();
+        a.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    }
+  })();
+</script>
+{% endblock %}

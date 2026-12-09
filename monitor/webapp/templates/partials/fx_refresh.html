@@ -1,0 +1,24 @@
+{# 汇率主块：多国货币对 + 影响备注（每 30s 局部刷新） #}
+
+{% macro fx_card(it, digits=4) %}
+<div class="card card--{{ 'up' if (it.chg or 0) > 0 else ('down' if (it.chg or 0) < 0 else 'flat') }}">
+  <div class="card-name">{{ it.name }}</div>
+  <div class="card-price">{{ '{:,.{d}f}'.format(it.price, d=digits) if it.price is not none else '—' }}</div>
+  <div class="card-foot">{{ chg_pill(it.chg) | safe }}</div>
+  <div class="card-sub">{{ it.sub }}</div>
+</div>
+{% endmacro %}
+
+<div class="sec"><h2>主要货币汇率</h2><span class="sec-note">美元指数 + 全球主要货币对</span></div>
+{% if m.fx_available %}
+<div class="cards">{% for it in m.fx %}{{ fx_card(it) }}{% endfor %}</div>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  汇率暂不可用（yfinance 与新浪外部源均未返回）
+</div>
+{% endif %}
+
+{% if m.fx_impact %}
+<p class="note">{{ m.fx_impact }}</p>
+{% endif %}

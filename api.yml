@@ -1,0 +1,74 @@
+# ============================================================================
+# 金融监控系统 —— 统一数据源 / API 配置
+# ----------------------------------------------------------------------------
+# 所有外部数据源集中在此。每个源可写：
+#   enabled : 是否启用（false 则该源整体跳过，不发任何请求）
+#   url     : 该源的基础地址（代码据此拼接具体端点）
+#   key     : 认证密钥（留空 = 未配置；该源需认证的功能自动跳过，免 key 功能不受影响）
+#
+# 规则：key 为空不报错、不发认证请求，系统退回到该源的免 key 能力或本地缓存。
+# 本文件含密钥，属敏感配置，请勿提交到公共仓库。
+# ============================================================================
+
+# ---- LLM（新闻多空标注；可选）-------------------------------------------
+# 未配置时 analyzer 自动禁用，新闻仍正常抓取展示，只是没有多空标注。
+llm:
+  enabled: true
+  base_url: ""
+  api_key: ""
+  model: ""
+
+# ---- 黄金（gold-api.com）-------------------------------------------------
+# 现货实时价：免 key，始终可用。
+# OHLC 日线历史：需 key（免费注册 https://gold-api.com）。key 留空则不发认证请求，
+#   退回到现货逐日累积到 data/gold_daily.csv。
+gold:
+  enabled: true
+  base_url: "https://api.gold-api.com"
+  api_key: ""           # gold-api.com 免费注册后填入；留空仅影响 OHLC 历史
+
+# ---- 标普 500（FRED，免 key）--------------------------------------------
+# 日线 CSV，无需认证。
+sp500:
+  enabled: true
+  base_url: "https://fred.stlouisfed.org/graph/fredgraph.csv"
+  series_id: "SP500"
+
+# ---- A股 / 美股 行情与日K（新浪，免 key）--------------------------------
+sina:
+  enabled: true
+  realtime_url: "https://hq.sinajs.cn/list="
+  referer: "https://finance.sina.com.cn/"
+
+# ---- 基金 净值 / ETF 日K（东方财富，免 key）-----------------------------
+eastmoney:
+  enabled: true
+  nav_url: "https://api.fund.eastmoney.com/f10/lsjz"
+  kline_url: "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+  nav_referer: "https://fundf10.eastmoney.com/"
+
+# ---- 宏观数据源（FRED / CBOE-VIX / ForexFactory日历 / 华尔街见闻，免 key）----
+# 各字段为数据源基础地址；留空则用代码内置默认值。
+macro:
+  enabled: true
+  fred_csv: "https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}"
+  vix_csv: "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv"
+  ff_calendar: "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+  wscn_lives: "https://api-one-wscn.awtmt.com/apiv1/content/lives"
+
+# ---- 新闻（免 key）------------------------------------------------------
+# 源统一在此管理：新浪 7x24 + 华尔街见闻 + RSS。feeds 为 RSS 源清单；
+# 留空则用代码内置默认源。keyword/gdelt_keyword 为新闻/情绪检索关键词。
+news:
+  enabled: true
+  base_url: "https://zhibo.sina.com.cn/api/zhibo/feed"   # 新浪 7x24
+  referer: "https://finance.sina.com.cn/"
+  keyword: "gold OR Fed OR inflation OR Nvidia OR Powell OR tariff OR war OR China"
+  gdelt_keyword: "(gold OR Fed OR inflation OR Nvidia OR Powell OR tariff OR war OR China)"
+  feeds: []                  # 留空用内置默认源；覆盖时逐个写 name/url/kind/max
+  # policy_feeds: []         # 覆盖 core_engine 政策源 url（按 name 匹配）
+  # global_feeds: []         # 覆盖 core_engine 海外新闻源 url（按 name 匹配）
+
+# 新闻/关联数据保留期（天）：已处理新闻与关联到期清理，分析结果永久保留。
+analyzer:
+  news_retention_days: 7

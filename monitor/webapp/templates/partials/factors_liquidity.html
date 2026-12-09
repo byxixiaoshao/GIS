@@ -1,0 +1,68 @@
+{# Tab 1：全球流动性卡片 + 风险偏好 + 事件雷达标签条 + 地缘风险指数（每 60s 刷新） #}
+
+<div class="sec"><h2>全球流动性代理</h2></div>
+{% if liq_available %}
+<div class="cards">
+  {% for it in items %}
+  <div class="card card--{{ 'up' if (it.change_pct or 0) > 0 else ('down' if (it.change_pct or 0) < 0 else 'flat') }}">
+    <div class="card-name">{{ it.name }}</div>
+    <div class="card-price">
+      {%- if it.level is not none -%}{{ '{:,.2f}'.format(it.level) }}{{ it.unit or '' }}{%- else -%}—{%- endif -%}
+    </div>
+    <div class="card-foot">{{ chg_pill(it.change_pct) | safe }}</div>
+    <div class="card-sub">来源：{{ it.source or '—' }}</div>
+  </div>
+  {% endfor %}
+</div>
+<p class="note">美债收益率为 CBOE 报价还原（%/年）· 比特币 / 黄金期货为美元计价 · 单标的缺失时置 — 不阻塞整体</p>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  全球流动性行情暂不可用（yfinance 限流或无数据）
+</div>
+{% endif %}
+
+<div class="sec"><h2>风险偏好</h2></div>
+{% set ra_cls = 'up' if risk_appetite == 'risk-on' else ('down' if risk_appetite == 'risk-off' else 'flat') %}
+{% set ra_label = '风险偏好上升（risk-on）' if risk_appetite == 'risk-on' else ('避险情绪升温（risk-off）' if risk_appetite == 'risk-off' else '中性（数据不足）') %}
+<div class="stats">
+  <div class="stat"><div class="stat-val sm {{ ra_cls }}">{{ ra_label }}</div><div class="stat-label">美元 ↓ + 比特币 ↑ → risk-on；反向 → risk-off</div></div>
+</div>
+
+<div class="sec"><h2>事件雷达</h2><span class="sec-note">近 {{ hours }} 小时</span></div>
+{% if radar_total %}
+{% set maxc = (tag_counts.values() | max) if tag_counts else 1 %}
+<div class="tw">
+  <table class="dt">
+    <thead><tr><th>事件标签</th><th>条数</th><th>占比</th></tr></thead>
+    <tbody>
+      {% for cat, cnt in (tag_counts | dictsort(by='value', reverse=True)) %}
+      <tr>
+        <td>{{ cat }}</td>
+        <td>{{ cnt }}</td>
+        <td style="min-width:180px">
+          <div class="gauge" role="img" aria-label="{{ cat }} {{ cnt }} 条"><div class="gauge-fill" style="width: {{ (cnt / maxc * 100) | round(1) }}%"></div></div>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<p class="note">共 {{ radar_total }} 条入库新闻 · 按分类关键词命中计数（分类口径同新闻页）· 条形为相对最大值占比</p>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  近 {{ hours }} 小时暂无入库新闻
+</div>
+{% endif %}
+
+<div class="sec"><h2>地缘风险指数</h2><span class="sec-note">近 {{ hours }} 小时</span></div>
+{% set score = risk_score %}
+<div class="stats">
+  <div class="stat"><div class="stat-val {{ risk_cls }}">{{ score if score is not none else '—' }}<span class="note"> / 100</span></div><div class="stat-label">风险指数</div></div>
+  <div class="stat"><div class="stat-val">{{ risk_hits }}</div><div class="stat-label">关键词命中</div></div>
+  <div class="stat"><div class="stat-val sm {{ risk_cls }}">{{ risk_label }}</div><div class="stat-label">避险情绪</div></div>
+</div>
+<div class="gauge gauge--risk" data-level="{{ risk_level(score) }}" role="img" aria-label="地缘风险指数 {{ score if score is not none else '无数据' }} / 100">
+  <div class="gauge-fill" style="width: {{ (score or 0) }}%"></div>
+</div>
