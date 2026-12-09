@@ -1,0 +1,126 @@
+{# Tab 3【关系与传导】：传导链网络图 + 规则 A/B/C 触发 + 流动性状态（确定性，非 LLM） #}
+{% set st = liquidity_state %}
+{% set r = rules %}
+{% set st_cls = 'up' if st == '宽松' else ('down' if st == '紧缩' else 'flat') %}
+
+<div class="sec"><h2>流动性状态</h2><span class="sec-note">确定性标注</span></div>
+<div class="stats">
+  <div class="stat"><div class="stat-val sm {{ st_cls }}">{{ st }}</div><div class="stat-label">全球流动性（美元指数 / 美债10Y 当日方向）</div></div>
+  <div class="stat"><div class="stat-val">{{ r.vix if r.vix is not none else '—' }}</div><div class="stat-label">VIX</div></div>
+  <div class="stat"><div class="stat-val sm {{ 'up' if (r.vix_chg or 0) > 0 else ('down' if (r.vix_chg or 0) < 0 else 'flat') }}">{{ r.vix_chg if r.vix_chg is not none else '—' }}%</div><div class="stat-label">VIX 日涨跌</div></div>
+  <div class="stat"><div class="stat-val">{{ r.conflict_events }}</div><div class="stat-label">战争/资源事件（近 {{ window_hours }}h）</div></div>
+</div>
+
+<div class="sec"><h2>传导链</h2><span class="sec-note">规则触发方向标注</span></div>
+<div class="rel-graph">
+  <div class="rel-col">
+    <div class="rel-node {{ 'up' if graph.nodes[0].direction == 'up' else ('down' if graph.nodes[0].direction == 'down' else 'flat') }}">
+      <div class="rel-node-name">{{ graph.nodes[0].label }}</div>
+      <div class="rel-node-val">{{ graph.nodes[0].value if graph.nodes[0].value is not none else '—' }}</div>
+    </div>
+    <div class="rel-node {{ 'up' if graph.nodes[1].direction == 'up' else ('down' if graph.nodes[1].direction == 'down' else 'flat') }}">
+      <div class="rel-node-name">{{ graph.nodes[1].label }}</div>
+      <div class="rel-node-val">{{ graph.nodes[1].value if graph.nodes[1].value is not none else '—' }}</div>
+    </div>
+  </div>
+  <div class="rel-arrow" aria-hidden="true">→</div>
+  <div class="rel-node {{ st_cls }}">
+    <div class="rel-node-name">{{ graph.nodes[4].label }}</div>
+    <div class="rel-node-val">{{ st }}</div>
+  </div>
+  <div class="rel-arrow" aria-hidden="true">→</div>
+  <div class="rel-col">
+    <div class="rel-node {{ 'up' if graph.nodes[3].direction == 'up' else ('down' if graph.nodes[3].direction == 'down' else 'flat') }}">
+      <div class="rel-node-name">{{ graph.nodes[3].label }}</div>
+      <div class="rel-node-val">{{ graph.nodes[3].value if graph.nodes[3].value is not none else '—' }}</div>
+    </div>
+    <div class="rel-node {{ 'up' if graph.nodes[2].direction == 'up' else ('down' if graph.nodes[2].direction == 'down' else 'flat') }}">
+      <div class="rel-node-name">{{ graph.nodes[2].label }}</div>
+      <div class="rel-node-val">{{ graph.nodes[2].value if graph.nodes[2].value is not none else '—' }}</div>
+    </div>
+  </div>
+</div>
+{% if r.rule_c %}
+<div class="rel-alert">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-warn"/></svg>
+  规则 C 触发：美元指数暴涨（{{ r.dxy_chg }}%）、黄金（{{ r.gold_chg }}%）与美股（{{ r.spx_chg }}%）同涨，市场或处于非理性狂热/严重通胀，需高度警惕。
+</div>
+{% endif %}
+
+<div class="sec"><h2>规则触发</h2><span class="sec-note">A/B/C 确定性判定</span></div>
+<div class="cards">
+  <div class="card card--{{ 'down' if r.rule_a else 'flat' }}">
+    <div class="card-name">规则 A · 流动性收紧</div>
+    <div class="card-price">{{ '触发' if r.rule_a else '未触发' }}</div>
+    <div class="card-sub">DXY↑ 且 美债10Y↑ → 风险资产承压、黄金受实际利率压制</div>
+  </div>
+  <div class="card card--{{ 'down' if r.rule_b else 'flat' }}">
+    <div class="card-name">规则 B · 避险升温</div>
+    <div class="card-price">{{ '触发' if r.rule_b else '未触发' }}</div>
+    <div class="card-sub">VIX↑ 或 冲突新闻剧增 → 资金从股市抽离、涌入黄金</div>
+  </div>
+  <div class="card card--{{ 'down' if r.rule_c else 'flat' }}">
+    <div class="card-name">规则 C · 背离警告</div>
+    <div class="card-price">{{ '触发【红色警告】' if r.rule_c else '未触发' }}</div>
+    <div class="card-sub">美元暴涨 + 黄金↑ + 美股↑ → 极度异常信号</div>
+  </div>
+</div>
+
+<div class="sec"><h2>MCP 监控标的</h2><span class="sec-note">动态监控 + finance-macro 默认组合</span></div>
+<div class="watch-add">
+  <input type="text" class="input" id="watch-symbol" placeholder="加入监控：代码/名称（如 nvda、sh600519、518880、XAU）" aria-label="加入监控标的" autocomplete="off">
+  <button type="button" class="btn btn--primary" data-action="watch-add">加入监控</button>
+</div>
+{% if watched %}
+<div class="cards">
+  {% for w in watched %}
+  <div class="card card--{{ 'up' if w.direction == 'up' else ('down' if w.direction == 'down' else 'flat') }}">
+    <div class="card-name">{{ w.name }} <span class="note">{{ w.kind }}</span>
+      {%- if w.dynamic -%}<button type="button" class="watch-rm" data-action="watch-remove" data-symbol="{{ w.symbol }}">移除</button>{%- endif -%}
+    </div>
+    <div class="card-price">{{ w.change_pct if w.change_pct is not none else '—' }}{% if w.change_pct is not none %}%{% endif %}</div>
+    <div class="card-foot">{{ chg_pill(w.change_pct) | safe }}</div>
+    <div class="card-sub">{{ '暂无行情' if w.unavailable else w.symbol }}</div>
+  </div>
+  {% endfor %}
+</div>
+<p class="note">动态监控标的（带「移除」按钮）来自 watchlist；其余为 finance-macro 默认组合（DEFAULT_QUERIES）。方向为当日涨跌，无因果边（相关性以黄金/纳指为准）</p>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  无 MCP 监控标的（finance-macro 默认监控组合未读取）
+</div>
+{% endif %}
+
+<div class="sec"><h2>黄金 / 纳指相关性</h2><span class="sec-note">30 日</span></div>
+{% set cc = corr.gold_nasdaq %}
+{% if cc.status == 'ok' and cc.value is not none %}
+<div class="stats">
+  <div class="stat"><div class="stat-val sm">{{ '%.2f'|format(cc.value) }}</div><div class="stat-label">Pearson（黄金 GC=F vs 纳指ETF QQQ）</div></div>
+</div>
+<p class="note">>0.5 同向联动；&lt;-0.5 背离（跷跷板）；样本/交易日对齐不足时 fail-closed</p>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  黄金/纳指相关性不可算：{{ cc.reason or '样本不足' }}
+</div>
+{% endif %}
+
+<div class="sec"><h2>事件标签（近 {{ window_hours }}h）</h2><span class="sec-note">共 {{ event_radar.total }} 条</span></div>
+{% if event_radar.total %}
+<div class="tw">
+  <table class="dt">
+    <thead><tr><th>标签</th><th>条数</th></tr></thead>
+    <tbody>
+      {% for cat, cnt in (event_radar.tag_counts | dictsort(by='value', reverse=True)) %}
+      <tr><td>{{ cat }}</td><td>{{ cnt }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  近 {{ window_hours }} 小时暂无入库新闻
+</div>
+{% endif %}

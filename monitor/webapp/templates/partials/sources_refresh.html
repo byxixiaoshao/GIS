@@ -1,0 +1,20 @@
+<div class="src-stats">
+  <span class="pill pill--up">正常 {{ m.ok }}</span>
+  <span class="pill pill--down">异常 {{ m.err }}</span>
+  <span class="pill">陈旧 {{ m.stale }}</span>
+  <span class="pill">未确认告警 {{ m.pending_alerts }}</span>
+</div>
+
+<div class="src-list">
+  {% for r in m.rows %}
+  <div class="src-row {{ 'src-row--error' if r.status == 'error' else '' }}{{ ' src-row--stale' if r.stale else '' }}">
+    <span class="pill pill--{{ 'up' if r.status == 'ok' else 'down' }}">{{ '正常' if r.status == 'ok' else '异常' }}</span>
+    <span class="src-name" title="{{ r.source }}">{{ r.source }}</span>
+    {% if r.reason %}<span class="src-reason" title="{{ r.reason }}">{{ r.reason }}</span>{% endif %}
+    <span class="src-age">{{ r.age_text }}{% if r.stale %} · 陈旧{% endif %}</span>
+  </div>
+  {% endfor %}
+  {% if not m.rows %}
+  <div class="note">暂无数据源健康记录（各守护进程首次抓取后生成）</div>
+  {% endif %}
+</div>

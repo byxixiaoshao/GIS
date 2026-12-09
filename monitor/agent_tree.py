@@ -889,6 +889,93 @@ class EventAgent(BaseSubAgent):
         return "[%s] 事件因子：暂无事件统计。" % self.name
 
 
+class CrossAssetAgent(BaseSubAgent):
+    """跨资产策略师：全球流动性 + 事件流动性 + 股市/黄金，找相关性异常与逻辑背离。"""
+    role = ("跨资产策略师：观察全球流动性、事件流动性、股市、黄金、基金，"
+            "找出相关性异常或逻辑背离。")
+    tools = ["get_global_liquidity", "get_volatility", "get_event_tag_counts",
+             "get_global_markets", "search_asset", "get_recent_history",
+             "quant_corr_30d"]
+
+    def gather(self, instruction):
+        out = {}
+        for key, fn, arg in (("liquidity", "get_global_liquidity", None),
+                             ("volatility", "get_volatility", None),
+                             ("events", "get_event_tag_counts", 24),
+                             ("markets", "get_global_markets", None)):
+            try:
+                out[key] = json.loads(self._allowed(fn)(arg) if arg is not None
+                                     else self._allowed(fn)())
+            except Exception as e:
+                out[key] = {"error": str(e)}
+        # 确定性计算：黄金/纳指相关性 + 规则 A/B/C 触发（typed code，非 LLM）
+        out["corr"] = self._corr_gold_nasdaq()
+        out["rules"] = self._eval_rules(out)
+        return out
+
+    def _corr_gold_nasdaq(self):
+        """黄金(GC=F)/纳指ETF(QQQ) 30 日相关性（日期交集对齐；不足则 fail-closed）。"""
+        res = {"corr_gold_nasdaq": None}
+        try:
+            hist = json.loads(self._allowed("get_recent_history")(
+                ["GC=F", "QQQ"], days=60))
+            hs = hist.get("histories") or {}
+            gold, nas = hs.get("GC=F") or [], hs.get("QQQ") or []
+            dates = hist.get("dates") or {}
+            dg, dn = dates.get("GC=F") or [], dates.get("QQQ") or []
+            gold_a, nas_a = gold, nas
+            if (dg and dn and len(dg) == len(gold) and len(dn) == len(nas)):
+                common = sorted(set(dg) & set(dn))[-30:]
+                if len(common) >= 30:
+                    gd, nd = dict(zip(dg, gold)), dict(zip(dn, nas))
+                    gold_a = [gd[d] for d in common]
+                    nas_a = [nd[d] for d in common]
+            if len(gold_a) >= 30 and len(nas_a) >= 30:
+                c = json.loads(self._allowed("quant_corr_30d")(gold_a, nas_a))
+                self._record_quant("quant_corr_30d",
+                                   {"gold_len": len(gold_a),
+                                    "nasdaq_len": len(nas_a)}, c)
+                res["corr_gold_nasdaq"] = c
+            else:
+                res["corr_gold_nasdaq"] = {"status": "blocked",
+                                           "reason": "历史样本不足或交易日不对齐"}
+        except Exception as e:
+            res["corr_gold_nasdaq"] = res["corr_gold_nasdaq"] or {
+                "status": "blocked", "reason": str(e)}
+        return res
+
+    def _eval_rules(self, data):
+        """规则 A/B/C 确定性判定（typed code，非 LLM；单一来源 relationship.py）。"""
+        import relationship
+        liq = (data or {}).get("liquidity") or {}
+        vol = (data or {}).get("volatility") or {}
+        ev = (data or {}).get("events") or {}
+        mk = (data or {}).get("markets") or {}
+        return relationship.eval_cross_asset_rules(liq, vol, ev, mk)
+
+    def _rule_summary(self, data):
+        r = (data or {}).get("rules") or {}
+        corr = (data or {}).get("corr") or {}
+        cc = corr.get("corr_gold_nasdaq") or {}
+        cc_txt = ""
+        if cc.get("status") == "ok" and cc.get("value") is not None:
+            v = cc["value"]
+            cc_txt = "，黄金/纳指30日相关 %.2f" % (v if isinstance(v, (int, float)) else 0.0)
+        elif cc.get("status") == "blocked":
+            cc_txt = "（相关性不可算：%s）" % cc.get("reason", "样本不足")
+        flags = []
+        if r.get("rule_a"):
+            flags.append("A·流动性收紧")
+        if r.get("rule_b"):
+            flags.append("B·避险升温")
+        if r.get("rule_c"):
+            flags.append("C·【红色警告】美元+黄金+美股同涨")
+        return ("[%s] 跨资产规则触发：%s%s。DXY %s / 10Y %s / 黄金 %s / 标普 %s / VIX %s。"
+                % (self.name, "；".join(flags) if flags else "无（未触发）",
+                   cc_txt, r.get("dxy_chg"), r.get("tnx_chg"),
+                   r.get("gold_chg"), r.get("spx_chg"), r.get("vix_chg")))
+
+
 # ================= 调度中枢（顶层） =================
 
 # 指令关键词 → 需唤醒的子 Agent（用于 LLM 不可用时的规则化路由兜底）
@@ -936,6 +1023,8 @@ ROUTE_RULES = [
     ("SupplyDemandAgent", ["供需", "供应", "矿产", "实物金", "去美元化", "大宗商品"]),
     ("EventAgent", ["黑天鹅", "突发事件", "灾害", "气候", "疫情", "罢工", "爆炸",
                     "事件"]),
+    ("CrossAssetAgent", ["跨资产", "传导", "相关性", "背离", "关系矩阵", "联动",
+                         "美元黄金", "黄金美股", "risk-on", "risk-off", "同涨"]),
 ]
 ALL_AGENTS = {
     "FinanceNewsAgent": FinanceNewsAgent,
@@ -956,6 +1045,7 @@ ALL_AGENTS = {
     "VolatilityAgent": VolatilityAgent,
     "SupplyDemandAgent": SupplyDemandAgent,
     "EventAgent": EventAgent,
+    "CrossAssetAgent": CrossAssetAgent,
 }
 
 
@@ -991,7 +1081,8 @@ REPORT_SECTORS = [
                      "LiquidityAgent"]),
     ("科技与产业", ["TechNewsAgent", "TechInnovationAgent"]),
     ("大类资产推演（黄金·股市）", ["GoldAgent", "StockFundAgent", "NarrativeAgent",
-                                      "VolatilityAgent", "SupplyDemandAgent"]),
+                                      "VolatilityAgent", "SupplyDemandAgent",
+                                      "CrossAssetAgent"]),
 ]
 
 # 科技「吸血效应」交叉呼应铁律（§3.2）：科技突破→风险偏好迁移→黄金/科技股跷跷板。
@@ -1002,6 +1093,20 @@ TECH_SIPHON_RULE = (
     "资本的「吸血效应」——风险偏好迁移导致资金从避险资产（黄金）抽离、流向风险资产"
     "（科技股，含 A股科技板块），即「科技股↑ / 黄金↓」的跷跷板效应。\n"
     "- 必须对黄金与科技股/A股的方向给出明确结论（谁承压、谁受益），不得含糊。"
+)
+
+# 跨资产传导规则（§2 关系型监控）：ChiefAgent 强制注入；CrossAssetAgent 用确定性计算判定触发。
+# 文案保持中性金融术语，可安全进入系统提示（不触发内容安全）。
+CROSS_ASSET_RULES = (
+    "跨资产传导铁律（必须交叉分析「全球流动性代理」与「事件流动性代理」）：\n"
+    "- 规则 A（流动性 vs 风险资产）：若全球流动性代理显示收紧（美元指数↑、美债10Y收益率↑），"
+    "则风险资产（股市/基金）承压，黄金受实际利率压制。\n"
+    "- 规则 B（地缘/事件 vs 避险资产）：若事件流动性代理飙升（VIX↑、冲突新闻剧增），"
+    "资金会从股市抽离、涌入黄金（避险）。\n"
+    "- 规则 C（背离警告）：若美元指数暴涨、但黄金和美股同时在涨，这是极度异常信号"
+    "（市场或交易非理性狂热/严重通胀），必须在报告中发出【红色警告】。\n"
+    "- 与科技吸血效应（TECH_SIPHON_RULE）并存不冲突：规则 C 关注「美元+黄金+美股同涨」的"
+    "极端背离，吸血效应关注「科技→黄金」跷跷板，二者互补。\n"
 )
 
 
@@ -1132,6 +1237,7 @@ class ChiefAgent:
                   + GEOPOLITICAL_MACRO_PROMPT + "\n\n"
                   + TRANSMISSION_MATRIX_RULE + "\n\n"
                   + TECH_SIPHON_RULE + "\n\n"
+                  + CROSS_ASSET_RULES + "\n\n"
                   + THINKING_FRAMEWORK_PROMPT + "\n\n"
                   + MERMAID_OUTPUT_RULE)
         lines = []

@@ -15,20 +15,28 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(ROOT, "api.yml")
 
 _cache = None
+_mtime = None
 
 
 def _load():
-    """读并解析 api.yml（进程内缓存一次）。文件缺失或非法时返回空 dict。"""
-    global _cache
-    if _cache is None:
-        cfg = {}
-        if os.path.exists(CONFIG_PATH):
-            try:
-                with open(CONFIG_PATH, encoding="utf-8") as f:
-                    cfg = yaml.safe_load(f) or {}
-            except Exception:
-                cfg = {}
-        _cache = cfg if isinstance(cfg, dict) else {}
+    """读并解析 api.yml（mtime 缓存，改文件即热生效，无需重启进程）。
+
+    文件缺失或非法时返回空 dict。
+    """
+    global _cache, _mtime
+    try:
+        mt = os.path.getmtime(CONFIG_PATH)
+    except OSError:
+        return {}
+    if _cache is not None and mt == _mtime:
+        return _cache
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+    except Exception:
+        return _cache or {}
+    _cache = cfg if isinstance(cfg, dict) else {}
+    _mtime = mt
     return _cache
 
 
@@ -50,5 +58,6 @@ def enabled(source, default=True):
 
 def reload():
     """清缓存，强制下次访问重新读盘（测试 / 热更新用）。"""
-    global _cache
+    global _cache, _mtime
     _cache = None
+    _mtime = None

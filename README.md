@@ -28,13 +28,19 @@ bash ~/workspace/start_all.sh
 | analyzer | 新闻多空标注（LLM，需 api.yml [llm]） | logs/analyzer.log |
 | stock_engine | 自选股行情 / 技术指标 | logs/stock_engine.log |
 | fund_engine | 基金 / ETF 行情 | logs/fund_engine.log |
-| fastapi (uvicorn :8000) | WebUI | logs/fastapi.log |
+| fastapi (uvicorn :8000, `--reload`) | WebUI | logs/fastapi.log |
 
 ### 3. 访问 WebUI
 
 浏览器打开 **http://127.0.0.1:8000/**（容器内 8000；远程按映射端口访问）。
 
 > 应用/容器重启会杀掉全部守护进程（PRoot 子进程随会话回收）。重启后**必须重跑 `start_all.sh`**。
+
+### 4. 热加载 / 热重载（开发）
+
+- **热重载**：uvicorn 以 `--reload --reload-dir monitor` 启动（`start_all.sh` / `start_all.bat` 已内置）。改 `monitor/` 下任意 `.py`（如 `relationship.py`、`webapp/main.py`）→ StatReload 自动重启 WebUI（日志出现 `StatReload detected changes ... Reloading...`），无需手动 kill。
+- **热加载**：模板（`templates/`）/ 静态文件（`static/`）改动**刷新浏览器即生效**（页面 `no-store`、htmx 局部刷新，无需重启服务；CSS 改动改 `STATIC_VER` 后强制刷新）。
+- 注意：热重载触发时会重跑 lifespan 预热（宇宙入库 + 关系矩阵/宏观预热，约 10–20s），期间短暂不可用；改完后等 `Application startup complete` 即可。
 
 ---
 
@@ -43,7 +49,7 @@ bash ~/workspace/start_all.sh
 | 页面 | 路由 | 内容 |
 |---|---|---|
 | 首页概览 | `/` | 市场总览、关键指数、新闻情绪 |
-| 股票 / ETF | `/stocks` | 全市场 A股 / 美股 / 港股等行情 + 技术指标 |
+| 股票 / ETF | `/stocks` | 自选清单 **161 只**（`monitor/stocks_defs.json` 数据文件，非硬编码；境内无美股/港股全量列表源，不伪造全量）：美股 82（ETF/科技/金融/能源/消费/医疗/工业/通讯）+ A股 22 + 港股 35（腾讯/阿里/美团/小米/京东/网易/百度/比亚迪/中芯/港交所/友邦/汇丰/建行/工行/中行/中移动/中海油/快手/药明/恒生银行/长和/新地/领展/金沙/银河/吉利/安踏/李宁/海底捞/联想/舜宇/华润置地/泡泡玛特/理想/小鹏）+ 日股 4 + 欧股 7 + 亚太 7 + 美洲 4（美股 ADR 代表）+ A股全量 5588（新浪快照），市场下拉可筛选，行内技术指标 |
 | 汇率 | `/fx` | 38 个币种任意互换（基础/报价币种下拉 + ⇄ 反向按钮）；日频历史 1 天–3000 天（可追溯到 2014-08，约 12 年），8 个区间按钮（1m/3m/6m/1y/3y/5y/10y/全部） |
 | 基金 | `/funds` | 场内 ETF + 场外基金 |
 | 金价走势 | `/trends` | 黄金现货 + 技术指标图表 |
@@ -51,9 +57,11 @@ bash ~/workspace/start_all.sh
 | 新闻 | `/news` | 新闻列表（关键词搜索 / 时间窗口 / 分页） |
 | 政策 | `/policies` | 全球官方宏观政策（按国家/地区细分筛选） |
 | 宏观地缘 | `/macro-geo` | 全球流动性 / 事件雷达 / 地缘风险 |
-| 多因子雷达 | `/factors` | 6 因子（宏观/行业/流动性/波动/供需/事件） |
+| 多因子雷达 | `/factors` | 6 因子（宏观/行业/流动性/波动/供需/事件）+ Tab3「关系与传导」：传导链图 / 规则 A/B/C / 流动性状态 / 监控标的（动态加入/移除）/ 黄金-纳指相关性 |
 | 标的详情 | `/detail` | 个股 / 基金走势图 + 相关新闻（前 10 条 + 手动翻页） |
 | 性能监控 | `/perf` | 抓取速度 / DB 写入速度 / 系统资源 / 守护进程（5s 刷新） |
+| 数据源健康 | `/sources` | 全部信息源的成功 / 失败 / 失败原因 / 最后更新时间 + 顶部统计（正常/异常/陈旧/未确认告警），失败行标红（5s 刷新） |
+| 服务端设置 | `/settings` | 服务端运行时参数在线编辑（告警/守护间隔/LLM 预算/缓存 TTL），保存即热生效；写 `config.yml`，白名单 + 范围校验 |
 
 各页面用 htmx 局部刷新，数据自动更新。
 
@@ -108,6 +116,7 @@ MCP server 提供 5 个金融工具，让 AI 助手直接查询行情/新闻/政
 | `policy_events` | keywords, hours, max_per_source, analyze | 宏观政策事件；analyze=1 附 PolicyAgent 结构化解读（鹰鸽倾向/影响资产/传导逻辑） |
 | `fx` | base, quote, days | 任意货币对汇率与日频历史（rate = 1 base = ? quote，美元中介三角换算）；days 上限 3000 天（约 12 年） |
 | `fx_currencies` | — | 可换算币种清单（usable / all / pairs 中文表 / names 中文名） |
+| `relationship_matrix` | hours, watched | 跨资产关系矩阵（流动性状态 + 规则 A/B/C 触发 + 传导链图 + 监控标的 + 黄金/纳指相关性；watched 逗号分隔标的覆盖默认监控组合） |
 
 ### 3. 启用 / 验证
 
@@ -117,9 +126,14 @@ MCP server 提供 5 个金融工具，让 AI 助手直接查询行情/新闻/政
 
 ---
 
-## 四、配置（api.yml，所有源统一管理）
+## 四、配置（api.yml + config.yml）
 
-数据源 / LLM 统一在 `~/workspace/api.yml`。每个源可写 `enabled`（false 整体跳过）、`url`（基础地址）、`key`（认证密钥，留空=免 key 能力或本地缓存）。**含密钥属敏感配置，勿提交公共仓库。**
+两份配置分工：
+
+- **`~/workspace/api.yml` —— 管「连哪里」**：数据源 / LLM 统一管理。每个源可写 `enabled`（false 整体跳过）、`url`（基础地址）、`key`（认证密钥，留空=免 key 能力或本地缓存）。**含密钥属敏感配置，勿提交公共仓库（已被 git 跟踪，见下）。**
+- **`~/workspace/config.yml` —— 管「怎么跑」**：服务端运行时参数（告警去重窗口 / 数据源陈旧阈值 / 各守护轮询间隔 / LLM 分析预算与重试 / 缓存 TTL / 前端轮询与通知时长）。**改文件保存即热生效，无需重启任何进程**（各进程按 mtime 检查重新解析）。WebUI 侧边栏【服务端设置】是它的在线编辑器（保存即写回 config.yml，白名单 + 范围校验）。
+
+api.yml 段落：
 
 | 段 | 内容 | 说明 |
 |---|---|---|
@@ -130,7 +144,8 @@ MCP server 提供 5 个金融工具，让 AI 助手直接查询行情/新闻/政
 | `eastmoney` | nav_url / kline_url / nav_referer | 基金净值 / ETF 日K（免 key） |
 | `macro` | fred_csv / vix_csv / ff_calendar / wscn_lives | 宏观数据源（FRED/VIX/日历/华尔街见闻） |
 | `news` | base_url / referer / keyword / gdelt_keyword / feeds / policy_feeds / global_feeds | 新闻源（新浪 7x24 + 华尔街见闻 + RSS）；feeds 非空则覆盖内置 RSS |
-| `analyzer` | news_retention_days | 已处理新闻与关联保留期（天） |
+
+> ⚠️ 安全提醒：`api.yml` 含明文 API 密钥且**已被 git 跟踪**（`git ls-files` 可见）。若已 push 到远端，密钥视为已泄露，建议更换密钥并 `git rm --cached api.yml`（保留本地文件）后仅提交配置模板。config.yml 不含密钥，可正常入库。
 
 ---
 
@@ -138,7 +153,7 @@ MCP server 提供 5 个金融工具，让 AI 助手直接查询行情/新闻/政
 
 ### 1. 多因子 Agent（agent_tree.py）
 
-17 个子 Agent（11 领域 + 6 因子）由 ChiefAgent 并行调度，经证据总线汇总为四板块报告（宏观 / 地缘 / 大类资产 / 事件）。**Agents propose, typed code computes**：Agent/LLM 绝不心算或造数，数据不足 fail-closed。
+18 个子 Agent（12 领域 + 6 因子，含 CrossAssetAgent 跨资产传导）由 ChiefAgent 并行调度，经证据总线汇总为四板块报告（宏观 / 地缘 / 大类资产 / 事件）。**Agents propose, typed code computes**：Agent/LLM 绝不心算或造数，数据不足 fail-closed。跨资产规则（A 流动性收紧 / B 避险升温 / C 背离警告）为确定性 `monitor/relationship.py` 单一来源，Agent 只判定不重算。
 
 ```bash
 cd ~/workspace/monitor
@@ -168,7 +183,7 @@ cd ~/workspace/finance_macro
 | data/stock.db | stock_latest / stock_daily | 全市场行情 + 日K（标的详情全量抓取，按需优先） |
 | data/fund.db | fund_data | ETF / 场外基金 |
 | data/news.db | news / tone_snapshots / analysis | 新闻 + 情绪快照 + LLM 分析 |
-| data/tools.db | news/stocks/funds/policies/macro_series/macro_events/source_health | 工具库（AI/MCP 底座）+ 宏观时序/事件 |
+| data/tools.db | news/stocks/funds/policies/macro_series/macro_events/source_health/watchlist | 工具库（AI/MCP 底座）+ 宏观时序/事件 + 用户动态监控标的 |
 
 ---
 
@@ -176,6 +191,7 @@ cd ~/workspace/finance_macro
 
 ### 1. 数据源限制（本容器实测）
 
+- **日/欧/亚太/美洲个股**：境内无日欧本地源（东财/新浪不覆盖日欧个股），用**美股 ADR**（新浪 `gb_` 前缀）代表（丰田 TM / 索尼 SONY / 阿斯麦 ASML / 台积电 TSM / 淡水河谷 VALE 等），行情/日K稳定可达。
 - **yfinance 被限流**（YFRateLimitError 频繁），新浪回退是实际主力（汇率/商品/全球指数均走新浪）。
 - **akshare 部分接口不可用**：`*_sina` 日线/指数接口报 `libmini_racer.so` 重定位错误（PRoot/musl），A股/港股日线走东财 push2 限流；可用 `stock_zh_a_spot_sina`（爬 70 页全市场快照，13.7s）。
 - **被墙/受限**：Yahoo Finance（403）、Google News/Reuters/BBC（超时）、雪球（WAF）、东财 7x24（567）、财联社（404）。
@@ -207,10 +223,51 @@ cd ~/workspace/finance_macro
 
 ```bash
 cd ~/workspace/monitor
-/root/monitor-venv/bin/python -m pytest tests/ -q   # 期望 45 passed
+/root/monitor-venv/bin/python -m pytest tests/ -q   # 期望 82 passed
 ```
 
+### 6. 服务端异常告警（WebUI 弹通知）
+
+守护进程遇到**数据源限流 / IP 封禁 / 抓取失败**时，WebUI 会**弹 toast 通知**，不用翻日志。
+
+- **机制**：`monitor/alerts.py` 的 `alerts.add_alert(source, message, level)` 写入 `data/tools.db` 表 `alerts`（SQLite WAL，多进程并发安全）；WebUI 调 `/api/alerts`（未确认列表）与 `/api/alerts/ack`（确认，body `{ids:[...]}` 或空=全部）；前端 app.js 轮询 `/api/alerts`，**左上角**弹 toast（最多 3 条，`left: sidebar+12px; top: topbar+10px`，窄屏靠左），topbar 显示「⚠ 服务端告警 N 条」。
+- **通知行为（2026-12-09 改版）**：toast 弹出 **10 秒后自动消失**（`alerts.toast_ttl_sec` 可配），只隐藏不确认——**topbar 计数保留**，用户仍知道有告警；点 toast 右上 ✕ 或「全部确认（N 条）」才真正 ack。**「全部确认」点击无响应 bug 已修**：`.alert-toast__ackall` 是 `.alert-toasts` 容器的直接子元素，容器 `pointer-events:none` 使其不可点，已补 `pointer-events:auto`。ack 后立即重拉（不等下一轮轮询）。
+- **确认方式**：点 toast 右上 ✕ 确认该条，或点「全部确认（N 条）」清空；确认后的告警不再弹，可在 `data/tools.db` 表 `alerts` 查询历史（`ack=1`）。
+- **去重**：同 `source + message` 在 **10 分钟**内只报一次，守护进程按轮次重复抓取不会刷屏。
+- **已埋点位置**（出现即弹通知）：
+  - **四个守护进程主循环兜底异常**（news_engine / stock_engine / analyzer / fund_engine 的「本轮异常（继续）」）——捕获 yfinance 限流（`YFRateLimitError`）、LLM 超时、连接重置等未预期异常；
+  - `stock_engine`：实时行情获取失败（error）、本轮 N 只标的处理失败（数据源限流/封禁）、港股日K 腾讯 ifzq 被 WAF 拦截；
+  - `news_engine`：某个新闻源采集失败（限流/封禁/超时，如「MarketWatch Top Stories 采集失败：rss 解析失败」）；
+  - `analyzer`：LLM 事件分析失败（API 异常/限流/超时）；
+  - `tools_api`：全球股市 yfinance 被限流（已自动回退新浪）。
+- 新增埋点只需在异常处理处加一行 `alerts.add_alert("模块名", "人类可读描述", "warn"|"error")`。
+- **「已恢复」通知**（不只看故障，也看好了没）：`alerts.resolve_source(source, detail)` 在数据源由失败转为正常时被 `source_health.record()` 自动调用——先确认该源全部未确认故障告警，再推一条 **ok 级**「已恢复：抓取恢复正常」。前端 toast 为**绿色边框 + 绿色来源标签**（`alert-toast--ok`），topbar 在无故障告警时显示绿色「✅ 部分数据源已恢复」；去重窗口同样适用（10 分钟内同一源不重复推）。实测：MarketWatch RSS 解析失败 → 下轮恢复后自动弹绿色恢复通知，无需翻日志确认。
+- **LLM 分析重试上限**：新闻 LLM 分析失败时**不标已分析**（`analysis_log` 不含该条），下轮 `fetch_pending` 会重查（天然重试）；`llm_retry` 表记录每条失败次数，**连续失败 3 次**（`LLM_MAX_RETRY`）后标已分析并跳过，避免坏新闻永久占用每轮 LLM 预算（`MAX_ITEMS_PER_CYCLE=10`）；成功分析清除计数。
+
+### 7. 数据源限流 / IP 封禁应对（本环境实测）
+
+- **腾讯 WAF 封禁（返回 501 + `waf.tencent.com/501page`）**：`web.ifzq.gtimg.cn` 的 `501` **不是代码问题**，是**出口 IP 被腾讯风控封禁**。
+  - **恢复办法**：**切换出口网络**（关 Wi-Fi 改用流量，或换网段）→ 出口 IP 变化后立即恢复，**无需改代码**；下轮 stock_engine 自动补抓日K，行情（新浪）本就不受影响。
+  - 实测记录：出口 IP 从 `175.19.55.241`（联通 IPv4，被 WAF 封 501）换成 `2409:8918:...`（移动 IPv6）后，腾讯 ifzq 由 501 恢复 200，35 只港股日K（每只 500 根）一次补齐。
+  - **告警文案带出口 IP + 处置提示**：腾讯 ifzq 失败时，`stock_engine` 现场查一次出口 IP（`https://api.ip.sb/ip`，5s 超时，失败则不带）并推告警「港股日K 获取失败（腾讯 ifzq 限流/IP 封禁），行情仍正常。**请尝试切换网络或者稍后自动重试**（当前出口 IP: x.x.x.x）」——出口 IP 直接写在告警里，可直接判断是否被封、换网后是否变化；同时登记 `source_health`，恢复时自动弹绿色「已恢复」。
+  - **规避**：抓日K 已降速（0.4s/只）；封禁期间**不要反复刷**同一接口，以免封更久。
+- **yfinance 限流**：`YFRateLimitError` 频繁，已自动回退新浪（`gb_` 个股 / `hf_` 商品 / 指数）；会弹 warn 告警，**回退后数据可用，无需处理**。
+- **GDELT 429**：公共 API 对本 IP 持续 429，新闻 tone 长期为空属正常；重试间隔 ≥5s。
+- **东财 push2his**：本环境只解析到 IPv6，境内无 IPv6 → 不可达；商品历史已改新浪源。
+- **akshare mini_racer**：musl/PRoot 下报 `OSError: Error relocating libmini_racer.so`，akshare 基本不可用；只有 `stock_zh_a_spot_sina` 能跑（爬 70 页全市场，过重，不做常规源）。
+- **热重载是 StatReload**：本环境未装 watchfiles，uvicorn 用 `--reload --reload-dir` 时退化为 StatReload（轮询 mtime），**检测有秒级延迟**；改了代码没生效可 `touch` 该 .py 强制触发。
+
 ---
+
+### 8. 数据源健康看板（`/sources`）
+
+独立页面，展示**全部信息源**的成功 / 失败 / 失败原因 / 最后更新时间（不只是失败源）。
+
+- **数据来自 `source_health` 表**（每源只保留最近一次结果，成功清空 reason，失败写原因）；由各抓取函数经 `source_health.record(源名, ok, reason)` 登记——宏观（FRED / CBOE / ForexFactory 等）、外汇、**新闻源（`news:` 前缀）**、港股日K（`stock:hk-kline`）。实测已覆盖 59 个源。
+- **顶部统计**：正常 / 异常 / 陈旧 / 未确认告警；失败行红色描边，陈旧记录（超 24h 未更新）淡化显示。
+- **页面顶部黄条**（base.html 内置）仍显示失败源列表，与看板互补：黄条是「当前有源不可达」，看板是「全部源的状态」。
+- 与告警联动：源失败时弹红色告警，恢复时弹绿色「已恢复」（见「七、6」）。
+- 5 秒自动刷新（`/partials/sources-refresh`），纯本地 SQLite 查询，不额外打数据源。
 
 ## 八、常见问题
 
@@ -221,3 +278,8 @@ cd ~/workspace/monitor
 | 标的详情「暂无历史走势」 | detail_fetcher 还在抓/该标的无日K源；访问 `/perf` 看队列 |
 | 汇率/商品显示 — | yfinance 限流回退新浪失败；等刷新或检查网络 |
 | 修改 api.yml 后不生效 | 各引擎进程内缓存，重启对应守护 |
+| 弹「IP 封禁 / WAF」告警 | 出口 IP 被腾讯风控封（501page）。关 Wi-Fi 改用流量（或换网段）后，下轮自动恢复；行情不受影响 |
+| 弹「数据源限流」告警 | 源方限流（yfinance/GDELT 等），已自动回退新浪；告警只是提示，不影响数据展示 |
+| 弹绿色「已恢复」通知 | 该源由失败转为正常（`source_health` 状态翻转自动触发），**无需处理**；去 `/sources` 可看全部源当前状态 |
+| 某源长期不更新 | 去 `/sources` 看「陈旧」计数与最后更新时间；陈旧记录超 24h 未更新会淡化显示 |
+| 港股日K 暂无数据 | 腾讯 ifzq 被 WAF 封 → 换出口网络后下轮 stock_engine 自动补抓（见「七、7」） |

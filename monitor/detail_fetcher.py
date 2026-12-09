@@ -28,6 +28,7 @@ if _ROOT not in __import__("sys").path:
 
 import stock_engine as se  # noqa: E402
 import universe_engine as ue  # noqa: E402
+import server_config
 
 STOCK_DB = ue.STOCK_DB
 MIN_BARS = se.MIN_BARS  # 已有历史 K 线少于该数则重新拉取（增量判断）
@@ -208,7 +209,7 @@ class DetailFetcher:
                     self._stats["last_symbol"] = symbol
                     self._stats["last_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 log.warning("%s 详情抓取失败: %s", symbol, e)
-            time.sleep(CALL_GAP)
+            time.sleep(server_config.get("detail_fetcher.call_gap_sec", CALL_GAP))
         log.info("detail_fetcher 循环退出")
 
     def _market_of(self, symbol):

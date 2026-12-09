@@ -26,6 +26,8 @@ from curl_cffi import requests as creq
 
 # 复用同目录既有引擎（按文件名顶层导入，与 monitor 其它模块一致）
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import alerts
+import server_config
 import timeutil
 import fund_engine as fe
 import stock_engine as se
@@ -438,15 +440,15 @@ def ingest_stocks(symbols=None):
 #   idx=全球指数（新浪 b_/int_ 前缀，hq_str 第1字段为价）
 #   hk=港股（新浪 hkXXXXX，hq_str 第7字段为价、第3为昨收、第9为涨跌幅）
 GLOBAL_INSTRUMENTS_DB = [
-    # ===== 港股个股 =====
-    {"symbol": "0700.HK", "sina": "hk00700", "market": "港股", "sina_kind": "hk", "name": "腾讯控股"},
-    {"symbol": "9988.HK", "sina": "hk09988", "market": "港股", "sina_kind": "hk", "name": "阿里巴巴-W"},
-    {"symbol": "1810.HK", "sina": "hk01810", "market": "港股", "sina_kind": "hk", "name": "小米集团"},
-    {"symbol": "3690.HK", "sina": "hk03690", "market": "港股", "sina_kind": "hk", "name": "美团"},
-    {"symbol": "0005.HK", "sina": "hk00005", "market": "港股", "sina_kind": "hk", "name": "汇丰控股"},
-    {"symbol": "0939.HK", "sina": "hk00939", "market": "港股", "sina_kind": "hk", "name": "建设银行"},
-    {"symbol": "0388.HK", "sina": "hk00388", "market": "港股", "sina_kind": "hk", "name": "香港交易所"},
-    {"symbol": "2318.HK", "sina": "hk02318", "market": "港股", "sina_kind": "hk", "name": "中国平安"},
+    # ===== 港股个股（symbol 统一 hkXXXXX，与 stock_engine.stocks_defs 一致，避免重复显示）=====
+    {"symbol": "hk00700", "sina": "hk00700", "market": "港股", "sina_kind": "hk", "name": "腾讯控股"},
+    {"symbol": "hk09988", "sina": "hk09988", "market": "港股", "sina_kind": "hk", "name": "阿里巴巴-W"},
+    {"symbol": "hk01810", "sina": "hk01810", "market": "港股", "sina_kind": "hk", "name": "小米集团"},
+    {"symbol": "hk03690", "sina": "hk03690", "market": "港股", "sina_kind": "hk", "name": "美团"},
+    {"symbol": "hk00005", "sina": "hk00005", "market": "港股", "sina_kind": "hk", "name": "汇丰控股"},
+    {"symbol": "hk00939", "sina": "hk00939", "market": "港股", "sina_kind": "hk", "name": "建设银行"},
+    {"symbol": "hk00388", "sina": "hk00388", "market": "港股", "sina_kind": "hk", "name": "香港交易所"},
+    {"symbol": "hk02318", "sina": "hk02318", "market": "港股", "sina_kind": "hk", "name": "中国平安"},
     # ===== 全球指数：日股 / 欧股 / 中东-印度 / 美洲 =====
     {"symbol": "^N225", "sina": "int_nikkei", "market": "日股", "sina_kind": "idx", "name": "日经225"},
     {"symbol": "^HSI", "sina": "b_HSI", "market": "港股", "sina_kind": "idx", "name": "恒生指数"},
@@ -492,6 +494,9 @@ def ingest_global_stocks():
         quotes = _yf_batch([i["symbol"] for i in GLOBAL_INSTRUMENTS_DB])
     except Exception as e:
         log.warning("全球股市 yfinance 批量拉取失败，改用新浪回退: %s", e)
+        alerts.add_alert("tools_api",
+                         "全球股市 yfinance 被限流/失败，已改用新浪回退：%s" % str(e)[:60],
+                         "warn")
     for inst in GLOBAL_INSTRUMENTS_DB:
         q = quotes.get(inst["symbol"])
         if q and q.get("last"):
@@ -677,6 +682,13 @@ def _find_asset(symbol_or_name):
     try:
         row = conn.execute("SELECT * FROM stocks WHERE symbol=? COLLATE NOCASE",
                            (q,)).fetchone()
+        if row is None:
+            # 港股旧代码兼容（0700.HK -> hk00700）
+            m = re.match(r"^(\d{4})\.HK$", q, re.I)
+            if m:
+                row = conn.execute(
+                    "SELECT * FROM stocks WHERE symbol=? COLLATE NOCASE",
+                    ("hk0" + m.group(1),)).fetchone()
         if row is None:
             row = conn.execute(
                 "SELECT * FROM stocks WHERE name LIKE ? ORDER BY price DESC LIMIT 1",
@@ -905,7 +917,7 @@ def get_commodities():
     now = time.time()
     cache = _commodity_cache
     if cache["data"] is not None:
-        if now - cache["ts"] < _COMMODITY_TTL:
+        if now - cache["ts"] < server_config.get("cache.commodity_ttl_sec", _COMMODITY_TTL):
             return cache["data"]
         if not cache.get("refreshing"):
             cache["refreshing"] = True
@@ -1402,7 +1414,7 @@ def get_global_liquidity():
     now = time.time()
     cache = _liq_cache
     if cache["data"] is not None:
-        if now - cache["ts"] < _LIQ_TTL:
+        if now - cache["ts"] < server_config.get("cache.liquidity_ttl_sec", _LIQ_TTL):
             return cache["data"]
         if not cache.get("refreshing"):
             cache["refreshing"] = True

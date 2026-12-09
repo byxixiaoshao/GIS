@@ -534,6 +534,27 @@ def fetch_fund(etf=None, offsite=None):
     return res
 
 
+def fetch_relationship_matrix(hours=24, watched=None):
+    """关系矩阵（确定性）：复用 monitor/relationship.py 聚合（tools_api 缓存 + 规则 A/B/C）。
+
+    不新建抓取逻辑：关系矩阵的流动性/事件/股市/黄金数据与规则判定全部委托
+    monitor/relationship.py（与 CrossAssetAgent、WebUI 同一来源，避免多处漂移）。
+    watched: 显式监控标的列表（{symbol,kind}）；None 时用 MCP 默认监控组合。
+    """
+    try:
+        import importlib.util as _ilu
+        _p = os.path.join(ROOT, "monitor", "relationship.py")
+        if not os.path.exists(_p):
+            return {"status": "error", "reason": "monitor/relationship.py 不存在"}
+        _spec = _ilu.spec_from_file_location("_relationship", _p)
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        return _mod.relationship_matrix(hours, watched)
+    except Exception as e:
+        log.warning("relationship_matrix 失败: %s", e)
+        return {"status": "error", "reason": str(e)}
+
+
 # ================= 地缘政治监控 =================
 
 # 敏感词脱敏映射：国内大模型（如 sensenova）对“战争/流血/死亡”等硬词会报 400，

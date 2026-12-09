@@ -24,6 +24,7 @@
     <g id="i-globe"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.8 3 2.8 15 0 18c-2.8-3-2.8-15 0-18Z"/></g>
     <g id="i-fx"><path d="M4 7h13"/><path d="M13 3l4 4-4 4"/><path d="M20 17H7"/><path d="M11 13l-4 4 4 4"/></g>
     <g id="i-commodity"><path d="M5 7c0-2.2 14-2.2 14 0v10c0 2.2-14 2.2-14 0V7Z"/><path d="M5 9.5h14"/><path d="M12 7v10"/></g>
+    <g id="i-config"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.95 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.95a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34H9a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.05 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51.97Z"/></g>
     <g id="i-gauge"><path d="M12 15l3-6"/><path d="M4 15a8 8 0 1 1 16 0"/><path d="M3 19h18"/></g>
     <g id="i-radar"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5"/><path d="M12 12l6-6"/></g>
     <g id="i-detail"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></g>
@@ -87,6 +88,8 @@
         {{ item('/factors', 'factors', 'i-radar', '多因子雷达') }}
         {{ item('/detail', 'detail', 'i-detail', '标的详情') }}
         {{ item('/perf', 'perf', 'i-gauge', '性能监控') }}
+        {{ item('/sources', 'sources', 'i-warn', '数据源健康') }}
+        {{ item('/settings', 'settings', 'i-config', '服务端设置') }}
       </nav>
     </div>
 
@@ -107,6 +110,7 @@
       </button>
       <span class="topbar-title">{{ title }}</span>
       <span class="topbar-activity" id="activity-status" aria-live="polite">空闲</span>
+      <button class="topbar-alerts" id="alerts-status" type="button" data-action="alert-open" aria-label="服务端通知"></button>
       <button class="btn btn--ghost btn--icon" type="button" data-action="refresh" aria-label="刷新数据">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-refresh"/></svg>
       </button>
@@ -151,12 +155,29 @@
     <a href="/macro-geo" class="{{ 'active' if active == 'macro-geo' else '' }}">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-globe"/></svg>宏观
     </a>
-    <button type="button" data-action="nav-open" class="{{ 'active' if active in ('funds','trends','commodities','events','policies','factors','detail') else '' }}">
+    <button type="button" data-action="nav-open" class="{{ 'active' if active in ('funds','trends','commodities','events','policies','factors','detail','sources','settings') else '' }}">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><use href="#i-more"/></svg>更多
     </button>
   </nav>
 </div>
 
+<div class="alert-modal" id="alert-modal" aria-hidden="true">
+  <div class="alert-modal__panel" role="dialog" aria-label="服务端通知">
+    <header class="alert-modal__head">
+      <span class="alert-modal__title">服务端通知</span>
+      <span class="alert-modal__count" id="alert-modal-count"></span>
+      <button class="alert-modal__close" type="button" data-action="alert-modal-close" aria-label="关闭通知弹窗">✕</button>
+    </header>
+    <div class="alert-modal__list" id="alert-modal-list"></div>
+    <footer class="alert-modal__foot">
+      <button class="btn btn--ghost" type="button" data-action="alert-ack-all">全部确认</button>
+    </footer>
+  </div>
+</div>
+
+<script>
+  window.__SERVER_CONFIG__ = {{ front_config() | tojson }};
+</script>
 <script src="/static/js/app.js?v={{ STATIC_VER }}" defer></script>
 </body>
 </html>

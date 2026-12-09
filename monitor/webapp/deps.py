@@ -31,6 +31,8 @@ for _p in (_FM_DIR,):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import server_config
+
 # ---- 缓存：快照/新闻/事件 20s；market 行情为日线，单独用长 TTL，避免每 20s 重打一次慢网络 ----
 _cache = TTLCache(maxsize=256, ttl=20)
 # 慢源（market 现打网络，13s/次）用 10 分钟 TTL；改为 stale-while-revalidate：
@@ -70,7 +72,7 @@ def cached_slow(key, fn, *args, **kwargs):
     now = time.time()
     ent = _slow.get(k)
     if ent is not None:
-        if now - ent["ts"] < _SLOW_TTL:
+        if now - ent["ts"] < server_config.get("cache.slow_ttl_sec", _SLOW_TTL):
             return ent["data"]
         if not ent.get("refreshing"):
             ent["refreshing"] = True

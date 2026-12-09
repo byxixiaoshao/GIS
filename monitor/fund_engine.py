@@ -19,6 +19,8 @@ import time
 
 from curl_cffi import requests as creq
 
+import alerts
+import server_config
 import apiconfig
 import timeutil
 
@@ -27,6 +29,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_PATH = os.path.join(ROOT, "data", "fund.db")
 
 INTERVAL = 300
+
+
+def _interval():
+    """当前轮询间隔（秒）：改 config.yml 即生效，无需重启。"""
+    return server_config.get("fund_engine.interval_sec", INTERVAL)
 TIMEOUT = 20
 RETRIES = 3
 RETRY_DELAY = 2.0
@@ -341,13 +348,15 @@ def get_snapshot():
 
 def main():
     log.info("fund_engine 启动，%d 只 ETF + %d 只场外基金，每 %s 秒一轮",
-             len(ETFS), len(OFFSITE), INTERVAL)
+             len(ETFS), len(OFFSITE), _interval())
     while True:
         try:
             run_cycle()
         except Exception as e:
             log.error("本轮异常（继续）: %s", e)
-        time.sleep(INTERVAL)
+            alerts.add_alert("fund_engine",
+                           "本轮异常（可能限流/IP 封禁），已跳过继续：" + alerts.hint(e), "warn")
+        time.sleep(_interval())
 
 
 if __name__ == "__main__":

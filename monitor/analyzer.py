@@ -17,6 +17,8 @@ import time
 
 from curl_cffi import requests as creq
 
+import alerts
+import server_config
 import timeutil
 import apiconfig
 
@@ -35,13 +37,23 @@ INTERVAL = 120          # 轮询间隔（秒）
 CALL_TIMEOUT = 30       # 单次 LLM 调用超时（秒）
 MAX_ITEMS_PER_CYCLE = 10
 CALL_GAP = 1.5          # 相邻调用间隔，避免触发上游限流
+# 单条新闻 LLM 分析的最大重试次数：超过则标记已分析并跳过，
+# 避免坏新闻（标题触发上游拒绝等）永久占用每轮 LLM 预算。
+LLM_MAX_RETRY = 3
 
 # E 数据保留：已处理新闻/关联保留期；分析结果（analysis/event_assets）永久保留供回测。
-# 保留期可在 api.yml [analyzer] news_retention_days 配置（缺省 7 天）。
-try:
-    RETENTION_DAYS = int(apiconfig.get("analyzer", "news_retention_days", 7))
-except (TypeError, ValueError):
-    RETENTION_DAYS = 7
+# 保留期可在 config.yml [analyzer] retention_days 配置（缺省 7 天），改后热生效。
+RETENTION_DAYS = 7
+
+
+def _retention_days():
+    """当前新闻保留天数（改 config.yml 即生效）。"""
+    return server_config.get("analyzer.retention_days", RETENTION_DAYS)
+
+
+def _interval():
+    """当前轮询间隔（秒）。"""
+    return server_config.get("analyzer.interval_sec", INTERVAL)
 PURGE_INTERVAL_SECONDS = 24 * 3600   # 清理调度节奏（非保留期）
 
 # LLM 配置集中在 api.yml [llm]；base_url 或 api_key 任一留空 = 不可用，analyzer 自动禁用
@@ -181,6 +193,12 @@ def get_conn(db_path=DB_PATH):
     )""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_event_assets_event "
                  "ON event_assets(event_id)")
+    # LLM 分析重试计数：失败新闻未进 analysis_log，fetch_pending 会重查（天然重试），
+    # 此表只记次数供 LLM_MAX_RETRY 上限判定。
+    conn.execute("""CREATE TABLE IF NOT EXISTS llm_retry (
+        news_id INTEGER PRIMARY KEY,
+        attempts INTEGER NOT NULL DEFAULT 0
+    )""")
     # 安全网：news.kw_hit 列由 news_engine 迁移；analyzer 独立运行时也确保存在，
     # 避免 fetch_pending 的 kw_hit 优先排序因列未建而报错。
     n_cols = {r[1] for r in conn.execute("PRAGMA table_info(news)")}
@@ -192,9 +210,11 @@ def get_conn(db_path=DB_PATH):
     return conn
 
 
-def fetch_pending(conn, limit=MAX_ITEMS_PER_CYCLE):
+def fetch_pending(conn, limit=None):
     """tone_score 为空且尚未分析过的新闻；kw_hit 优先（关键词新闻先拿 LLM 预算），
-    非关键词新闻仍会入库并最终被 LLM 判定（A 软过滤）。"""
+    非关键词新闻仍会入库并最终被 LLM 判定（A 软过滤）。limit 缺省读 config.yml。"""
+    if limit is None:
+        limit = server_config.get("analyzer.max_items_per_cycle", MAX_ITEMS_PER_CYCLE)
     return conn.execute(
         "SELECT id, title, tone_score FROM news "
         "WHERE tone_score IS NULL "
@@ -231,6 +251,7 @@ def mark_seen(conn, news_id, magnitude):
         "INSERT OR IGNORE INTO analysis_log(news_id,magnitude,created_at) "
         "VALUES (?,?,?)",
         (news_id, magnitude, timeutil.now_local()))
+    conn.execute("DELETE FROM llm_retry WHERE news_id=?", (news_id,))
     conn.commit()
 
 
@@ -479,7 +500,23 @@ def analyze_pending(db_path=DB_PATH):
                              res["magnitude"], news_id, res["core_event"])
             except Exception as e:
                 log.warning("分析失败（跳过 #%s）: %s", news_id, e)
-            time.sleep(CALL_GAP)
+                alerts.add_alert("analyzer",
+                                 "LLM 事件分析失败（API 异常/限流），部分新闻未深度分析",
+                                 "warn")
+                # 失败未 mark_seen，下轮 fetch_pending 会重查（天然重试）；
+                # 超过上限才放弃，避免坏新闻永久占用预算。
+                conn.execute(
+                    "INSERT INTO llm_retry(news_id, attempts) VALUES (?,1) "
+                    "ON CONFLICT(news_id) DO UPDATE SET attempts=attempts+1",
+                    (news_id,))
+                conn.commit()
+                n_try = conn.execute(
+                    "SELECT attempts FROM llm_retry WHERE news_id=?",
+                    (news_id,)).fetchone()[0]
+                if n_try >= server_config.get("analyzer.max_retry", LLM_MAX_RETRY):
+                    mark_seen(conn, news_id, 0)
+                    log.warning("重试 %d 次仍失败，永久跳过 #%s", n_try, news_id)
+            time.sleep(server_config.get("analyzer.call_gap_sec", CALL_GAP))
         log.info("本轮完成: 待分析 %d 条，成功 %d 条，推送 %d 条",
                  len(pending), done, pushed)
         return pushed
@@ -487,12 +524,14 @@ def analyze_pending(db_path=DB_PATH):
         conn.close()
 
 
-def purge_old(db_path=DB_PATH, max_age_days=RETENTION_DAYS):
+def purge_old(db_path=DB_PATH, max_age_days=None):
     """E 数据保留：清理超过保留期的原始新闻与「已分析」标记。
 
     删 news（原始新闻）/ analysis_log（已处理标记）/ news_events 中的孤行；
     保留全部分析结果（analysis、event_assets）用于长期回测。返回各表删除行数。
     """
+    if max_age_days is None:
+        max_age_days = _retention_days()
     conn = get_conn(db_path)
     try:
         cutoff = (datetime.datetime.now() - datetime.timedelta(days=max_age_days)).strftime(
@@ -519,24 +558,26 @@ def main():
         log.warning("api.yml [llm] base_url / api_key 为空：analyzer 已自动禁用，"
                     "不调用任何 LLM。在 api.yml [llm] 填好配置后重启即启用。")
         while True:
-            time.sleep(INTERVAL)
-    log.info("analyzer 启动，模型=%s，每 %s 秒一轮", MODEL, INTERVAL)
+            time.sleep(_interval())
+    log.info("analyzer 启动，模型=%s，每 %s 秒一轮", MODEL, _interval())
     last_purge = 0.0
     while True:
         try:
             analyze_pending()
         except Exception as e:
             log.error("本轮异常（继续）: %s", e)
+            alerts.add_alert("analyzer",
+                           "本轮异常（可能限流/IP 封禁），已跳过继续：" + alerts.hint(e), "warn")
         # E：每 24h 清理一次超期已处理新闻（保留期 %d 天，分析结果永久保留）
         if time.time() - last_purge >= PURGE_INTERVAL_SECONDS:
             try:
                 removed = purge_old()
                 if any(removed.values()):
-                    log.info("数据保留清理（保留 %d 天）: %s", RETENTION_DAYS, removed)
+                    log.info("数据保留清理（保留 %d 天）: %s", _retention_days(), removed)
             except Exception as e:
                 log.warning("purge_old 异常（继续）: %s", e)
             last_purge = time.time()
-        time.sleep(INTERVAL)
+        time.sleep(_interval())
 
 
 if __name__ == "__main__":

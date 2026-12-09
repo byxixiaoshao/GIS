@@ -26,7 +26,7 @@ start "monitor_stock_engine" /min cmd /c ""%PY%" -u monitor\stock_engine.py > lo
 start "monitor_fund_engine" /min cmd /c ""%PY%" -u monitor\fund_engine.py > logs\fund_engine.log 2>&1"
 
 echo 启动 FastAPI 前端（%PORT%）...
-start "monitor_fastapi" /min cmd /c ""%PY%" -m uvicorn webapp.main:app --host 0.0.0.0 --port %PORT% --app-dir "%WEBAPP_DIR%" > logs\fastapi.log 2>&1"
+start "monitor_fastapi" /min cmd /c ""%PY%" -m uvicorn webapp.main:app --host 0.0.0.0 --port %PORT% --app-dir "%WEBAPP_DIR%" --reload --reload-dir "%WEBAPP_DIR%" > logs\fastapi.log 2>&1"
 
 echo 等待 8 秒后自检 ...
 timeout /t 8 /nobreak >nul

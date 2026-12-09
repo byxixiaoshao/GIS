@@ -34,6 +34,9 @@ try:
 except ImportError:
     Filters = GdeltClient = None
 
+import source_health
+import server_config
+import alerts
 import timeutil
 import apiconfig
 
@@ -76,6 +79,16 @@ INTERVAL = 300            # 5 分钟
 GDELT_TIMEOUT = 30        # gdelt 单次调用超时（秒）
 FEED_TIMEOUT = 20         # 单个源请求超时（秒）
 FEED_MAX = 40             # 单源单轮最多采集条数（放宽以扩大总量）
+
+
+def _interval():
+    """当前轮询间隔（秒）：改 config.yml 即生效，无需重启。"""
+    return server_config.get("news_engine.interval_sec", INTERVAL)
+
+
+def _feed_max():
+    """当前单源采集上限（条）。"""
+    return server_config.get("news_engine.feed_max", FEED_MAX)
 # 内置默认 RSS 源（api.yml [news].feeds 非空时覆盖；新浪 7x24 / 华尔街见闻固定）
 _DEFAULT_RSS_FEEDS = [
     {"kind": "rss", "name": "CNBC Economy",
@@ -111,7 +124,7 @@ def _news_feeds():
                 rss.append({"kind": f.get("kind", "rss"),
                             "name": f.get("name", "RSS"),
                             "url": f.get("url", ""),
-                            "max": f.get("max", FEED_MAX)})
+                            "max": f.get("max", _feed_max())})
             return rss if rss else list(_DEFAULT_RSS_FEEDS)
     except Exception:
         pass
@@ -347,7 +360,7 @@ def fetch_feeds():
     """聚合所有配置的源（黄金 + 美股 + A 股），单源失败不影响其他源。"""
     all_items = []
     for spec in FEEDS:
-        name, kind, limit = spec["name"], spec["kind"], spec.get("max", FEED_MAX)
+        name, kind, limit = spec["name"], spec["kind"], spec.get("max", _feed_max())
         try:
             raw = (_sina724_items(limit) if kind == "sina724"
                    else _wscn_items(limit) if kind == "wscn"
@@ -360,8 +373,12 @@ def fetch_feeds():
             log.info("%s: 总 %d 篇，命中 %d 篇（其余仍入库，待 LLM 判定）",
                      name, len(raw), n_hit)
             all_items.extend(raw)
+            source_health.record("news:" + name, True)
         except Exception as e:
             log.warning("%s 采集失败: %s", name, e)
+            source_health.record("news:" + name, False, str(e)[:200])
+            alerts.add_alert("news_engine", "%s 采集失败（源限流/封禁/超时）：" % name + str(e)[:60],
+                             "warn")
     return all_items
 
 
@@ -582,13 +599,15 @@ def run_cycle():
 
 
 def main():
-    log.info("news_engine 启动，关键词=%r，每 %s 秒一轮", KEYWORD, INTERVAL)
+    log.info("news_engine 启动，关键词=%r，每 %s 秒一轮", KEYWORD, _interval())
     while True:
         try:
             run_cycle()
         except Exception as e:
             log.error("本轮异常（继续）: %s", e)
-        time.sleep(INTERVAL)
+            alerts.add_alert("news_engine",
+                           "本轮异常（可能限流/IP 封禁），已跳过继续：" + alerts.hint(e), "warn")
+        time.sleep(_interval())
 
 
 if __name__ == "__main__":

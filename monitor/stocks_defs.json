@@ -1,0 +1,1129 @@
+[
+ {
+  "symbol": "SPY",
+  "sina": "gb_spy",
+  "kind": "us",
+  "market": "美股",
+  "name": "SPDR 标普500 ETF"
+ },
+ {
+  "symbol": "QQQ",
+  "sina": "gb_qqq",
+  "kind": "us",
+  "market": "美股",
+  "name": "Invesco 纳指100 ETF"
+ },
+ {
+  "symbol": "DIA",
+  "sina": "gb_dia",
+  "kind": "us",
+  "market": "美股",
+  "name": "道琼斯工业 ETF"
+ },
+ {
+  "symbol": "IWM",
+  "sina": "gb_iwm",
+  "kind": "us",
+  "market": "美股",
+  "name": "罗素2000 ETF"
+ },
+ {
+  "symbol": "NVDA",
+  "sina": "gb_nvda",
+  "kind": "us",
+  "market": "美股",
+  "name": "英伟达"
+ },
+ {
+  "symbol": "AAPL",
+  "sina": "gb_aapl",
+  "kind": "us",
+  "market": "美股",
+  "name": "苹果"
+ },
+ {
+  "symbol": "MSFT",
+  "sina": "gb_msft",
+  "kind": "us",
+  "market": "美股",
+  "name": "微软"
+ },
+ {
+  "symbol": "GOOGL",
+  "sina": "gb_googl",
+  "kind": "us",
+  "market": "美股",
+  "name": "谷歌A"
+ },
+ {
+  "symbol": "AMZN",
+  "sina": "gb_amzn",
+  "kind": "us",
+  "market": "美股",
+  "name": "亚马逊"
+ },
+ {
+  "symbol": "META",
+  "sina": "gb_meta",
+  "kind": "us",
+  "market": "美股",
+  "name": "Meta 平台"
+ },
+ {
+  "symbol": "TSLA",
+  "sina": "gb_tsla",
+  "kind": "us",
+  "market": "美股",
+  "name": "特斯拉"
+ },
+ {
+  "symbol": "AVGO",
+  "sina": "gb_avgo",
+  "kind": "us",
+  "market": "美股",
+  "name": "博通"
+ },
+ {
+  "symbol": "AMD",
+  "sina": "gb_amd",
+  "kind": "us",
+  "market": "美股",
+  "name": "AMD"
+ },
+ {
+  "symbol": "MU",
+  "sina": "gb_mu",
+  "kind": "us",
+  "market": "美股",
+  "name": "美光科技"
+ },
+ {
+  "symbol": "ORCL",
+  "sina": "gb_orcl",
+  "kind": "us",
+  "market": "美股",
+  "name": "甲骨文"
+ },
+ {
+  "symbol": "CRM",
+  "sina": "gb_crm",
+  "kind": "us",
+  "market": "美股",
+  "name": "赛富时"
+ },
+ {
+  "symbol": "JPM",
+  "sina": "gb_jpm",
+  "kind": "us",
+  "market": "美股",
+  "name": "摩根大通"
+ },
+ {
+  "symbol": "V",
+  "sina": "gb_v",
+  "kind": "us",
+  "market": "美股",
+  "name": "Visa"
+ },
+ {
+  "symbol": "MA",
+  "sina": "gb_ma",
+  "kind": "us",
+  "market": "美股",
+  "name": "万事达"
+ },
+ {
+  "symbol": "BAC",
+  "sina": "gb_bac",
+  "kind": "us",
+  "market": "美股",
+  "name": "美国银行"
+ },
+ {
+  "symbol": "GS",
+  "sina": "gb_gs",
+  "kind": "us",
+  "market": "美股",
+  "name": "高盛"
+ },
+ {
+  "symbol": "UNH",
+  "sina": "gb_unh",
+  "kind": "us",
+  "market": "美股",
+  "name": "联合健康"
+ },
+ {
+  "symbol": "JNJ",
+  "sina": "gb_jnj",
+  "kind": "us",
+  "market": "美股",
+  "name": "强生"
+ },
+ {
+  "symbol": "LLY",
+  "sina": "gb_lly",
+  "kind": "us",
+  "market": "美股",
+  "name": "礼来"
+ },
+ {
+  "symbol": "ABBV",
+  "sina": "gb_abbv",
+  "kind": "us",
+  "market": "美股",
+  "name": "艾伯维"
+ },
+ {
+  "symbol": "WMT",
+  "sina": "gb_wmt",
+  "kind": "us",
+  "market": "美股",
+  "name": "沃尔玛"
+ },
+ {
+  "symbol": "COST",
+  "sina": "gb_cost",
+  "kind": "us",
+  "market": "美股",
+  "name": "好市多"
+ },
+ {
+  "symbol": "KO",
+  "sina": "gb_ko",
+  "kind": "us",
+  "market": "美股",
+  "name": "可口可乐"
+ },
+ {
+  "symbol": "MCD",
+  "sina": "gb_mcd",
+  "kind": "us",
+  "market": "美股",
+  "name": "麦当劳"
+ },
+ {
+  "symbol": "XOM",
+  "sina": "gb_xom",
+  "kind": "us",
+  "market": "美股",
+  "name": "埃克森美孚"
+ },
+ {
+  "symbol": "BA",
+  "sina": "gb_ba",
+  "kind": "us",
+  "market": "美股",
+  "name": "波音"
+ },
+ {
+  "symbol": "CAT",
+  "sina": "gb_cat",
+  "kind": "us",
+  "market": "美股",
+  "name": "卡特彼勒"
+ },
+ {
+  "symbol": "GE",
+  "sina": "gb_ge",
+  "kind": "us",
+  "market": "美股",
+  "name": "通用电气"
+ },
+ {
+  "symbol": "BABA",
+  "sina": "gb_baba",
+  "kind": "us",
+  "market": "美股",
+  "name": "阿里巴巴"
+ },
+ {
+  "symbol": "PDD",
+  "sina": "gb_pdd",
+  "kind": "us",
+  "market": "美股",
+  "name": "拼多多"
+ },
+ {
+  "symbol": "JD",
+  "sina": "gb_jd",
+  "kind": "us",
+  "market": "美股",
+  "name": "京东"
+ },
+ {
+  "symbol": "NIO",
+  "sina": "gb_nio",
+  "kind": "us",
+  "market": "美股",
+  "name": "蔚来"
+ },
+ {
+  "symbol": "sh000001",
+  "sina": "sh000001",
+  "kind": "cn",
+  "market": "A股",
+  "name": "上证指数"
+ },
+ {
+  "symbol": "sz399001",
+  "sina": "sz399001",
+  "kind": "cn",
+  "market": "A股",
+  "name": "深证成指"
+ },
+ {
+  "symbol": "sh000300",
+  "sina": "sh000300",
+  "kind": "cn",
+  "market": "A股",
+  "name": "沪深300"
+ },
+ {
+  "symbol": "sh000016",
+  "sina": "sh000016",
+  "kind": "cn",
+  "market": "A股",
+  "name": "上证50"
+ },
+ {
+  "symbol": "sz399006",
+  "sina": "sz399006",
+  "kind": "cn",
+  "market": "A股",
+  "name": "创业板指"
+ },
+ {
+  "symbol": "sh000688",
+  "sina": "sh000688",
+  "kind": "cn",
+  "market": "A股",
+  "name": "科创50"
+ },
+ {
+  "symbol": "sh600519",
+  "sina": "sh600519",
+  "kind": "cn",
+  "market": "A股",
+  "name": "贵州茅台"
+ },
+ {
+  "symbol": "sz000858",
+  "sina": "sz000858",
+  "kind": "cn",
+  "market": "A股",
+  "name": "五粮液"
+ },
+ {
+  "symbol": "sh600887",
+  "sina": "sh600887",
+  "kind": "cn",
+  "market": "A股",
+  "name": "伊利股份"
+ },
+ {
+  "symbol": "sz300750",
+  "sina": "sz300750",
+  "kind": "cn",
+  "market": "A股",
+  "name": "宁德时代"
+ },
+ {
+  "symbol": "sz002594",
+  "sina": "sz002594",
+  "kind": "cn",
+  "market": "A股",
+  "name": "比亚迪"
+ },
+ {
+  "symbol": "sh601012",
+  "sina": "sh601012",
+  "kind": "cn",
+  "market": "A股",
+  "name": "隆基绿能"
+ },
+ {
+  "symbol": "sh601318",
+  "sina": "sh601318",
+  "kind": "cn",
+  "market": "A股",
+  "name": "中国平安"
+ },
+ {
+  "symbol": "sh600036",
+  "sina": "sh600036",
+  "kind": "cn",
+  "market": "A股",
+  "name": "招商银行"
+ },
+ {
+  "symbol": "sh600030",
+  "sina": "sh600030",
+  "kind": "cn",
+  "market": "A股",
+  "name": "中信证券"
+ },
+ {
+  "symbol": "sh601166",
+  "sina": "sh601166",
+  "kind": "cn",
+  "market": "A股",
+  "name": "兴业银行"
+ },
+ {
+  "symbol": "sh688981",
+  "sina": "sh688981",
+  "kind": "cn",
+  "market": "A股",
+  "name": "中芯国际"
+ },
+ {
+  "symbol": "sz002475",
+  "sina": "sz002475",
+  "kind": "cn",
+  "market": "A股",
+  "name": "立讯精密"
+ },
+ {
+  "symbol": "sz000333",
+  "sina": "sz000333",
+  "kind": "cn",
+  "market": "A股",
+  "name": "美的集团"
+ },
+ {
+  "symbol": "sh600276",
+  "sina": "sh600276",
+  "kind": "cn",
+  "market": "A股",
+  "name": "恒瑞医药"
+ },
+ {
+  "symbol": "sh601899",
+  "sina": "sh601899",
+  "kind": "cn",
+  "market": "A股",
+  "name": "紫金矿业"
+ },
+ {
+  "symbol": "sh600900",
+  "sina": "sh600900",
+  "kind": "cn",
+  "market": "A股",
+  "name": "长江电力"
+ },
+ {
+  "symbol": "TM",
+  "sina": "gb_tm",
+  "kind": "us",
+  "market": "日股",
+  "name": "丰田汽车"
+ },
+ {
+  "symbol": "SONY",
+  "sina": "gb_sony",
+  "kind": "us",
+  "market": "日股",
+  "name": "索尼"
+ },
+ {
+  "symbol": "NTDOY",
+  "sina": "gb_ntdoy",
+  "kind": "us",
+  "market": "日股",
+  "name": "任天堂"
+ },
+ {
+  "symbol": "MUFG",
+  "sina": "gb_mufg",
+  "kind": "us",
+  "market": "日股",
+  "name": "三菱日联金融"
+ },
+ {
+  "symbol": "ASML",
+  "sina": "gb_asml",
+  "kind": "us",
+  "market": "欧股",
+  "name": "阿斯麦"
+ },
+ {
+  "symbol": "SAP",
+  "sina": "gb_sap",
+  "kind": "us",
+  "market": "欧股",
+  "name": "SAP"
+ },
+ {
+  "symbol": "SIEGY",
+  "sina": "gb_siegy",
+  "kind": "us",
+  "market": "欧股",
+  "name": "西门子"
+ },
+ {
+  "symbol": "NSRGY",
+  "sina": "gb_nsrgy",
+  "kind": "us",
+  "market": "欧股",
+  "name": "雀巢"
+ },
+ {
+  "symbol": "TSM",
+  "sina": "gb_tsm",
+  "kind": "us",
+  "market": "亚太",
+  "name": "台积电"
+ },
+ {
+  "symbol": "VALE",
+  "sina": "gb_vale",
+  "kind": "us",
+  "market": "美洲",
+  "name": "淡水河谷"
+ },
+ {
+  "symbol": "PBR",
+  "sina": "gb_pbr",
+  "kind": "us",
+  "market": "美洲",
+  "name": "巴西石油"
+ },
+ {
+  "symbol": "SHOP",
+  "sina": "gb_shop",
+  "kind": "us",
+  "market": "美洲",
+  "name": "Shopify"
+ },
+ {
+  "symbol": "AMX",
+  "sina": "gb_amx",
+  "kind": "us",
+  "market": "美洲",
+  "name": "美洲电信"
+ },
+ {
+  "symbol": "EWJ",
+  "sina": "gb_ewj",
+  "kind": "us",
+  "market": "美股",
+  "name": "iShares MSCI日本ETF"
+ },
+ {
+  "symbol": "EWH",
+  "sina": "gb_ewh",
+  "kind": "us",
+  "market": "美股",
+  "name": "iShares MSCI香港ETF"
+ },
+ {
+  "symbol": "EWU",
+  "sina": "gb_ewu",
+  "kind": "us",
+  "market": "美股",
+  "name": "iShares MSCI英国ETF"
+ },
+ {
+  "symbol": "EEM",
+  "sina": "gb_eem",
+  "kind": "us",
+  "market": "美股",
+  "name": "iShares MSCI新兴市场ETF"
+ },
+ {
+  "symbol": "GLD",
+  "sina": "gb_gld",
+  "kind": "us",
+  "market": "美股",
+  "name": "SPDR黄金ETF"
+ },
+ {
+  "symbol": "SLV",
+  "sina": "gb_slv",
+  "kind": "us",
+  "market": "美股",
+  "name": "iShares白银ETF"
+ },
+ {
+  "symbol": "USO",
+  "sina": "gb_uso",
+  "kind": "us",
+  "market": "美股",
+  "name": "美国原油ETF"
+ },
+ {
+  "symbol": "TLT",
+  "sina": "gb_tlt",
+  "kind": "us",
+  "market": "美股",
+  "name": "20+年国债ETF"
+ },
+ {
+  "symbol": "VTI",
+  "sina": "gb_vti",
+  "kind": "us",
+  "market": "美股",
+  "name": "全市场ETF"
+ },
+ {
+  "symbol": "ARKK",
+  "sina": "gb_arkk",
+  "kind": "us",
+  "market": "美股",
+  "name": "ARK创新ETF"
+ },
+ {
+  "symbol": "INTC",
+  "sina": "gb_intc",
+  "kind": "us",
+  "market": "美股",
+  "name": "英特尔"
+ },
+ {
+  "symbol": "QCOM",
+  "sina": "gb_qcom",
+  "kind": "us",
+  "market": "美股",
+  "name": "高通"
+ },
+ {
+  "symbol": "TXN",
+  "sina": "gb_txn",
+  "kind": "us",
+  "market": "美股",
+  "name": "德州仪器"
+ },
+ {
+  "symbol": "ADBE",
+  "sina": "gb_adbe",
+  "kind": "us",
+  "market": "美股",
+  "name": "Adobe"
+ },
+ {
+  "symbol": "CSCO",
+  "sina": "gb_csco",
+  "kind": "us",
+  "market": "美股",
+  "name": "思科"
+ },
+ {
+  "symbol": "NFLX",
+  "sina": "gb_nflx",
+  "kind": "us",
+  "market": "美股",
+  "name": "奈飞"
+ },
+ {
+  "symbol": "IBM",
+  "sina": "gb_ibm",
+  "kind": "us",
+  "market": "美股",
+  "name": "IBM"
+ },
+ {
+  "symbol": "UBER",
+  "sina": "gb_uber",
+  "kind": "us",
+  "market": "美股",
+  "name": "Uber"
+ },
+ {
+  "symbol": "ABNB",
+  "sina": "gb_abnb",
+  "kind": "us",
+  "market": "美股",
+  "name": "爱彼迎"
+ },
+ {
+  "symbol": "PYPL",
+  "sina": "gb_pypl",
+  "kind": "us",
+  "market": "美股",
+  "name": "PayPal"
+ },
+ {
+  "symbol": "WFC",
+  "sina": "gb_wfc",
+  "kind": "us",
+  "market": "美股",
+  "name": "富国银行"
+ },
+ {
+  "symbol": "MS",
+  "sina": "gb_ms",
+  "kind": "us",
+  "market": "美股",
+  "name": "摩根士丹利"
+ },
+ {
+  "symbol": "C",
+  "sina": "gb_c",
+  "kind": "us",
+  "market": "美股",
+  "name": "花旗"
+ },
+ {
+  "symbol": "AXP",
+  "sina": "gb_axp",
+  "kind": "us",
+  "market": "美股",
+  "name": "美国运通"
+ },
+ {
+  "symbol": "BLK",
+  "sina": "gb_blk",
+  "kind": "us",
+  "market": "美股",
+  "name": "贝莱德"
+ },
+ {
+  "symbol": "CVX",
+  "sina": "gb_cvx",
+  "kind": "us",
+  "market": "美股",
+  "name": "雪佛龙"
+ },
+ {
+  "symbol": "COP",
+  "sina": "gb_cop",
+  "kind": "us",
+  "market": "美股",
+  "name": "康菲石油"
+ },
+ {
+  "symbol": "SLB",
+  "sina": "gb_slb",
+  "kind": "us",
+  "market": "美股",
+  "name": "斯伦贝谢"
+ },
+ {
+  "symbol": "OXY",
+  "sina": "gb_oxy",
+  "kind": "us",
+  "market": "美股",
+  "name": "西方石油"
+ },
+ {
+  "symbol": "PEP",
+  "sina": "gb_pep",
+  "kind": "us",
+  "market": "美股",
+  "name": "百事"
+ },
+ {
+  "symbol": "NKE",
+  "sina": "gb_nke",
+  "kind": "us",
+  "market": "美股",
+  "name": "耐克"
+ },
+ {
+  "symbol": "HD",
+  "sina": "gb_hd",
+  "kind": "us",
+  "market": "美股",
+  "name": "家得宝"
+ },
+ {
+  "symbol": "LOW",
+  "sina": "gb_low",
+  "kind": "us",
+  "market": "美股",
+  "name": "劳氏"
+ },
+ {
+  "symbol": "PG",
+  "sina": "gb_pg",
+  "kind": "us",
+  "market": "美股",
+  "name": "宝洁"
+ },
+ {
+  "symbol": "PFE",
+  "sina": "gb_pfe",
+  "kind": "us",
+  "market": "美股",
+  "name": "辉瑞"
+ },
+ {
+  "symbol": "MRK",
+  "sina": "gb_mrk",
+  "kind": "us",
+  "market": "美股",
+  "name": "默沙东"
+ },
+ {
+  "symbol": "AMGN",
+  "sina": "gb_amgn",
+  "kind": "us",
+  "market": "美股",
+  "name": "安进"
+ },
+ {
+  "symbol": "HON",
+  "sina": "gb_hon",
+  "kind": "us",
+  "market": "美股",
+  "name": "霍尼韦尔"
+ },
+ {
+  "symbol": "MMM",
+  "sina": "gb_mmm",
+  "kind": "us",
+  "market": "美股",
+  "name": "3M"
+ },
+ {
+  "symbol": "DIS",
+  "sina": "gb_dis",
+  "kind": "us",
+  "market": "美股",
+  "name": "迪士尼"
+ },
+ {
+  "symbol": "F",
+  "sina": "gb_f",
+  "kind": "us",
+  "market": "美股",
+  "name": "福特"
+ },
+ {
+  "symbol": "GM",
+  "sina": "gb_gm",
+  "kind": "us",
+  "market": "美股",
+  "name": "通用汽车"
+ },
+ {
+  "symbol": "T",
+  "sina": "gb_t",
+  "kind": "us",
+  "market": "美股",
+  "name": "AT&T"
+ },
+ {
+  "symbol": "VZ",
+  "sina": "gb_vz",
+  "kind": "us",
+  "market": "美股",
+  "name": "威瑞森"
+ },
+ {
+  "symbol": "CMCSA",
+  "sina": "gb_cmcsa",
+  "kind": "us",
+  "market": "美股",
+  "name": "康卡斯特"
+ },
+ {
+  "symbol": "hk00700",
+  "sina": "hk00700",
+  "kind": "hk",
+  "market": "港股",
+  "name": "腾讯控股"
+ },
+ {
+  "symbol": "hk09988",
+  "sina": "hk09988",
+  "kind": "hk",
+  "market": "港股",
+  "name": "阿里巴巴"
+ },
+ {
+  "symbol": "hk03690",
+  "sina": "hk03690",
+  "kind": "hk",
+  "market": "港股",
+  "name": "美团"
+ },
+ {
+  "symbol": "hk01810",
+  "sina": "hk01810",
+  "kind": "hk",
+  "market": "港股",
+  "name": "小米集团"
+ },
+ {
+  "symbol": "hk09618",
+  "sina": "hk09618",
+  "kind": "hk",
+  "market": "港股",
+  "name": "京东集团"
+ },
+ {
+  "symbol": "hk09999",
+  "sina": "hk09999",
+  "kind": "hk",
+  "market": "港股",
+  "name": "网易"
+ },
+ {
+  "symbol": "hk09888",
+  "sina": "hk09888",
+  "kind": "hk",
+  "market": "港股",
+  "name": "百度集团"
+ },
+ {
+  "symbol": "hk01211",
+  "sina": "hk01211",
+  "kind": "hk",
+  "market": "港股",
+  "name": "比亚迪股份"
+ },
+ {
+  "symbol": "hk00981",
+  "sina": "hk00981",
+  "kind": "hk",
+  "market": "港股",
+  "name": "中芯国际"
+ },
+ {
+  "symbol": "hk00388",
+  "sina": "hk00388",
+  "kind": "hk",
+  "market": "港股",
+  "name": "香港交易所"
+ },
+ {
+  "symbol": "hk01299",
+  "sina": "hk01299",
+  "kind": "hk",
+  "market": "港股",
+  "name": "友邦保险"
+ },
+ {
+  "symbol": "hk00005",
+  "sina": "hk00005",
+  "kind": "hk",
+  "market": "港股",
+  "name": "汇丰控股"
+ },
+ {
+  "symbol": "hk00939",
+  "sina": "hk00939",
+  "kind": "hk",
+  "market": "港股",
+  "name": "建设银行"
+ },
+ {
+  "symbol": "hk01398",
+  "sina": "hk01398",
+  "kind": "hk",
+  "market": "港股",
+  "name": "工商银行"
+ },
+ {
+  "symbol": "hk03988",
+  "sina": "hk03988",
+  "kind": "hk",
+  "market": "港股",
+  "name": "中国银行"
+ },
+ {
+  "symbol": "hk00941",
+  "sina": "hk00941",
+  "kind": "hk",
+  "market": "港股",
+  "name": "中国移动"
+ },
+ {
+  "symbol": "hk00883",
+  "sina": "hk00883",
+  "kind": "hk",
+  "market": "港股",
+  "name": "中国海洋石油"
+ },
+ {
+  "symbol": "hk01024",
+  "sina": "hk01024",
+  "kind": "hk",
+  "market": "港股",
+  "name": "快手"
+ },
+ {
+  "symbol": "hk02269",
+  "sina": "hk02269",
+  "kind": "hk",
+  "market": "港股",
+  "name": "药明生物"
+ },
+ {
+  "symbol": "hk00011",
+  "sina": "hk00011",
+  "kind": "hk",
+  "market": "港股",
+  "name": "恒生银行"
+ },
+ {
+  "symbol": "hk00001",
+  "sina": "hk00001",
+  "kind": "hk",
+  "market": "港股",
+  "name": "长江和记"
+ },
+ {
+  "symbol": "hk00016",
+  "sina": "hk00016",
+  "kind": "hk",
+  "market": "港股",
+  "name": "新鸿基地产"
+ },
+ {
+  "symbol": "hk00823",
+  "sina": "hk00823",
+  "kind": "hk",
+  "market": "港股",
+  "name": "领展房产基金"
+ },
+ {
+  "symbol": "hk01928",
+  "sina": "hk01928",
+  "kind": "hk",
+  "market": "港股",
+  "name": "金沙中国"
+ },
+ {
+  "symbol": "hk00027",
+  "sina": "hk00027",
+  "kind": "hk",
+  "market": "港股",
+  "name": "银河娱乐"
+ },
+ {
+  "symbol": "hk00175",
+  "sina": "hk00175",
+  "kind": "hk",
+  "market": "港股",
+  "name": "吉利汽车"
+ },
+ {
+  "symbol": "hk02020",
+  "sina": "hk02020",
+  "kind": "hk",
+  "market": "港股",
+  "name": "安踏体育"
+ },
+ {
+  "symbol": "hk02331",
+  "sina": "hk02331",
+  "kind": "hk",
+  "market": "港股",
+  "name": "李宁"
+ },
+ {
+  "symbol": "hk06862",
+  "sina": "hk06862",
+  "kind": "hk",
+  "market": "港股",
+  "name": "海底捞"
+ },
+ {
+  "symbol": "hk00992",
+  "sina": "hk00992",
+  "kind": "hk",
+  "market": "港股",
+  "name": "联想集团"
+ },
+ {
+  "symbol": "hk02382",
+  "sina": "hk02382",
+  "kind": "hk",
+  "market": "港股",
+  "name": "舜宇光学"
+ },
+ {
+  "symbol": "hk01109",
+  "sina": "hk01109",
+  "kind": "hk",
+  "market": "港股",
+  "name": "华润置地"
+ },
+ {
+  "symbol": "hk09992",
+  "sina": "hk09992",
+  "kind": "hk",
+  "market": "港股",
+  "name": "泡泡玛特"
+ },
+ {
+  "symbol": "hk02015",
+  "sina": "hk02015",
+  "kind": "hk",
+  "market": "港股",
+  "name": "理想汽车"
+ },
+ {
+  "symbol": "hk09868",
+  "sina": "hk09868",
+  "kind": "hk",
+  "market": "港股",
+  "name": "小鹏汽车"
+ },
+ {
+  "symbol": "SHEL",
+  "sina": "gb_shel",
+  "kind": "us",
+  "market": "欧股",
+  "name": "壳牌"
+ },
+ {
+  "symbol": "BP",
+  "sina": "gb_bp",
+  "kind": "us",
+  "market": "欧股",
+  "name": "英国石油"
+ },
+ {
+  "symbol": "HSBC",
+  "sina": "gb_hsbc",
+  "kind": "us",
+  "market": "欧股",
+  "name": "汇丰控股"
+ },
+ {
+  "symbol": "INFY",
+  "sina": "gb_infy",
+  "kind": "us",
+  "market": "亚太",
+  "name": "印孚瑟斯"
+ },
+ {
+  "symbol": "WIT",
+  "sina": "gb_wit",
+  "kind": "us",
+  "market": "亚太",
+  "name": "维布络"
+ },
+ {
+  "symbol": "SE",
+  "sina": "gb_se",
+  "kind": "us",
+  "market": "亚太",
+  "name": "Sea Ltd"
+ },
+ {
+  "symbol": "GRAB",
+  "sina": "gb_grab",
+  "kind": "us",
+  "market": "亚太",
+  "name": "Grab"
+ },
+ {
+  "symbol": "KB",
+  "sina": "gb_kb",
+  "kind": "us",
+  "market": "亚太",
+  "name": "韩国国民银行"
+ },
+ {
+  "symbol": "LPL",
+  "sina": "gb_lpl",
+  "kind": "us",
+  "market": "亚太",
+  "name": "LG Display"
+ }
+]

@@ -38,7 +38,8 @@ start "fund_engine"   "fund_engine.log"   "$PY" -u monitor/fund_engine.py
 
 # FastAPI + htmx 前端（默认 8000；Streamlit 已删除，不再并行保留）
 start "fastapi" "fastapi.log" "$UVICORN" webapp.main:app \
-    --host 0.0.0.0 --port "$PORT" --app-dir "$WEBAPP_DIR"
+    --host 0.0.0.0 --port "$PORT" --app-dir "$WEBAPP_DIR" \
+    --reload --reload-dir "$WEBAPP_DIR"
 
 sleep 6
 echo "--- 状态 ---"

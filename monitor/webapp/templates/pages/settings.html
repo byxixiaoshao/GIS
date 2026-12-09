@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block page_sub %}
+<p class="page-sub">服务端运行时参数 · 保存即热生效（无需重启任何进程）· API 密钥与数据源地址在 <code>api.yml</code> 管理，本页只调「怎么跑」</p>
+{% endblock %}
+{% block page_actions %}
+<button class="btn btn--ghost" type="button" data-action="apiconfig-open">API 配置</button>
+<button class="btn btn--primary" type="button" data-action="settings-save">保存全部</button>
+{% endblock %}
+{% block content %}
+<div class="toolbar">
+  <span class="note">数值在范围内才可保存；改 <code>config.yml</code> 文件同样生效，本页只是在线编辑器</span>
+</div>
+
+<div id="settings-form">
+  {% for g in cfg %}
+  <section class="settings-group">
+    <h2 class="settings-group__title">{{ g['name'] }}</h2>
+    {% for it in g['items'] %}
+    <label class="settings-row">
+      <span class="settings-meta">
+        <span class="settings-label">{{ it.label }}<span class="settings-unit">{{ it.unit }}</span></span>
+        <span class="settings-desc">{{ it.desc }}</span>
+      </span>
+      <input class="input settings-input" type="number" data-path="{{ it.path }}"
+             min="{{ it.min }}" max="{{ it.max }}"
+             step="{{ '0.01' if it.value is float else '1' }}" value="{{ it.value }}">
+    </label>
+    {% endfor %}
+  </section>
+  {% endfor %}
+</div>
+
+<div class="note" id="settings-status" aria-live="polite"></div>
+
+<div class="alert-modal" id="apiconfig-modal" aria-hidden="true">
+  <div class="alert-modal__panel apiconfig-panel" role="dialog" aria-label="api.yml 配置">
+    <header class="alert-modal__head">
+      <span class="alert-modal__title">api.yml 配置</span>
+      <span class="alert-modal__count" id="apiconfig-status"></span>
+      <button class="alert-modal__close" type="button" data-action="apiconfig-close" aria-label="关闭配置弹窗">✕</button>
+    </header>
+    <div class="apiconfig-body">
+      <p class="apiconfig-hint">保存前做 YAML 校验；保存后各进程按 mtime 热加载即生效（无需重启）。密钥属敏感信息，仅保存到本机 <code>api.yml</code>，不回传。</p>
+      <textarea class="apiconfig-textarea" id="apiconfig-text" spellcheck="false" placeholder="api.yml 内容…"></textarea>
+    </div>
+    <footer class="alert-modal__foot">
+      <span class="apiconfig-msg" id="apiconfig-msg" aria-live="polite"></span>
+      <button class="btn btn--primary" type="button" data-action="apiconfig-save">保存 api.yml</button>
+    </footer>
+  </div>
+</div>
+{% endblock %}

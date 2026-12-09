@@ -22,6 +22,7 @@ for _p in (_HERE, _ROOT):
         sys.path.insert(0, _p)
 import chart  # noqa: E402  纯数据图表配置（ECharts），无 plotly/streamlit 依赖
 import deps  # noqa: E402
+import server_config  # noqa: E402
 
 # ---- 启动后台线程：首次全量入库全市场宇宙，随后周期增量刷新报价/新闻/政策 ----
 # 非阻塞：服务立即起，初始化在 daemon 线程跑。UNIVERSE_BG=0 关停；UNIVERSE_REFRESH_SEC 调间隔。
@@ -144,6 +145,15 @@ async def lifespan(_app):
                 except Exception as e:
                     logging.getLogger("universe").warning("宏观/地缘预热失败: %s", e)
             threading.Thread(target=_web_warmup, name="web-warmup", daemon=True).start()
+
+            def _relationship_warmup():
+                try:
+                    import relationship
+                    relationship.relationship_matrix(24)
+                    logging.getLogger("universe").info("关系矩阵预热完成")
+                except Exception as e:
+                    logging.getLogger("universe").warning("关系矩阵预热失败: %s", e)
+            threading.Thread(target=_relationship_warmup, name="relationship-warmup", daemon=True).start()
         except Exception as e:
             logging.getLogger("universe").error("宏观预热线程启动失败: %s", e)
     try:
@@ -165,6 +175,21 @@ STATIC_VER = str(int(max(
      if os.path.exists(os.path.join(_STATIC_DIR, rel))), default=0)))
 templates = Jinja2Templates(directory=os.path.join(_HERE, "templates"))
 templates.env.globals["STATIC_VER"] = STATIC_VER
+
+
+def _front_server_config():
+    """前端注入的服务端运行参数（base.html 内联 window.__SERVER_CONFIG__）。
+
+    改 config.yml 保存即热生效：每次渲染页面时重新读取，无需重启。
+    """
+    return {
+        "toast_ttl_ms": int(server_config.get("alerts.toast_ttl_sec", 10) * 1000),
+        "alert_poll_ms": int(server_config.get("alerts.alert_poll_ms", 4000)),
+        "sources_poll_ms": int(server_config.get("alerts.sources_poll_ms", 5000)),
+    }
+
+
+templates.env.globals["front_config"] = _front_server_config
 
 
 @app.middleware("http")
@@ -800,6 +825,145 @@ def perf_refresh(request: Request):
                    m=data)
 
 
+def _age_text(sec):
+    """相对时间文本：30s 前 / 3m 前 / 2h 前 / 5d 前。"""
+    sec = max(0, int(sec or 0))
+    if sec < 60:
+        return "%ds 前" % sec
+    if sec < 3600:
+        return "%dm 前" % (sec // 60)
+    if sec < 86400:
+        return "%dh 前" % (sec // 3600)
+    return "%dd 前" % (sec // 86400)
+
+
+@app.get("/sources", response_class=HTMLResponse)
+def sources_page(request: Request):
+    """数据源健康看板（独立页面）：全部信息源的成功/失败/原因/最后更新时间。"""
+    return _render(request, "pages/sources.html", title="数据源健康", active="sources")
+
+
+@app.get("/partials/sources-refresh", response_class=HTMLResponse)
+def sources_refresh(request: Request):
+    """健康看板主块（前端每 5s 刷新）。失败源标黄并推 WebUI 告警，恢复时推「已恢复」。"""
+    import alerts
+    import source_health
+    rows = []
+    for r in source_health.all_rows():
+        r = dict(r)
+        r["age_text"] = _age_text(r["age_sec"])
+        rows.append(r)
+    err = sum(1 for r in rows if r["status"] == "error" and not r["stale"])
+    stale = sum(1 for r in rows if r["stale"])
+    ok = len(rows) - err - stale
+    return _render(request, "partials/sources_refresh.html", title="数据源健康",
+                   m={"rows": rows, "ok": ok, "err": err, "stale": stale,
+                      "pending_alerts": alerts.pending_count()})
+
+
+def _settings_groups():
+    """组装设置页分组数据：分组名 + 每项（路径/标签/单位/说明/当前值/范围）。"""
+    out = {}
+    for group, path, label, unit, desc, default, lo, hi in server_config.SCHEMA:
+        out.setdefault(group, []).append({
+            "path": path, "label": label, "unit": unit, "desc": desc,
+            "value": server_config.get(path, default), "min": lo, "max": hi,
+        })
+    return [{"name": g, "items": v} for g, v in out.items()]
+
+
+def _coerce_setting(path, raw):
+    """按 SCHEMA 默认类型 + 范围校验，返回数值或抛 ValueError。"""
+    row = next(r for r in server_config.SCHEMA if r[1] == path)
+    default, lo, hi = row[5], row[6], row[7]
+    try:
+        if isinstance(default, bool):
+            val = bool(raw) if isinstance(raw, bool) else str(raw).lower() in ("true", "1", "yes")
+        elif isinstance(default, float):
+            val = float(raw)
+        else:
+            val = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("必须是数字")
+    if not (lo <= val <= hi):
+        raise ValueError("必须在 %s ~ %s 之间" % (lo, hi))
+    return val
+
+
+@app.get("/settings", response_class=HTMLResponse)
+def settings_page(request: Request):
+    """服务端设置：运行时参数在线编辑（保存即热生效，无需重启进程）。"""
+    return _render(request, "pages/settings.html", title="服务端设置",
+                   active="settings", cfg=_settings_groups())
+
+
+@app.get("/api/settings")
+def api_settings():
+    """设置页数据：按分组返回全部参数（当前值 + 范围 + 说明）。"""
+    return {"groups": _settings_groups()}
+
+
+@app.post("/api/settings")
+async def api_settings_save(request: Request):
+    """保存设置：body {settings:{path:value}}，白名单 + 类型 + 范围校验后写 config.yml。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    settings = (body or {}).get("settings") or {}
+    changed, errors = [], {}
+    for path, raw in settings.items():
+        if path not in server_config.DEFAULTS:
+            errors[path] = "未知参数"
+            continue
+        try:
+            val = _coerce_setting(path, raw)
+            server_config.set_value(path, val)
+            changed.append(path)
+        except ValueError as e:
+            errors[path] = str(e)
+        except KeyError as e:
+            errors[path] = str(e)
+    return {"ok": not errors, "changed": changed, "errors": errors}
+
+
+@app.get("/api/apiconfig")
+def api_apiconfig_get():
+    """读取 api.yml 原始内容（供设置页弹窗编辑，含密钥属敏感但仅本地回显）。"""
+    import apiconfig
+    try:
+        with open(apiconfig.CONFIG_PATH, encoding="utf-8") as f:
+            content = f.read()
+    except OSError as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": True, "content": content}
+
+
+@app.post("/api/apiconfig")
+async def api_apiconfig_save(request: Request):
+    """保存 api.yml：YAML 校验通过才写回；写回后清缓存，各进程按 mtime 热加载生效。"""
+    import apiconfig
+    import yaml
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    content = (body or {}).get("content", "")
+    if not content.strip():
+        return {"ok": False, "error": "内容为空，未保存"}
+    try:
+        yaml.safe_load(content)
+    except Exception as e:
+        return {"ok": False, "error": "YAML 解析失败：%s" % e}
+    try:
+        with open(apiconfig.CONFIG_PATH, "w", encoding="utf-8") as f:
+            f.write(content)
+    except OSError as e:
+        return {"ok": False, "error": "写入失败：%s" % e}
+    apiconfig.reload()
+    return {"ok": True}
+
+
 @app.get("/detail", response_class=HTMLResponse)
 def detail_page(request: Request,
                 kind: str = Query("stock"),
@@ -904,6 +1068,12 @@ def _sentiment_ctx():
     }
 
 
+def _relationship_ctx(hours=24):
+    """Tab 3【关系与传导】：确定性关系矩阵 + 规则 A/B/C 触发 + 流动性状态。"""
+    import relationship
+    return relationship.relationship_matrix(hours)
+
+
 @app.get("/factors", response_class=HTMLResponse)
 def factors_page(request: Request, hours: int = Query(24)):
     """多因子雷达页：两 tab（流动性 & 事件雷达 / 情绪·资金·广度）。"""
@@ -925,11 +1095,66 @@ def factors_sentiment(request: Request):
                    title="多因子雷达", **_sentiment_ctx())
 
 
+@app.get("/partials/factors-relationship", response_class=HTMLResponse)
+def factors_relationship(request: Request, hours: int = Query(24)):
+    """Tab 3 局部：关系与传导（网络图 + 规则 A/B/C 触发 + 流动性状态）。"""
+    return _render(request, "partials/factors_relationship.html",
+                   title="关系与传导", **_relationship_ctx(hours))
+
+
+@app.get("/api/relationship_matrix")
+def api_relationship_matrix(hours: int = Query(24)):
+    """关系矩阵 JSON：传导链网络图 + 规则 A/B/C + 流动性状态。确定性，非 LLM。"""
+    import relationship
+    return relationship.relationship_matrix(hours)
+
+
+@app.post("/api/watchlist")
+async def api_watchlist(request: Request):
+    """加入/移除动态监控标的（watchlist）。
+
+    body: {action: "add"|"remove", symbol, kind?, name?}。
+    add 时 kind/name 缺省由 search_asset 解析；返回 {ok, ...}。
+    """
+    import relationship
+    try:
+        body = await request.json()
+    except Exception:
+        return {"ok": False, "error": "body 需为 JSON"}
+    body = body or {}
+    action = body.get("action")
+    symbol = body.get("symbol")
+    if action == "add":
+        return relationship.add_watch(symbol, body.get("kind"), body.get("name"))
+    if action == "remove":
+        return relationship.remove_watch(symbol)
+    return {"ok": False, "error": "action 须为 add/remove"}
+
+
 @app.get("/api/activity")
 def activity_status():
     """topbar「服务端正在抓取」状态：当前活动抓取任务（无则空列表）。"""
     import activity
     return {"active": activity.snapshot()}
+
+
+@app.get("/api/alerts")
+def api_alerts():
+    """服务端异常告警（数据源限流 / IP 封禁 / 抓取失败）：未确认列表，前端弹 toast。"""
+    import alerts
+    return {"alerts": alerts.get_alerts(limit=20)}
+
+
+@app.post("/api/alerts/ack")
+async def api_alerts_ack(request: Request):
+    """确认告警：body {ids:[...]} 或空则确认全部，确认后不再弹。"""
+    import alerts
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    ids = (body or {}).get("ids") or None
+    return {"ok": True, "acked": alerts.ack_alerts(ids)}
 
 
 @app.get("/api/dashboard_data")

@@ -1,0 +1,51 @@
+# ============================================================================
+# 金融监控系统 —— 服务端运行时参数
+# ----------------------------------------------------------------------------
+# 与 api.yml 分工：
+#   config.yml —— 管「怎么跑」：轮询间隔 / 重试 / 缓存 TTL / 预算上限
+#   api.yml    —— 管「连哪里」：数据源地址 / 认证密钥 / 模型名（含密钥，属敏感）
+#
+# 改本文件保存即热生效，无需重启任何进程（各进程按 mtime 检查，变更即重新解析）。
+# WebUI 侧边栏【服务端设置】可在线编辑本文件。
+# ============================================================================
+
+# ---- 告警通道（monitor/alerts.py）------------------------------
+# 限流 / IP 封禁 / 抓取失败 → WebUI 弹通知。
+alerts:
+  dedup_window_sec: 600     # 同 source+message 去重窗口；守护按轮重复上报不刷屏
+  stale_sec: 86400          # source_health 失败记录陈旧阈值（超过视为陈旧，不再计入异常）
+  toast_ttl_sec: 10         # WebUI 通知自动消失时长（到期只隐藏，topbar 计数保留）
+  alert_poll_ms: 4000       # WebUI 前端轮询 /api/alerts 间隔
+  sources_poll_ms: 5000     # WebUI 数据源健康看板轮询间隔
+
+# ---- 守护进程轮询间隔 --------------------------------------------
+news_engine:
+  interval_sec: 300         # 新闻采集轮询间隔
+  feed_max: 40              # 单源单轮最多采集条数
+
+detail_fetcher:
+  call_gap_sec: 0.15        # 详情页历史走势懒抓取时相邻请求的停顿，防限流
+
+stock_engine:
+  interval_sec: 300         # 行情 / 日K 采集轮询间隔
+  hk_keep: 500              # 港股日K 保留根数（腾讯 ifzq）
+
+fund_engine:
+  interval_sec: 300         # 基金净值 / ETF 采集轮询间隔
+
+# ---- LLM 分析（analyzer.py）-------------------------------------
+analyzer:
+  interval_sec: 120         # 待分析新闻轮询间隔
+  max_items_per_cycle: 10   # 每轮 LLM 预算（最多分析几条新闻）
+  call_gap_sec: 1.5         # 相邻调用间隔，避免触发上游限流
+  max_retry: 3              # 单条连续失败多少次后放弃（防坏新闻吃光预算）
+  retention_days: 7         # 原始新闻保留天数
+
+# ---- 缓存 TTL（stale-while-revalidate，过期返旧值 + 后台刷新）-----
+cache:
+  commodity_ttl_sec: 180    # 大宗商品
+  liquidity_ttl_sec: 180    # 全球流动性（DXY / 美债 / BTC / 黄金）
+  slow_ttl_sec: 600         # 宏观·地缘慢源
+  relationship_ttl_sec: 300 # 关系与传导矩阵
+  watched_quote_ttl_sec: 60 # 监控标的实时行情
+  corr_ttl_sec: 300         # 黄金-纳指 30 日相关性

@@ -308,7 +308,7 @@
       tr.setAttribute("aria-label",
         "查看 " + tr.dataset.code + " 详情（按回车打开）");
       function go(e) {
-        if (e.target.closest && e.target.closest("a")) return;
+        if (e.target.closest && (e.target.closest("a") || e.target.closest("[data-action=\"watch-add-symbol\"]"))) return;
         window.location.href = "/detail?kind=" + encodeURIComponent(tr.dataset.kind) +
           "&code=" + encodeURIComponent(tr.dataset.code);
       }
@@ -368,13 +368,49 @@
     });
   }
 
+  var reloadPoll = function () {
+    var polls = document.querySelectorAll("[data-poll]");
+    if (!polls.length) { window.location.reload(); return; }
+    polls.forEach(function (p) { if (p._reload) p._reload(); });
+  };
+
   document.addEventListener("click", function (e) {
     if (e.target.closest('[data-action="nav-open"]')) { setNav(true); return; }
     if (e.target.closest('[data-action="nav-close"]') || (scrim && e.target === scrim)) setNav(false);
-    if (e.target.closest('[data-action="refresh"]')) {
-      var polls = document.querySelectorAll("[data-poll]");
-      if (!polls.length) { window.location.reload(); return; }
-      polls.forEach(function (p) { if (p._reload) p._reload(); });
+    if (e.target.closest('[data-action="refresh"]')) { reloadPoll(); return; }
+    var wrm = e.target.closest('[data-action="watch-remove"]');
+    if (wrm) {
+      var sym = wrm.getAttribute("data-symbol");
+      fetch("/api/watchlist", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "remove", symbol: sym }) })
+        .then(function () { reloadPoll(); });
+      return;
+    }
+    var wadd = e.target.closest('[data-action="watch-add"]');
+    if (wadd) {
+      var inp = document.getElementById("watch-symbol");
+      var sym2 = inp && inp.value.trim();
+      if (!sym2) return;
+      fetch("/api/watchlist", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "add", symbol: sym2 }) })
+        .then(function () { if (inp) inp.value = ""; reloadPoll(); });
+      return;
+    }
+    var wasym = e.target.closest('[data-action="watch-add-symbol"]');
+    if (wasym) {
+      e.stopPropagation();
+      var sym3 = wasym.getAttribute("data-symbol");
+      if (!sym3) return;
+      fetch("/api/watchlist", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "add", symbol: sym3 }) })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (d && d.ok) { wasym.textContent = "已监控"; wasym.disabled = true; }
+        });
+      return;
     }
   });
   document.addEventListener("keydown", function (e) { if (e.key === "Escape") setNav(false); });
@@ -405,6 +441,198 @@
       setTimeout(pollActivity, 2000);
     };
     pollActivity();
+  }
+
+  /* ---------- topbar：服务端通知（静默；状态按钮 + 点击弹窗查看）---------- */
+  var alertEl = document.getElementById("alerts-status");
+  var alertModal = document.getElementById("alert-modal");
+  var alertListEl = document.getElementById("alert-modal-list");
+  var alertCountEl = document.getElementById("alert-modal-count");
+  var lastAlerts = [];
+  function fmtAlertTime(ts) {
+    var d = new Date(ts * 1000);
+    var pad = function (n) { return (n < 10 ? "0" : "") + n; };
+    return pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+  function ackAlerts(ids) {
+    return fetch("/api/alerts/ack", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(ids ? { ids: ids } : {})
+    }).then(function (r) { return r.json(); }).catch(function () { return {}; });
+  }
+  // 前端轮询节奏由服务端 config.yml 注入（base.html 定义 window.__SERVER_CONFIG__）
+  var ALERT_POLL_MS = (window.__SERVER_CONFIG__ && window.__SERVER_CONFIG__.alert_poll_ms) || 4000;
+  function renderAlerts(list) {
+    lastAlerts = list || [];
+    // 状态按钮（静默：只更新按钮文案与计数，不主动弹窗）
+    if (alertEl) {
+      if (!lastAlerts.length) {
+        alertEl.textContent = "";
+        alertEl.classList.remove("is-alert", "is-ok");
+      } else {
+        // ok 级为「已恢复」通知：用绿色文案与故障告警区分。
+        var hasErr = lastAlerts.some(function (a) { return a.level !== "ok"; });
+        alertEl.textContent = hasErr
+          ? "⚠ 服务端告警 " + lastAlerts.length + " 条"
+          : "✅ 部分数据源已恢复";
+        alertEl.classList.toggle("is-alert", hasErr);
+        alertEl.classList.toggle("is-ok", !hasErr);
+      }
+    }
+    // 弹窗打开时同步列表内容（关闭时不渲染，下次打开用缓存）
+    if (alertModal && alertModal.classList.contains("is-open")) renderAlertList(lastAlerts);
+  }
+  function renderAlertList(list) {
+    if (!alertListEl) return;
+    alertListEl.innerHTML = "";
+    if (alertCountEl) alertCountEl.textContent = list.length ? "共 " + list.length + " 条" : "";
+    if (!list.length) {
+      var empty = document.createElement("div");
+      empty.className = "alert-modal__empty";
+      empty.textContent = "暂无通知";
+      alertListEl.appendChild(empty);
+      return;
+    }
+    list.slice(0, 50).forEach(function (a) {
+      var t = document.createElement("div");
+      t.className = "alert-item" + (a.level === "error" ? " alert-item--error"
+                       : a.level === "ok" ? " alert-item--ok" : "");
+      t.innerHTML =
+        '<span class="alert-item__tag"></span>' +
+        '<div class="alert-item__body">' +
+          '<div class="alert-item__msg"></div>' +
+          '<div class="alert-item__time"></div>' +
+        '</div>' +
+        '<button class="alert-item__close" type="button" data-action="alert-close" data-id="' +
+        a.id + '" aria-label="确认该条">✕</button>';
+      t.querySelector(".alert-item__tag").textContent = a.source;
+      t.querySelector(".alert-item__msg").textContent = a.message;
+      t.querySelector(".alert-item__time").textContent = fmtAlertTime(a.ts);
+      alertListEl.appendChild(t);
+    });
+  }
+  function openAlertModal() {
+    if (!alertModal) return;
+    renderAlertList(lastAlerts);
+    alertModal.classList.add("is-open");
+  }
+  function closeAlertModal() { if (alertModal) alertModal.classList.remove("is-open"); }
+  function ackAlertsAndRefresh(ids) {
+    ackAlerts(ids).then(function () {
+      // 确认后立即重拉，不等下一轮轮询
+      pollAlerts(true);
+    });
+  }
+  var pollAlerts = function (immediate) {
+    if (immediate) clearTimeout(pollTimer);
+    fetch("/api/alerts")
+      .then(function (r) { return r.json(); })
+      .then(function (d) { renderAlerts((d && d.alerts) || []); })
+      .catch(function () { /* 网络异常保持上次状态 */ });
+    pollTimer = setTimeout(function () { pollAlerts(false); }, ALERT_POLL_MS);
+  };
+  var pollTimer = setTimeout(function () { pollAlerts(false); }, ALERT_POLL_MS);
+  document.addEventListener("click", function (e) {
+    var el = e.target.closest ? e.target.closest("[data-action^='alert-']") : null;
+    if (!el) return;
+    var act = el.dataset.action;
+    if (act === "alert-open") openAlertModal();
+    else if (act === "alert-modal-close") closeAlertModal();
+    else if (act === "alert-ack-all") ackAlertsAndRefresh(null);
+    else if (act === "alert-close") ackAlertsAndRefresh([Number(el.dataset.id)]);
+  });
+  // 点击遮罩（非面板）关闭弹窗
+  if (alertModal) {
+    alertModal.addEventListener("click", function (e) {
+      if (e.target === alertModal) closeAlertModal();
+    });
+  }
+
+  /* ---------- 服务端设置：保存全部（写 config.yml，热生效）---------- */
+  document.addEventListener("click", function (e) {
+    var el = e.target.closest ? e.target.closest("[data-action='settings-save']") : null;
+    if (!el) return;
+    var settings = {};
+    var inputs = document.querySelectorAll("#settings-form .settings-input");
+    for (var i = 0; i < inputs.length; i++) {
+      var inp = inputs[i];
+      if (inp.value === "") { inp.classList.add("is-invalid"); return; }
+      settings[inp.dataset.path] = Number(inp.value);
+    }
+    fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ settings: settings })
+    }).then(function (r) { return r.json(); }).then(function (d) {
+      var st = document.getElementById("settings-status");
+      if (st) {
+        if (d.ok) {
+          st.textContent = "已保存 " + d.changed.length + " 项，无需重启即生效。";
+          st.style.color = "var(--up)";
+          el.textContent = "已保存";
+          setTimeout(function () { el.textContent = "保存全部"; }, 1600);
+        } else {
+          st.textContent = "保存失败：" + JSON.stringify(d.errors);
+          st.style.color = "var(--down)";
+        }
+      }
+    }).catch(function () {
+      var st = document.getElementById("settings-status");
+      if (st) { st.textContent = "网络错误，未保存。"; st.style.color = "var(--down)"; }
+    });
+  });
+
+  /* ---------- api.yml 配置弹窗（设置页；保存热生效）---------- */
+  var apiconfigModal = document.getElementById("apiconfig-modal");
+  var apiconfigText = document.getElementById("apiconfig-text");
+  var apiconfigMsg = document.getElementById("apiconfig-msg");
+  function apiconfigSetMsg(text, ok) {
+    if (apiconfigMsg) {
+      apiconfigMsg.textContent = text;
+      apiconfigMsg.style.color = ok ? "var(--up)" : "var(--down)";
+    }
+  }
+  function apiconfigOpen() {
+    if (!apiconfigModal) return;
+    fetch("/api/apiconfig").then(function (r) { return r.json(); }).then(function (d) {
+      if (d.ok && apiconfigText) {
+        apiconfigText.value = d.content;
+        apiconfigSetMsg("", true);
+        var st = document.getElementById("apiconfig-status");
+        if (st) st.textContent = d.content ? "" : "(空)";
+        apiconfigModal.classList.add("is-open");
+      } else {
+        apiconfigSetMsg("读取失败：" + (d.error || ""), false);
+      }
+    }).catch(function () { apiconfigSetMsg("网络错误", false); });
+  }
+  function apiconfigClose() { if (apiconfigModal) apiconfigModal.classList.remove("is-open"); }
+  document.addEventListener("click", function (e) {
+    var el = e.target.closest ? e.target.closest("[data-action^='apiconfig-']") : null;
+    if (!el) return;
+    var act = el.dataset.action;
+    if (act === "apiconfig-open") apiconfigOpen();
+    else if (act === "apiconfig-close") apiconfigClose();
+    else if (act === "apiconfig-save") {
+      fetch("/api/apiconfig", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: apiconfigText ? apiconfigText.value : "" })
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        if (d.ok) {
+          apiconfigSetMsg("已保存，各进程已热加载生效。", true);
+          apiconfigClose();
+        } else {
+          apiconfigSetMsg("保存失败：" + (d.error || ""), false);
+        }
+      }).catch(function () { apiconfigSetMsg("网络错误", false); });
+    }
+  });
+  if (apiconfigModal) {
+    apiconfigModal.addEventListener("click", function (e) {
+      if (e.target === apiconfigModal) apiconfigClose();
+    });
   }
 
   /* ---------- 顶部进度条 ---------- */
