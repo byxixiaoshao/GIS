@@ -9,7 +9,7 @@
 </div>
 {% endmacro %}
 
-<div class="sec"><h2>主要货币汇率</h2><span class="sec-note">美元指数 + 全球主要货币对</span></div>
+<div class="sec"><h2>主要货币汇率</h2><span class="sec-note">美元指数 + 全球主要货币对</span>{{ mkt_pill("USDCNY=X") | safe }}</div>
 {% if m.fx_available %}
 <div class="cards">{% for it in m.fx %}{{ fx_card(it) }}{% endfor %}</div>
 {% else %}

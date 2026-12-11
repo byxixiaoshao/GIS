@@ -1,7 +1,4 @@
 {% extends "base.html" %}
-{% block page_sub %}
-<p class="page-sub">事件由 LLM 每小时从最新新闻中归纳 · 可按方向、影响度、影响区间与相关性筛选 · 仅作研究参考</p>
-{% endblock %}
 {% block content %}
 <div class="filters"
      hx-get="/partials/events-list"

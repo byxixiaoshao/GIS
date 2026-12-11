@@ -64,16 +64,21 @@ def real_rate(nominal, cpi):
 def rolling_corr_30d(series_a, series_b):
     """末 CORR_WINDOW 对样本的 Pearson 相关系数（Fraction 分子分母，float 结果）。
 
-    要求两序列等长且 >= CORR_WINDOW；任一窗口零方差 -> blocked。
+    长度不一致时对齐到短序列（各截尾部，T6：跨资产交易日历不同常导致长度略异，
+    不再因此全 blocked），并标注 aligned/truncated_to；样本 < CORR_WINDOW 或零方差 -> blocked。
     """
     name = "rolling_corr_30d"
     a, b = list(series_a), list(series_b)
+    aligned = False
+    truncated_to = None
     if len(a) != len(b):
-        return _blocked(name, "序列长度不一致 %d != %d" % (len(a), len(b)),
-                        len_a=len(a), len_b=len(b))
+        m = min(len(a), len(b))
+        a, b = a[-m:], b[-m:]
+        aligned = True
+        truncated_to = m
     if len(a) < CORR_WINDOW:
         return _blocked(name, "样本不足 %d < %d" % (len(a), CORR_WINDOW),
-                        len_a=len(a))
+                        len_a=len(a), len_b=len(b))
     try:
         fa = [_frac(v) for v in a][-CORR_WINDOW:]
         fb = [_frac(v) for v in b][-CORR_WINDOW:]
@@ -91,11 +96,14 @@ def rolling_corr_30d(series_a, series_b):
     # r = cov / sqrt(var_a*var_b)
     r = float(cov) / math.sqrt(float(denom))
     r = max(-1.0, min(1.0, r))
-    return _ok(name, {"float": r},
-               {"window": n,
-                "cov": str(cov), "var_a": str(var_a), "var_b": str(var_b),
-                "mean_a": str(mean_a), "mean_b": str(mean_b)},
-               len_a=n)
+    meta = {"window": n,
+            "cov": str(cov), "var_a": str(var_a), "var_b": str(var_b),
+            "mean_a": str(mean_a), "mean_b": str(mean_b)}
+    if aligned:
+        meta["aligned"] = True
+        meta["truncated_to"] = truncated_to
+        meta["length_note"] = "两序列长度不一，已各截尾部 %d 对齐（跨资产交易日历差异）" % truncated_to
+    return _ok(name, {"float": r}, meta, len_a=n)
 
 
 def rsi(prices, period=RSI_PERIOD):

@@ -51,10 +51,14 @@ def _record_health(source, ok, reason=""):
     except Exception:
         pass
 
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/122.0 Safari/537.36")
-HDR = {"User-Agent": UA, "Referer": "https://finance.sina.com.cn/"}
-TIMEOUT = 20
+def _apiconfig():
+    """惰性加载 monitor/apiconfig（接口 URL 统一走 api.yml，MCP 子进程只把 finance_macro/ 加入 sys.path）。"""
+    import sys
+    mon = os.path.join(ROOT, "monitor")
+    if mon not in sys.path:
+        sys.path.insert(0, mon)
+    import apiconfig
+    return apiconfig
 
 
 def _cfg_get(source, field, default=""):
@@ -91,6 +95,12 @@ def _cfg_feeds(source, field):
         return v if isinstance(v, list) else None
     except Exception:
         return None
+
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/122.0 Safari/537.36")
+HDR = {"User-Agent": UA, "Referer": _cfg_get("sina", "referer", "https://finance.sina.com.cn/")}
+TIMEOUT = 20
 
 # ---------------- 各域默认查询参数 ----------------
 
@@ -258,13 +268,19 @@ def fetch_news(keywords=None, max_per_source=8):
     # 切词后剔除 "or"/"and" 等逻辑词：外部传入 "a OR b" 语法时防字面量匹配
     terms = [t.strip().lower() for t in re.split(r"[ ,|]+", str(keywords)) if t.strip()]
     terms = [t for t in terms if t not in ("or", "and", "not")]
-    feeds = [
-        ("rss", "CNBC Economy", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664"),
-        ("rss", "CNBC Markets", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114"),
-        ("rss", "MarketWatch", "https://feeds.marketwatch.com/marketwatch/marketpulse/"),
-        ("rss", "FXStreet", "https://www.fxstreet.com/rss/news"),
-        ("sina724", "新浪财经7x24", None),
-    ]
+    # RSS 源：api.yml [news].mcp_feeds 覆盖（sina724 固定保留）；留空用内置默认
+    feeds = [("sina724", "新浪财经7x24", None)]
+    _mcp = _cfg_feeds("news", "mcp_feeds")
+    if _mcp:
+        feeds += [(f.get("kind", "rss"), f.get("name"), f.get("url"))
+                  for f in _mcp if isinstance(f, dict) and f.get("url")]
+    else:
+        feeds += [
+            ("rss", "CNBC Economy", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664"),
+            ("rss", "CNBC Markets", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114"),
+            ("rss", "MarketWatch", "https://feeds.marketwatch.com/marketwatch/marketpulse/"),
+            ("rss", "FXStreet", "https://www.fxstreet.com/rss/news"),
+        ]
     items = []
     for kind, name, url in feeds:
         try:
@@ -412,13 +428,78 @@ def fetch_global_news(max_per_source=15):
 
 # ================= 股市域 =================
 
-def fetch_stock(us=None, cn=None):
-    """客观抓取股票/ETF 实时报价，返回 [{symbol,name,price,change_pct}]。"""
+_market_clock_mod = None
+
+
+def _get_market_clock():
+    """懒加载 monitor/market_clock（缓存模块引用，供 _session_marker 用）。"""
+    global _market_clock_mod
+    if _market_clock_mod is None:
+        try:
+            import importlib.util as _ilu
+            _p = os.path.join(ROOT, "monitor", "market_clock.py")
+            if os.path.exists(_p):
+                _spec = _ilu.spec_from_file_location("_market_clock", _p)
+                _market_clock_mod = _ilu.module_from_spec(_spec)
+                _spec.loader.exec_module(_market_clock_mod)
+        except Exception as e:
+            log.warning("market_clock 加载失败: %s", e)
+            _market_clock_mod = False
+    return _market_clock_mod or None
+
+
+def _session_marker(symbol):
+    """数据诚实性：标的当前会话状态。返回 {session,label,is_stale,market,market_label}。
+
+    is_stale=True 表示当前价为收盘/昨收（非实时），供调用方标注——休市仍能取数，
+    但须诚实告知这是最近收盘而非实时价。market_clock 不可用时回退 unknown（不伪造）。
+    """
+    try:
+        _mc = _get_market_clock()
+        if _mc is not None:
+            s = _mc.get_session(symbol)
+            return {"session": s.get("session"), "label": s.get("label"),
+                    "is_stale": not bool(s.get("is_open")),
+                    "market": s.get("market"), "market_label": s.get("market_label")}
+    except Exception as e:
+        log.warning("session 标记失败 %s: %s", symbol, e)
+    return {"session": "unknown", "label": "未知", "is_stale": None,
+            "market": None, "market_label": None}
+
+
+def _sina_date_of(key, p):
+    """从新浪 hq_str 原始字段取数据时点（'YYYY-MM-DD'），取不到返回 None（不伪造）。
+
+    key 为带前缀请求代码：gb_(美股 p[3]='YYYY-MM-DD HH:MM:SS')、sh|sz(A股 p[30]=日期)、
+    hf_(商品期货 p[12]=日期)、rt_hk(港股无日期字段 -> None)。
+    """
+    k = (key or "").lower()
+    try:
+        if k.startswith("gb_"):
+            d = (p[3] or "").strip()
+            return d[:10] if len(d) >= 10 else None
+        if k.startswith(("sh", "sz")):
+            d = (p[30] or "").strip() if len(p) > 30 else ""
+            return d or None
+        if k.startswith("hf_"):
+            d = (p[12] or "").strip() if len(p) > 12 else ""
+            return d or None
+    except (IndexError, TypeError):
+        return None
+    return None
+
+
+def fetch_stock(us=None, cn=None, hk=None):
+    """客观抓取股票/ETF 实时报价，返回 [{symbol,name,price,change_pct}]。
+
+    us: 美股代码（gb_ 前缀）；cn: A股/ETF（sh/sz 前缀）；hk: 港股代码（T10，rt_hk 前缀，
+    新浪返回 p[6]=最新价/p[8]=涨跌幅，与美股/A股格式不同，单独请求避免污染批量解析）。
+    """
     us = us if us is not None else DEFAULT_QUERIES["stock"]["us"]
     cn = cn if cn is not None else DEFAULT_QUERIES["stock"]["cn"]
     codes = [f"gb_{s}" for s in us] + list(cn)
     try:
-        r = creq.get("https://hq.sinajs.cn/list=" + ",".join(codes),
+        r = creq.get(_apiconfig().get("sina", "realtime_url", "https://hq.sinajs.cn/list=") + ",".join(codes),
                      headers=HDR, impersonate="chrome", timeout=TIMEOUT)
         r.encoding = "gbk"
         _record_health("stock-sina", True)
@@ -439,9 +520,35 @@ def fetch_stock(us=None, cn=None):
                 prev = float(p[2])
                 pct = (price - prev) / prev * 100 if prev else 0.0
             out.append({"symbol": key.replace("gb_", "").upper(), "name": name,
-                        "price": price, "change_pct": pct})
+                        "price": price, "change_pct": pct,
+                        **_session_marker(key.replace("gb_", "").upper()),
+                        "as_of": _sina_date_of(key, p)})
         except (ValueError, IndexError):
             continue
+    # T10 港股：rt_hkXXXXX 单独请求（格式不同）。代码可裸 5 位（自动补 hk）。
+    if hk:
+        hk_codes = [c if str(c).startswith("hk") else "hk" + str(c) for c in hk]
+        try:
+            rh = creq.get(_apiconfig().get("sina", "realtime_url", "https://hq.sinajs.cn/list=") + ",".join(hk_codes),
+                          headers=HDR, impersonate="chrome", timeout=TIMEOUT)
+            rh.encoding = "gbk"
+            _record_health("stock-sina-hk", True)
+            for line in rh.text.strip().split("\n"):
+                if '"' not in line:
+                    continue
+                p = line.split('"')[1].split(",")
+                try:
+                    # rt_hk: [0]=EN,[1]=中文名,[2]=昨收,[6]=最新,[8]=涨跌幅
+                    _sym = line.split("hq_str_")[-1].split("=")[0].replace("hk", "") + ".HK"
+                    out.append({"symbol": _sym,
+                                "name": p[1] or p[0], "price": float(p[6]), "change_pct": float(p[8]),
+                                **_session_marker(_sym),
+                                "as_of": _sina_date_of(line.split("hq_str_")[-1].split("=")[0], p)})
+                except (ValueError, IndexError):
+                    continue
+        except Exception as e:
+            log.warning("港股报价失败: %s", e)
+            _record_health("stock-sina-hk", False, e)
     return out
 
 
@@ -453,34 +560,54 @@ def fetch_gold(spot_symbol="XAU", etf="sh518880"):
     现货主源为新浪 hf_XAU（伦敦金现货，免 key、境内可达），失败才回退 gold-api。"""
     res = {"spot": None, "etf": None}
     try:
-        r = creq.get("https://hq.sinajs.cn/list=hf_" + spot_symbol, headers=HDR,
+        r = creq.get(_apiconfig().get("sina", "realtime_url", "https://hq.sinajs.cn/list=") + "hf_" + spot_symbol,
+                     headers=HDR,
                      impersonate="chrome", timeout=TIMEOUT)
         r.encoding = "gbk"
+        _ps = r.text.split('"')[1].split(",")
         res["spot"] = {"symbol": spot_symbol,
-                       "price": float(r.text.split('"')[1].split(",")[0]),
-                       "source": "sina"}
+                       "price": float(_ps[0]),
+                       "source": "sina",
+                       "as_of": _sina_date_of("hf_" + spot_symbol, _ps)}
         _record_health("gold-spot-sina", True)
     except Exception as e:
         log.warning("gold spot 新浪失败: %s", e)
         _record_health("gold-spot-sina", False, e)
         try:
-            r = creq.get("https://api.gold-api.com/price/" + spot_symbol,
+            r = creq.get(_apiconfig().get("gold", "spot_base", "https://api.gold-api.com/price/") + spot_symbol,
                          impersonate="chrome", timeout=TIMEOUT)
             res["spot"] = {"symbol": spot_symbol,
                            "price": float(json.loads(r.text)["price"]),
                            "source": "gold-api"}
             _record_health("gold-api", True)
         except Exception as e2:
-            log.warning("gold spot 失败: %s", e2)
+            log.warning("gold spot gold-api 失败: %s", e2)
             _record_health("gold-api", False, e2)
+            # T5 第三源：新浪 COMEX 黄金期货 hf_GC（同一可靠端点，不同合约，增冗余）
+            try:
+                r = creq.get(_apiconfig().get("sina", "realtime_url", "https://hq.sinajs.cn/list=") + "hf_GC",
+                             headers=HDR,
+                             impersonate="chrome", timeout=TIMEOUT)
+                r.encoding = "gbk"
+                res["spot"] = {"symbol": "GC", "price": float(r.text.split('"')[1].split(",")[0]),
+                               "source": "sina-comex", "note": "COMEX 期货，非伦敦现货，仅供参考"}
+                _record_health("gold-spot-sina-comex", True)
+            except Exception as e3:
+                log.warning("gold spot COMEX 失败: %s", e3)
+                _record_health("gold-spot-sina-comex", False, e3)
+    if res["spot"]:
+        res["spot"].update(_session_marker(spot_symbol))
     try:
-        r = creq.get("https://hq.sinajs.cn/list=" + etf, headers=HDR,
+        r = creq.get(_apiconfig().get("sina", "realtime_url", "https://hq.sinajs.cn/list=") + etf,
+                     headers=HDR,
                      impersonate="chrome", timeout=TIMEOUT)
         r.encoding = "gbk"
         p = r.text.split('"')[1].split(",")
         price, prev = float(p[3]), float(p[2])
         res["etf"] = {"code": etf, "name": p[0], "price": price,
-                      "change_pct": (price - prev) / prev * 100 if prev else 0.0}
+                      "change_pct": (price - prev) / prev * 100 if prev else 0.0,
+                      **_session_marker(etf),
+                      "as_of": _sina_date_of(etf, p)}
         _record_health("gold-etf-sina", True)
     except Exception as e:
         log.warning("gold etf 失败: %s", e)
@@ -508,7 +635,7 @@ def fetch_fund(etf=None, offsite=None):
 
     codes = [_sina_etf_code(c) for c in etf]
     try:
-        r = creq.get("https://hq.sinajs.cn/list=" + ",".join(codes), headers=HDR,
+        r = creq.get(_apiconfig().get("sina", "realtime_url", "https://hq.sinajs.cn/list=") + ",".join(codes), headers=HDR,
                      impersonate="chrome", timeout=TIMEOUT)
         r.encoding = "gbk"
         _record_health("fund-etf-sina", True)
@@ -532,10 +659,10 @@ def fetch_fund(etf=None, offsite=None):
             log.warning("fund etf 单行解析失败（跳过）: %s", e)
     for code in offsite:
         try:
-            r = creq.get("https://api.fund.eastmoney.com/f10/lsjz",
+            r = creq.get(str(_apiconfig().get("eastmoney", "nav_url", "https://api.fund.eastmoney.com/f10/lsjz")),
                          params={"fundCode": code, "pageIndex": 1, "pageSize": 1},
                          headers={"User-Agent": UA,
-                                  "Referer": "https://fundf10.eastmoney.com/"},
+                                  "Referer": str(_apiconfig().get("eastmoney", "nav_referer", "https://fundf10.eastmoney.com/"))},
                          impersonate="chrome", timeout=TIMEOUT)
             d = r.json()["Data"]["LSJZList"][0]
             jz = d.get("JZZZL")
@@ -551,6 +678,109 @@ def fetch_fund(etf=None, offsite=None):
     return res
 
 
+def fetch_trade(op, **kw):
+    """模拟盘交易（双轨制，确定性非 LLM）：复用 monitor/trade_engine.py，不新建实现。
+
+    op ∈ open/close/summary/detail/sim_round_step/wake_soon/wake_fire/wake_list/wake_due/wake_cancel，与 WebUI /sim-trade、agent_tree 决策层同一来源。
+    fail-closed：无活跃账户 no_active_account；取价失败 no_quote；乘数缺失 unknown_contract。
+    全程模拟盘，仅供验证预测胜率，不构成投资建议。
+    """
+    import importlib.util as _ilu
+    import sys as _sys
+    _tp = os.path.join(ROOT, "monitor", "trade_engine.py")
+    if not os.path.exists(_tp):
+        return {"status": "blocked", "reason": "monitor/trade_engine.py 不存在"}
+    _mon_dir = os.path.join(ROOT, "monitor")
+    if _mon_dir not in _sys.path:
+        _sys.path.insert(0, _mon_dir)  # trade_engine / sim_round_step( ChiefAgent) 的 plain import
+    _spec = _ilu.spec_from_file_location("_trade_engine", _tp)
+    _te = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_te)
+
+    def _active_or_new(mode, leverage, ptr):
+        # T17：按 mode 定向取对应轨活跃账户（不再忽略 mode 取全局最近账户，避免双轨误开仓）
+        acc = _te.get_active_account(mode)
+        if acc:
+            return acc["id"], None
+        r = _te.start_round(mode or "high_pressure", leverage=leverage,
+                            profit_target_ratio=ptr)
+        if r.get("status") != "ok":
+            return None, r
+        return r["account_id"], None
+
+    try:
+        if op == "open":
+            aid, err = _active_or_new(kw.get("mode"), kw.get("leverage"),
+                                      kw.get("profit_target_ratio"))
+            if err:
+                return err
+            return _te.open_position(aid, kw.get("symbol"), kw.get("side"),
+                                     kw.get("qty"), leverage=kw.get("leverage"))
+        if op == "close":
+            acc = _te.get_active_account(kw.get("mode"))  # T18：按 mode 取轨
+            if not acc:
+                return {"status": "blocked", "reason": "no_active_account"}
+            return _te.close_position(acc["id"], position_id=kw.get("position_id"),
+                                      symbol=kw.get("symbol"), side=kw.get("side"),
+                                      close_all=bool(kw.get("close_all")))
+        if op == "summary":
+            acc = _te.get_active_account(kw.get("mode"))  # T18：按 mode 取轨
+            if not acc:
+                return {"status": "blocked", "reason": "no_active_account"}
+            return _te.account_summary(acc["id"])
+        if op == "detail":
+            acc = _te.get_active_account(kw.get("mode"))  # T18：按 mode 取轨
+            if not acc:
+                return {"status": "blocked", "reason": "no_active_account"}
+            return _te.position_detail(acc["id"])
+        if op == "sim_round_step":
+            from agent_tree import ChiefAgent
+            return ChiefAgent().run_sim_round(kw.get("instruction"),
+                                              mode=kw.get("mode") or "high_pressure")
+        if op == "wake_soon":
+            return _te.register_wake(kw.get("instruction"), in_seconds=kw.get("in_seconds"),
+                                     trigger_at=kw.get("trigger_at"), condition=kw.get("condition"),
+                                     title=kw.get("title"))
+        if op == "wake_fire":
+            return _te.fire_wake(kw.get("task_id"))
+        if op == "wake_list":
+            return {"status": "ok", "tasks": _te.list_wakes(kw.get("status") or "pending")}
+        if op == "wake_due":
+            return {"status": "ok", "tasks": _te.due_wakes()}
+        if op == "wake_cancel":
+            return _te.cancel_wake(kw.get("task_id"))
+        if op == "wake_condition":
+            import json as _json
+            cond = kw.get("condition")
+            if isinstance(cond, (dict, list)):
+                cond = _json.dumps(cond, ensure_ascii=False)
+            pi = int(kw.get("poll_interval") or 60)
+            to = int(kw.get("timeout_sec") or 0)
+            ta = str(kw.get("timeout_action") or "silent")
+            r = _te.register_wake(kw.get("instruction"), condition=cond,
+                                  title=kw.get("title"), trigger_type="condition",
+                                  poll_interval=pi, timeout_sec=to, timeout_action=ta)
+            if r.get("status") != "ok":
+                return r
+            from wake_engine import wake_poll_script
+            script = wake_poll_script(r["task_id"], cond,
+                                     poll_interval=pi, timeout_sec=to, timeout_action=ta)
+            r["script_path"] = script
+            r["poll_command"] = "/root/monitor-venv/bin/python3 %s" % script
+            r["poll_interval"] = pi
+            r["timeout_sec"] = to
+            r["timeout_action"] = ta
+            r["launch_hint"] = ("terminal action=start、notify=true、command='%s'、title='wake-%d'"
+                                "（条件满足 exit 1→fire；超时 TIMEOUT exit 0[silent] 不 fire）"
+                                % (r["poll_command"], r["task_id"]))
+            return r
+        if op == "wake_relaunch":
+            return _te.relaunch_wake(kw.get("task_id"))
+        return {"status": "blocked", "reason": "unknown_op"}
+    except Exception as e:
+        return {"status": "blocked", "reason": str(e)[:160]}
+
+
 def fetch_relationship_matrix(hours=24, watched=None):
     """关系矩阵（确定性）：复用 monitor/relationship.py 聚合（tools_api 缓存 + 规则 A/B/C）。
 
@@ -560,9 +790,13 @@ def fetch_relationship_matrix(hours=24, watched=None):
     """
     try:
         import importlib.util as _ilu
+        import sys as _sys
         _p = os.path.join(ROOT, "monitor", "relationship.py")
         if not os.path.exists(_p):
             return {"status": "error", "reason": "monitor/relationship.py 不存在"}
+        _mon_dir = os.path.join(ROOT, "monitor")
+        if _mon_dir not in _sys.path:
+            _sys.path.insert(0, _mon_dir)  # relationship.py 顶层 import server_config（与其余加载点一致）
         _spec = _ilu.spec_from_file_location("_relationship", _p)
         _mod = _ilu.module_from_spec(_spec)
         _spec.loader.exec_module(_mod)
@@ -573,14 +807,24 @@ def fetch_relationship_matrix(hours=24, watched=None):
 
 
 def fetch_monte_carlo(asset="GC=F", days=7, simulations=10000, current_price=None,
-                      event_shock=None, render_chart=0, use_fedwatch=0):
+                      event_shock=None, render_chart=0, use_fedwatch=0,
+                      target_price=None, drift_model="gbm",
+                      mean_price=None, reversion_speed=0.1, reversion_band=None):
     """概率推演（Monte Carlo，确定性非 LLM）：取标的当前价 + 自身日波动率 → 概率区间。
 
     复用 monitor/tools_api（取价 + quant_asset_volatility）+ monitor/monte_carlo
     （GBM 全向量化模拟），与 ChiefAgent._monte_carlo_link、WebUI 同一来源，不新建抓取。
     fail-closed：数据不足/参数非法返回 blocked，绝不估算。
     event_shock: {"prob","drift_shift","vol_multiplier"}（LLM 提议的事件冲击假设）。
+    target_price/drift_model/mean_price/reversion_speed/reversion_band: T3 目标价 + T4 均值回归。
     """
+    # 0/None 均视作「未设」（与 current_price=0=自动 的哨兵约定一致，mcp 层也传 0）
+    if not target_price:
+        target_price = None
+    if not mean_price:
+        mean_price = None
+    if not reversion_band:
+        reversion_band = None
     try:
         import importlib.util as _ilu
         import json as _json
@@ -611,6 +855,12 @@ def fetch_monte_carlo(asset="GC=F", days=7, simulations=10000, current_price=Non
                 if isinstance(s, str):
                     s = _json.loads(s)
                 price = ((s.get("asset") or {}).get("price_or_nav"))
+                # T1 回退：债基/货基/小盘 ETF 不在本地宇宙库（search_asset 查不到），
+                # 走新浪 A股/ETF 实时价（休市返回最近成交价），避免稳健类资产拟算不了。
+                if not price:
+                    q = _tools._sina_cn_quote(asset)
+                    if q:
+                        price = q[0]
         except Exception as e:
             return {"status": "blocked", "reason": "取当前价失败: %s" % e}
     if not price:
@@ -643,7 +893,10 @@ def fetch_monte_carlo(asset="GC=F", days=7, simulations=10000, current_price=Non
     try:
         r = _mc.monte_carlo_price_paths(price, vol["volatility"], days=days,
                                         simulations=simulations, event_shock=event_shock,
-                                        render_chart=render_chart, title=str(asset))
+                                        render_chart=render_chart, title=str(asset),
+                                        target_price=target_price, drift_model=drift_model,
+                                        mean_price=mean_price, reversion_speed=reversion_speed,
+                                        reversion_band=reversion_band)
     except Exception as e:
         return {"status": "error", "reason": "模拟失败: %s" % e}
     if fedwatch_info:
@@ -840,7 +1093,7 @@ def _rss_items(url, limit):
 
 def _sina724_items(limit):
     """新浪财经 7x24 快讯（国内政策/市场，非 RSS，解析 JSON）。"""
-    r = creq.get("https://zhibo.sina.com.cn/api/zhibo/feed",
+    r = creq.get(str(_cfg_get("news", "base_url", "https://zhibo.sina.com.cn/api/zhibo/feed")),
                  params={"page": 1, "page_size": 20, "zhibo_id": 152},
                  headers=HDR, impersonate="chrome", timeout=TIMEOUT)
     out = []
@@ -859,8 +1112,8 @@ def _sina724_items(limit):
 
 def _jin10_items(limit):
     """金十快讯（国内/全球宏观政策快讯，解析 JSONP）。"""
-    r = creq.get("https://www.jin10.com/flash_newest.js",
-                 headers={"User-Agent": UA, "Referer": "https://www.jin10.com/"},
+    r = creq.get(str(_cfg_get("news", "jin10_url", "https://www.jin10.com/flash_newest.js")),
+                 headers={"User-Agent": UA, "Referer": str(_cfg_get("news", "jin10_home_url", "https://www.jin10.com/"))},
                  impersonate="chrome", timeout=TIMEOUT)
     txt = r.text
     m = re.search(r"\[.*\]", txt, re.S)  # 去掉 JSONP 包裹
@@ -893,7 +1146,7 @@ def _us_treasury_items(limit=25):
     title/url）；分片内已按时间倒序，取前 limit 条即最近公告。
     返回 [{title,url,source,published}]；manifest 无当前年分片时抛异常记 health。
     """
-    base = "https://home.treasury.gov"
+    base = str(_cfg_get("policy", "treasury_url", "https://home.treasury.gov"))
     r = creq.get(base + "/news-data/press-releases/manifest.json",
                  headers={"User-Agent": UA}, impersonate="chrome", timeout=TIMEOUT)
     shards = (r.json() or {}).get("shards") or []
@@ -998,7 +1251,7 @@ def _parse_govcn_list(html, source_name, base_url=""):
             if origin and href.startswith("/"):
                 href = origin + href
             elif href.startswith("/"):
-                href = "https://www.gov.cn" + href
+                href = str(_cfg_get("policy", "gov_url", "https://www.gov.cn")) + href
         out.append({"title": title[:100], "url": href.strip(),
                     "source": source_name, "published": published})
     return out
@@ -1054,8 +1307,8 @@ def _parse_dt(s):
 #   base=USD 时取 USDXxx_quote，quote=USD 时取 1/USDXxx_base。
 FX_DB = os.path.join(ROOT, "data", "fx.db")
 FX_MAX_DAYS = 3000          # 东财日频 K 线单次上限（追溯硬上限，约 11 年）
-FX_LIST_URL = "http://push2.eastmoney.com/api/qt/clist/get"
-FX_KLINE_URL = "http://push2his.eastmoney.com/api/qt/stock/kline/get"
+FX_LIST_URL = str(_cfg_get("eastmoney", "fx_list_url", "http://push2.eastmoney.com/api/qt/clist/get"))
+FX_KLINE_URL = str(_cfg_get("eastmoney", "fx_kline_url", "http://push2his.eastmoney.com/api/qt/stock/kline/get"))
 FX_USD_SECID = {"CNY": "120.USDCNYC"}   # CNY 走人民币中间价（不在 m:119 板块内）
 
 # 美元基准清单：USDXxx 均实测有日频 K 线。板块列表接口（push2 clist）在本容器
@@ -1076,7 +1329,7 @@ _FX_CCY_CN = {"USD": "美元", "CNY": "人民币", "CNH": "离岸人民币", "EU
              "ARS": "比索", "CLP": "比索", "COP": "比索", "PEN": "索尔",
              "TWD": "新台币", "DOP": "比索", "EGP": "镑", "HUF": "福林",
              "HNL": "雷亚尔", "MOP": "澳元"}
-_FX_HEAD = {"User-Agent": UA, "Referer": "https://quote.eastmoney.com/"}
+_FX_HEAD = {"User-Agent": UA, "Referer": str(_cfg_get("eastmoney", "quote_referer", "https://quote.eastmoney.com/"))}
 _FX_MEM = {}                        # 进程内缓存：{"pairs": dict, "k:<secid>:<want>": list}
 _FX_LAST_REQ = [0.0]               # 上次东财请求时间（串行节流用）
 _FX_LOCK = threading.Lock()        # 远端请求全局串行，避免并发把 uvicorn 线程池占满
@@ -1275,10 +1528,46 @@ def _fx_last_trading_day():
     return (datetime.date.today() - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
 
 
+# T8 fx 商品伪币种：ticker → (get_commodities 历史码, 名称)。返回该商品美元计价序列，
+# 复用 tools_api.get_commodities_history（新浪外盘日 K），非真实交叉汇率。
+_FX_COMMODITIES = {
+    "XAU": {"code": "gold", "name": "黄金"},
+    "GOLD": {"code": "gold", "name": "黄金"},
+    "USO": {"code": "crude_oil", "name": "WTI 原油"},
+    "OIL": {"code": "crude_oil", "name": "WTI 原油"},
+    "WTI": {"code": "crude_oil", "name": "WTI 原油"},
+    "BZ": {"code": "brent", "name": "布伦特原油"},
+    "BRENT": {"code": "brent", "name": "布伦特原油"},
+}
+
+
+def _fx_commodity_series(code, days):
+    """商品美元计价历史 [(date, usd_price)]（复用 tools_api.get_commodities_history）。fail-closed。"""
+    try:
+        import importlib.util as _ilu
+        import sys as _sys
+        _tp = os.path.join(ROOT, "monitor", "tools_api.py")
+        if not os.path.exists(_tp):
+            return []
+        _mon_dir = os.path.join(ROOT, "monitor")
+        if _mon_dir not in _sys.path:
+            _sys.path.insert(0, _mon_dir)
+        _spec = _ilu.spec_from_file_location("_tools_api_fx", _tp)
+        _ta = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_ta)
+        return [(d, float(c)) for d, c in (_ta.get_commodities_history(code, days=days) or [])
+                if c is not None][-(days or 1):]
+    except Exception as e:
+        log.warning("fx 商品序列 %s 失败: %s", code, e)
+        return []
+
+
 def fx_history(base="USD", quote="CNY", days=365):
     """任意货币对历史汇率序列 [(date, rate)]，rate = 1 base = ? quote。
 
     以美元为中介三角换算，支持 m:119 板块内全部货币对 + CNY（人民币中间价）。
+    T8：另支持商品伪币种 XAU/GOLD（黄金）、USO/OIL/WTI（WTI）、BZ/BRENT（布伦特），
+    返回该商品美元计价序列（复用 get_commodities_history，标注 commodity=True，非真实交叉汇率）。
     days 受 FX_MAX_DAYS（3000 天，约 11 年）上限约束。返回按日期升序。
     """
     base = str(base or "USD").strip().upper()
@@ -1286,6 +1575,10 @@ def fx_history(base="USD", quote="CNY", days=365):
     if not base or not quote or base == quote:
         return []
     days = max(1, min(int(days or 365), FX_MAX_DAYS))
+    # T8 商品伪币种：base=USD + quote∈商品 → 商品美元计价历史
+    comm = _FX_COMMODITIES.get(quote)
+    if comm and base == "USD":
+        return _fx_commodity_series(comm["code"], days)
     if base == "USD":
         return _fx_usd_series(quote, days)[-(days or 1):] if quote != "USD" else []
     a = _fx_usd_series(base, days)
@@ -1397,6 +1690,20 @@ def fetch_employment(country="us", spark_points=40):
            "country": country,
            "count": len(entries),
            "entries": entries}
+    # T7 时点不一致标注：各指标参考日不同（月度失业率 vs 周度初请），跨度过大时提示
+    # 非同一时点快照，横向/纵向比较需注意时效差（避免误把不同日期当同期）。
+    _dates = sorted(str(e.get("date"))[:10] for e in entries if e.get("date"))
+    if _dates:
+        try:
+            from datetime import date as _date
+            _span = (_date.fromisoformat(_dates[-1]) - _date.fromisoformat(_dates[0])).days
+            out["date_range"] = {"earliest": _dates[0], "latest": _dates[-1],
+                                 "span_days": _span, "distinct_dates": len(set(_dates))}
+            if _span >= 30:
+                out["timepoint_warning"] = ("各指标参考日跨度 %d 天（月度/周度发布节奏不同，共 %d 个不同日期），"
+                                            "非同一时点快照，横向比较需注意时效差" % (_span, len(set(_dates))))
+        except Exception as e:
+            out["date_range"] = {"error": str(e)[:120]}
     # §3 就业分歧（#6/#11）：CCSA vs ICSA 方向分歧（typed code，CCSA 为准）；仅美国有意义
     try:
         out["employment_divergence"] = _md.get_employment_divergence(country=country)
@@ -1411,7 +1718,7 @@ def fetch_macro_cycle(economies=None, with_curves=False, render_chart=False):
 
     复用 monitor/tools_api.quant_cycle_phase + get_cycle_curves（委托 cycle_calc typed code 计算）：
     康波/基钦/朱格拉/库兹涅茨/达利欧/普林格相位、共振强度、历史节点宏观状态。
-    economies: 默认 ["us","eu","jp"]；中国 GDP 数据源实测不可达不纳入。
+    economies: 默认 None→tools_api CYCLE_ECON_CURRENT（含 us/eu/jp/cn）；中国 GDP 已接入东财源。
     with_curves: 附绘图曲线（GDP 同比 + 各周期滤波）。render_chart: 生成 300DPI 大图并返回路径。
     返回 {status, economies, count, phases[, curves][, chart_path]}；数据不足 status=blocked，绝不估算。
     """

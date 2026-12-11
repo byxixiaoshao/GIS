@@ -1,7 +1,4 @@
 {% extends "base.html" %}
-{% block page_sub %}
-<p class="page-sub">全球大宗商品（能源 / 金属 / 农产品）行情与联动 · 能源—经济—政治影响参考 · 近5/20日涨跌幅取自新浪外盘日线（比特币无外盘历史，回退本地累积）</p>
-{% endblock %}
 {% block content %}
 <div class="cards cards--row">
   <div class="card">
@@ -19,7 +16,7 @@
 <div class="table-wrap">
   <table class="dt">
     <thead>
-      <tr><th>商品</th><th>最新</th><th>当日</th><th>日内区间</th><th>近5日</th><th>近20日</th></tr>
+      <tr><th>商品</th><th>交易状态</th><th>最新</th><th>当日</th><th>日内区间</th><th>近5日</th><th>近20日</th></tr>
     </thead>
     <tbody>
       {% for it in items %}
@@ -28,6 +25,7 @@
           <div class="commodity-name">{{ it.name }}</div>
           <div class="commodity-cat">{{ it.cat }}</div>
         </td>
+        <td>{{ mkt_pill(it.symbol) | safe }}</td>
         <td class="num">{{ it.price }}</td>
         <td class="{{ 'up' if (it.change_pct or 0) > 0 else 'down' if (it.change_pct or 0) < 0 else '' }}">
           {% if it.change_pct is not none %}

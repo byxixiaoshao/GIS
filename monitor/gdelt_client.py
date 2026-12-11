@@ -10,12 +10,13 @@ import io
 import logging
 from dataclasses import dataclass
 
+import apiconfig
 import pandas as pd
 from curl_cffi import requests as creq
 
 log = logging.getLogger("gdelt_client")
 
-BASE = "https://api.gdeltproject.org/api/v2/doc/doc"
+BASE = str(apiconfig.get("news", "gdelt_url", "https://api.gdeltproject.org/api/v2/doc/doc"))
 # timeline 模式 -> API 的 mode 参数（timelinetone 对应 tone 时序）
 _MODES = {"timeline": "timelinevol", "timelinetone": "timelinetone",
           "timelinetoneinfo": "timelinetoneinfo", "timelinevol": "timelinevol",

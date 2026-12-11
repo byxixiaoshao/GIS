@@ -246,9 +246,9 @@ def _sina724_items(limit):
 
 def _sina_global_items(limit):
     """新浪全球财经滚动（国际/全球新闻，含英法德俄相关事件的中文报道）。"""
-    r = creq.get("https://feed.mix.sina.com.cn/api/roll/get",
+    r = creq.get(str(apiconfig.get("sina", "roll_url", "https://feed.mix.sina.com.cn/api/roll/get")),
                  params={"pageid": 153, "lid": 2516, "num": max(20, limit)},
-                 headers={"User-Agent": UA, "Referer": "https://finance.sina.com.cn/"},
+                 headers={"User-Agent": UA, "Referer": str(apiconfig.get("news", "referer", "https://finance.sina.com.cn/"))},
                  impersonate="chrome", timeout=FEED_TIMEOUT)
     items = []
     for it in (r.json().get("result") or {}).get("data") or []:

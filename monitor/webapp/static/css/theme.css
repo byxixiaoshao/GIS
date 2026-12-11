@@ -252,6 +252,7 @@ svg { display: block; }
 
 .note { font-size: 12px; color: var(--text-faint); line-height: 1.65; }
 .note + .note { margin-top: 4px; }
+.chart-note { margin-top: 8px; }
 
 /* ================= 表单控件 ================= */
 .toolbar { display: flex; flex-wrap: nowrap; overflow: visible; align-items: center; gap: 6px; margin: 0 0 14px; }
@@ -633,20 +634,16 @@ table.dt { width: 100%; border-collapse: collapse; font-size: 13px; }
 /* 服务端通知弹窗（宽屏+移动共用；移动差异在 ≤900px 内） */
 .alert-modal {
   position: fixed; inset: 0; z-index: 80;
-  display: flex; align-items: center; justify-content: center;
+  display: none; align-items: center; justify-content: center;
   background: rgba(0, 0, 0, .5); backdrop-filter: blur(2px);
-  opacity: 0; pointer-events: none; transition: opacity .22s ease;
 }
-.alert-modal.is-open { opacity: 1; pointer-events: auto; }
+.alert-modal.is-open { display: flex; }
 .alert-modal__panel {
   width: min(420px, calc(100vw - 28px)); max-height: min(70vh, 560px);
   display: flex; flex-direction: column;
   background: var(--surface-2); border: 1px solid var(--border-strong);
   border-radius: 14px; box-shadow: 0 18px 50px rgba(0, 0, 0, .45);
-  transform: translateY(-14px) scale(.97); opacity: 0;
-  transition: transform .22s ease, opacity .22s ease;
 }
-.alert-modal.is-open .alert-modal__panel { transform: none; opacity: 1; }
 .alert-modal__head {
   display: flex; align-items: center; gap: 8px;
   padding: 12px 14px; border-bottom: 1px solid var(--border);
@@ -694,6 +691,9 @@ table.dt { width: 100%; border-collapse: collapse; font-size: 13px; }
 /* api.yml 配置弹窗（设置页） */
 .apiconfig-panel { width: min(680px, calc(100vw - 28px)); }
 .apiconfig-body { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; }
+
+/* 模拟盘 持仓详情/卖出 弹窗（内容比通知弹窗宽） */
+.sim-pos-panel { width: min(620px, calc(100vw - 28px)); }
 .apiconfig-hint { font-size: 11.5px; color: var(--text-dim); line-height: 1.5; }
 .apiconfig-hint code { font-size: 11px; }
 .apiconfig-textarea {
@@ -964,7 +964,44 @@ table.dt { width: 100%; border-collapse: collapse; font-size: 13px; }
 .watch-rm { margin-left: 6px; padding: 2px 8px; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--surface-2); color: var(--text-dim); font-size: 11px; cursor: pointer; font-family: inherit; }
 .watch-rm:hover { color: var(--text); border-color: var(--border-strong); }
 
+/* 市场开闭市状态：圆点 + 状态文字（列表逐行 .mst，详情 .mst--full） */
+.mst { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; line-height: 1.3; color: var(--text-faint); white-space: nowrap; }
+.mst-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex: none; }
+.mst-dot.is-open { background: var(--up); }
+.mst-dot.is-ext { background: var(--warn); }
+.mst-dot.is-closed { background: var(--text-faint); opacity: .55; }
+.mst--full { gap: 7px; font-size: 12px; }
+.mst--full .mst-dot { width: 7px; height: 7px; }
+.mst--full b { color: var(--text-dim); font-weight: 600; }
+.mst-label { color: var(--text); }
+.mst-meta { color: var(--text-faint); }
+.mst-row { margin: -4px 0 12px; }
+
 @media print {
   .side, .topbar, .tabbar, .progress, .page-actions { display: none !important; }
   body { background: #fff; color: #000; }
 }
+
+/* 模拟盘 市场状态条（mkt-strip）：深色单主题，开市/盘前/休市圆点语义 */
+.mkt-strip {
+  display: flex; flex-wrap: wrap; gap: 6px 8px;
+  align-items: center;
+  padding: 9px 12px; margin: 0 0 12px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+}
+.mkt-strip-title {
+  flex: none; font-size: 11px; font-weight: 700; color: var(--text-faint);
+  letter-spacing: .02em; padding-right: 2px;
+}
+.mkt {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11.5px; color: var(--text-dim);
+  background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+  padding: 3px 8px;
+}
+.mkt b { font-weight: 600; color: var(--text); }
+.mkt-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+.mkt-dot.is-open { background: var(--up); box-shadow: 0 0 6px rgba(48, 193, 118, .6); }
+.mkt-dot.is-ext { background: var(--accent); opacity: .85; box-shadow: 0 0 5px rgba(244, 244, 246, .35); }
+.mkt-dot.is-closed { background: var(--text-faint); opacity: .5; }
+.mkt-next { font-size: 10px; color: var(--text-faint); }

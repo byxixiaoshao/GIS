@@ -18,12 +18,28 @@ llm:
   api_key: ""
   model: "sensenova-6.8-flash-lite"
 
-# ---- 黄金回退源（gold-api.com）-------------------------------------------
+# ---- 黄金（新浪主源 + gold-api 回退 + 东财分钟 + 本地自建采集）----------
 # 黄金主源是新浪伦敦金现货（hf_XAU 实时 + XAU 全量日线，见 monitor/market_data.py，
-# 免 key、境内可达）。本段仅在新浪整体不可用时提供现货价回退，无需 api_key。
+# 免 key、境内可达）。gold-api 仅在新浪整体不可用时提供现货价回退，无需 api_key。
+#
+# 分钟级（分时）：东财 122.XAU 分钟K 在本容器被墙（HTTPS curl 56 / HTTP curl 52），
+# 新浪 GlobalFuturesMinKLine 返回空、Yahoo 403、yfinance 限流 —— 无可用外部分钟源。
+# gold_intraday 东财失败时回退本地自建采集（新浪 hf_XAU 逐分钟落库 data/gold_minute.db），
+# 该序列从开始采集起逐分钟积累，无历史分钟；东财恢复后自动优先用真实历史分钟。
 gold:
   enabled: true
+  # gold-api 现货回退（免 key）
   base_url: "https://api.gold-api.com"
+  spot_url: "https://api.gold-api.com/price/XAU"
+  spot_base: "https://api.gold-api.com/price/"   # 按币种拼接（core_engine.fetch_gold，如 XAU）
+  # 新浪伦敦金现货实时（hf_XAU）
+  sina_quote_url: "https://hq.sinajs.cn/list=hf_XAU"
+  # 新浪伦敦金全量日K（2006 年起，单次 ~5000 根）
+  sina_daily_url: "https://stock.finance.sina.com.cn/futures/api/jsonp.php/var%20_=/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=XAU"
+  # 东财伦敦金分钟K（122.XAU）：历史分钟首选，本容器不可达，失败回退本地采集
+  em_secid: "122.XAU"
+  em_minute_hosts: ["https://push2his.eastmoney.com", "https://98.push2his.eastmoney.com"]
+  em_minute_path: "/api/qt/stock/kline/get"
 
 # ---- 标普 500（FRED，免 key）--------------------------------------------
 # 日线 CSV，无需认证。
@@ -37,6 +53,14 @@ sina:
   enabled: true
   realtime_url: "https://hq.sinajs.cn/list="
   referer: "https://finance.sina.com.cn/"
+  # A股详情（个股页接口，tools_api.get_stock_detail）
+  cn_detail_url: "https://quotes.sina.cn/cn/api/json_v2.php/"
+  # 美股日K（jsonp 封装，tools_api.get_us_daily）
+  us_daily_url: "https://stock.finance.sina.com.cn/usstock/api/jsonp_v2.php/"
+  # 期货/商品日K（jsonp 封装 base，symbol 由代码拼接；黄金 XAU 另有 [gold].sina_daily_url）
+  futures_daily_url: "https://stock.finance.sina.com.cn/futures/api/jsonp.php/"
+  # 新浪新闻滚动（monitor/core_engine 用）
+  roll_url: "https://feed.mix.sina.com.cn/api/roll/get"
 
 # ---- 基金 净值 / ETF 日K（东方财富，免 key）-----------------------------
 eastmoney:
@@ -44,6 +68,39 @@ eastmoney:
   nav_url: "https://api.fund.eastmoney.com/f10/lsjz"
   kline_url: "https://push2his.eastmoney.com/api/qt/stock/kline/get"
   nav_referer: "https://fundf10.eastmoney.com/"
+  # 基金实时估值（天天基金，fund_engine）
+  fund_gz_url: "https://fundgz.1234567.com.cn/js/"
+  # 基金首页（referer，fund_engine）
+  fund_home_url: "https://fund.eastmoney.com/"
+  # 数据中心（宏观/资金流，macro_data）
+  datacenter_url: "https://datacenter-web.eastmoney.com/api/data/v1/get"
+  # K线 referer（quote 详情页）
+  quote_referer: "https://quote.eastmoney.com/"
+  # 外汇日K（HTTP，勿改 HTTPS：本容器 HTTPS 被 reset，FX 走 HTTP）
+  fx_kline_url: "http://push2his.eastmoney.com/api/qt/stock/kline/get"
+  fx_list_url: "http://push2.eastmoney.com/api/qt/clist/get"   # FX 币种列表（常被限流，主源是代码内币种清单）
+
+# ---- 港股日K（腾讯，免 key）---------------------------------------------
+tencent:
+  enabled: true
+  hk_kline_url: "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=%s,day,,,%d,qfq"
+
+# ---- CME FedWatch（加息概率）--------------------------------------------
+cme:
+  enabled: true
+  fedwatch_url: "https://cmegroup-tools.quikstrike.net"   # 数据接口（302 跳 cmegroup.com）
+  fedwatch_home_url: "https://www.cmegroup.cn/fed-watch/"  # 国内镜像页面
+  cme_home_url: "https://www.cmegroup.cn"
+
+# ---- 网络自检（出口 IP，告警）-------------------------------------------
+net:
+  enabled: true
+  ip_url: "https://api.ip.sb/ip"
+
+# ---- Yahoo Finance（本容器被墙 403，enabled=false 仅记录）----------------
+yahoo:
+  enabled: false
+  chart_url: "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval={interval}&range={range}"
 
 # ---- 宏观数据源（FRED / CBOE-VIX / ForexFactory日历 / 华尔街见闻，免 key）----
 # 各字段为数据源基础地址；留空则用代码内置默认值。
@@ -53,6 +110,16 @@ macro:
   vix_csv: "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv"
   ff_calendar: "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
   wscn_lives: "https://api-one-wscn.awtmt.com/apiv1/content/lives"
+  # 欧洲央行失业率（Eurostat 统计库）
+  eurostat_url: "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/une_rt_m"
+  # OECD 经济数据（SDMX，含 {iso3} 模板）
+  oecd_url: "https://sdmx.oecd.org/public/rest/data/OECD.SDD.NAD,DSD_NAMAIN1@DF_QNA,1.1/Q.Y.{iso3}.S1.S1.B1GQ._Z._Z._Z.IX.D.N.T0102?format=csv&startPeriod=1970-Q1"
+  # 乐咕乐股 A股估值（指数 PE）
+  legulegu_url: "https://legulegu.com/"
+  legulegu_sz50_url: "https://legulegu.com/stockdata/sz50-ttm-lyr"
+  legulegu_index_url: "https://legulegu.com/api/stockdata/index-basic-pe"
+  # 华尔街见闻宏观数据（finance/macrodatas）
+  wscn_macrodatas_url: "https://api-one-wscn.awtmt.com/apiv1/finance/macrodatas"
 
 # ---- 新闻（免 key）------------------------------------------------------
 # 源统一在此管理：新浪 7x24 + 华尔街见闻 + RSS。feeds 为 RSS 源清单；
@@ -63,9 +130,66 @@ news:
   referer: "https://finance.sina.com.cn/"
   keyword: "gold OR Fed OR inflation OR Nvidia OR Powell OR tariff OR war OR China OR jobs report OR nonfarm payrolls"
   gdelt_keyword: "(gold OR Fed OR inflation OR Nvidia OR Powell OR tariff OR war OR China OR jobs report OR nonfarm payrolls)"
-  feeds: []                  # 留空用内置默认源；覆盖时逐个写 name/url/kind/max
-  # policy_feeds: []         # 覆盖 core_engine 政策源 url（按 name 匹配）
-  # global_feeds: []         # 覆盖 core_engine 海外新闻源 url（按 name 匹配）
+  # Google News RSS（GDELT 替代，本容器可能被墙）
+  google_rss_url: "https://news.google.com/rss/search?q=%s&hl=en-US&gl=US&ceid=US:en"
+  # Hacker News 检索（Algolia）
+  algolia_url: "https://hn.algolia.com/api/v1/search"
+  # 金十数据快讯
+  jin10_url: "https://www.jin10.com/flash_newest.js"
+  jin10_home_url: "https://www.jin10.com/"
+  # GDELT 全球事件检索
+  gdelt_url: "https://api.gdeltproject.org/api/v2/doc/doc"
+  # RSS 源清单（monitor/news_engine 用；留空用代码内置默认）
+  feeds:
+    - {kind: rss, name: "CNBC Economy",      url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664"}
+    - {kind: rss, name: "CNBC Markets",      url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114"}
+    - {kind: rss, name: "CNBC Top News",     url: "https://www.cnbc.com/id/100003114/device/rss/rss.html"}
+    - {kind: rss, name: "MarketWatch MarketPulse", url: "https://feeds.marketwatch.com/marketwatch/marketpulse/"}
+    - {kind: rss, name: "MarketWatch Top Stories", url: "https://feeds.marketwatch.com/marketwatch/topstories/"}
+    - {kind: rss, name: "WSJ Markets",        url: "https://feeds.a.dj.com/rss/RSSMarketsMain.xml"}
+    - {kind: rss, name: "Seeking Alpha",      url: "https://seekingalpha.com/feed.xml"}
+    - {kind: rss, name: "FXStreet",            url: "https://www.fxstreet.com/rss/news"}
+    - {kind: rss, name: "OilPrice",            url: "https://oilprice.com/rss/main"}
+  # MCP fetch_news 专用 RSS（core_engine.fetch_news；sina724 固定走 base_url）
+  mcp_feeds:
+    - {kind: rss, name: "CNBC Economy", url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664"}
+    - {kind: rss, name: "CNBC Markets", url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114"}
+    - {kind: rss, name: "MarketWatch",    url: "https://feeds.marketwatch.com/marketwatch/marketpulse/"}
+    - {kind: rss, name: "FXStreet",       url: "https://www.fxstreet.com/rss/news"}
+  # 政策源（core_engine.POLICY_SOURCES 按 name 覆盖 url；美国财政部无 url，走 [policy].treasury_url）
+  policy_feeds:
+    - {name: "美联储-货币政策新闻", url: "https://www.federalreserve.gov/feeds/press_monetary.xml"}
+    - {name: "美联储-全部新闻", url: "https://www.federalreserve.gov/feeds/press_all.xml"}
+    - {name: "欧洲央行-新闻发布", url: "https://www.ecb.europa.eu/rss/press.html"}
+    - {name: "日本央行-动态",     url: "https://www.boj.or.jp/en/rss/whatsnew.xml"}
+    - {name: "欧委会-Presscorner", url: "https://ec.europa.eu/commission/presscorner/api/rss?lang=en"}
+    - {name: "央行-新闻发布",     url: "http://www.pbc.gov.cn/goutongjiaoliu/113456/113469/index.html"}
+    - {name: "央行-公开市场操作", url: "http://www.pbc.gov.cn/zhengcehuobisi/125207/125213/125431/125475/index.html"}
+    - {name: "财政部-政策发布",   url: "https://www.mof.gov.cn/zhengwuxinxi/zhengcefabu/"}
+  # 海外新闻源（core_engine.GLOBAL_NEWS_FEEDS 按 name 覆盖 url）
+  global_feeds:
+    - {name: "CNBC-World",    url: "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100727362"}
+    - {name: "RT-World",      url: "https://www.rt.com/rss/news/"}
+    - {name: "JerusalemPost", url: "https://www.jpost.com/rss/rssfeedsfrontpage.aspx"}
+    - {name: "NPR-World",     url: "https://feeds.npr.org/1004/rss.xml"}
+    - {name: "Xinhua-China",  url: "https://www.news.cn/english/rss/chinarss.xml"}
+
+# ---- 政策源（央行 / 政府，国内）----------------------------------------
+policy:
+  enabled: true
+  pbc_url: "http://www.pbc.gov.cn/"                                   # 央行首页（referer）
+  mof_url: "https://www.mof.gov.cn/"                                  # 财政部首页（referer）
+  gov_url: "https://www.gov.cn"                                       # 国务院（政策检索）
+  treasury_url: "https://home.treasury.gov"                          # 美国财政部（公告按年分片 JSON）
+  # 政策库检索（monitor/fetch_policies，{page}/{n} 模板）
+  gov_search_url: "https://sousuo.www.gov.cn/search-gov/data?t=zhengcelibrary&q=&timetype=timeqb&mintime=&maxtime=&sort=pubtime&sortType=1&searchfield=title&pcodeJiguan=&childtype=&subchildtype=&tsbq=&filetype=&p={page}&n={n}"
+  # 海外官方 RSS（monitor/fetch_policies）
+  fed_news_url: "https://www.federalreserve.gov/feeds/press_all.xml"
+  fed_speeches_url: "https://www.federalreserve.gov/feeds/speeches.xml"
+  ecb_news_url: "https://www.ecb.europa.eu/rss/press.html"
+  boj_news_url: "https://www.boj.or.jp/en/news/press/data/rss.xml"
+  boe_news_url: "https://www.bankofengland.co.uk/rss/news"
+  whitehouse_url: "https://www.whitehouse.gov/feed/"
 
 # 新闻/关联数据保留期（天）：已处理新闻与关联到期清理，分析结果永久保留。
 analyzer:

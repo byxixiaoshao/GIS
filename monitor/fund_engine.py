@@ -43,8 +43,8 @@ SINA_REALTIME_URL = str(apiconfig.get("sina", "realtime_url", "https://hq.sinajs
 HEADERS = {"Referer": apiconfig.get("sina", "referer", "https://finance.sina.com.cn/")}
 EM_NAV_URL = str(apiconfig.get("eastmoney", "nav_url", "https://api.fund.eastmoney.com/f10/lsjz")).rstrip("/")
 EM_NAV_REFERER = apiconfig.get("eastmoney", "nav_referer", "https://fundf10.eastmoney.com/")
-EM_EST_URL = str(apiconfig.get("eastmoney", "estimate_base", "https://fundgz.1234567.com.cn/js")).rstrip("/")
-EM_EST_REFERER = apiconfig.get("eastmoney", "kline_referer", "https://fund.eastmoney.com/")
+EM_EST_URL = str(apiconfig.get("eastmoney", "fund_gz_url", "https://fundgz.1234567.com.cn/js")).rstrip("/")
+EM_EST_REFERER = apiconfig.get("eastmoney", "fund_home_url", "https://fund.eastmoney.com/")
 
 ETFS = [
     # 宽基

@@ -249,7 +249,10 @@ def _baseline_probability_up(s0, sig_mat, z, rets, rng, jmp):
 
 def monte_carlo_price_paths(current_price, volatility, days=7, simulations=10000,
                             event_shock=None, render_chart=0, title=None,
-                            returns=None, vol_model="hist", jump=None):
+                            returns=None, vol_model="hist", jump=None,
+                            target_price=None, drift_model="gbm",
+                            mean_price=None, reversion_speed=0.1,
+                            reversion_band=None):
     """GBM 全向量化模拟未来价格区间（含增强层）。
 
     current_price : 当前价格（>0）。
@@ -266,10 +269,16 @@ def monte_carlo_price_paths(current_price, volatility, days=7, simulations=10000
                     拟合失败/无 arch 回退 "hist" 并日志，不 blocked）。
     jump          : {"lambda","jump_mean","jump_std"} 或 None（默认关）：泊松跳跃叠加
                     （未来极端情景增强，历史未见的闪崩/暴涨）。
+    target_price  : 目标价位（>0，可选）：输出 P(终点达目标) + P(路径内首触目标) + 首触时点分布（T3）。
+    drift_model   : "gbm"（默认，纯几何布朗运动）| "ou"（均值回归，T4）。
+    mean_price    : OU 均值回归的长跑均值 μ（>0，drift_model=ou 时必填）。
+    reversion_speed: OU 回归速度 θ（0~1/天，drift_model=ou 时生效，默认 0.1）。
+    reversion_band: OU 回归带 ±%（>0，可选）：仅用于标注 μ±band 区间，不影响模拟。
 
     返回 {"worst_case_5pct","median_50pct","best_case_95pct","probability_up",
           "chart_path","baseline_pct","event_shock_applied"}
-          （vol_model=garch 成功时另含 "sigma_path"/"vol_model"）或
+          （vol_model=garch 成功时另含 "sigma_path"/"vol_model"；
+           target_price 给出时另含 target_*；drift_model=ou 时另含 ou_*）或
           {"status":"blocked","reason":...}。
     """
     name = "monte_carlo_price_paths"
@@ -317,6 +326,37 @@ def monte_carlo_price_paths(current_price, volatility, days=7, simulations=10000
         if not math.isfinite(lam + jm + js):
             return _blocked("jump 含非有限值")
         jmp = (lam, jm, js)
+    # T3 目标价 / T4 均值回归参数校验（fail-closed）
+    tgt = None
+    if target_price is not None:
+        try:
+            tgt = float(target_price)
+        except (ValueError, TypeError) as e:
+            return _blocked("target_price 非法: %s" % e, target_price=target_price)
+        if not (math.isfinite(tgt) and tgt > 0):
+            return _blocked("target_price 必须 >0", target_price=target_price)
+    if drift_model not in ("gbm", "ou"):
+        return _blocked("drift_model 必须 gbm|ou", drift_model=drift_model)
+    mu_log = None
+    if drift_model == "ou":
+        try:
+            mp = float(mean_price)
+            th = float(reversion_speed)
+        except (ValueError, TypeError) as e:
+            return _blocked("ou 参数非法: %s" % e, mean_price=mean_price)
+        if not (math.isfinite(mp) and mp > 0):
+            return _blocked("mean_price 必须 >0", mean_price=mean_price)
+        if not (math.isfinite(th) and 0.0 <= th <= 1.0):
+            return _blocked("reversion_speed 必须 0~1", reversion_speed=reversion_speed)
+        mu_log = math.log(mp)
+    band = None
+    if reversion_band is not None:
+        try:
+            band = float(reversion_band)
+        except (ValueError, TypeError) as e:
+            return _blocked("reversion_band 非法: %s" % e, reversion_band=reversion_band)
+        if not (math.isfinite(band) and band > 0):
+            return _blocked("reversion_band 必须 >0", reversion_band=reversion_band)
     shock = None
     prob = drift = 0.0
     volm = 1.0
@@ -364,8 +404,21 @@ def monte_carlo_price_paths(current_price, volatility, days=7, simulations=10000
         n_jump = rng.poisson(lam, size=(n, d))
         jump_mat = n_jump * rng.normal(jm, js, size=(n, d))
         log_step = log_step + jump_mat
-    log_path = np.cumsum(log_step, axis=1)
-    prices = s0 * np.exp(log_path)  # (simulations, days)
+    # T4 均值回归（OU）：默认关（gbm）。log-price OU 离散化：
+    # x_t = (1-θ)·x_{t-1} + θ·μ_log + σ_t·z_t，按日递推（日内对路径数向量化），
+    # 站态中位数锚定 μ_log，克服纯 GBM 单向漂移无法描述回归的局限。
+    if drift_model == "ou":
+        a = 1.0 - th
+        ou_shock = sigv_mat * z + mu_mat   # 无 GBM 的 -0.5σ² Ito 项，回归漂移项取代它
+        x = np.empty((n, d), dtype=float)
+        prev = np.full(n, math.log(s0))
+        for t in range(d):
+            prev = a * prev + th * mu_log + ou_shock[:, t]
+            x[:, t] = prev
+        prices = np.exp(x)
+    else:
+        log_path = np.cumsum(log_step, axis=1)
+        prices = s0 * np.exp(log_path)  # (simulations, days)
     final = prices[:, -1]
     p5, p50, p95 = np.percentile(final, [5, 50, 95])
     prob_up = float((final > s0).mean())
@@ -391,6 +444,43 @@ def monte_carlo_price_paths(current_price, volatility, days=7, simulations=10000
         baseline_pct = prob_up   # 无冲击时主模拟即纯 GBM 基准
     out["baseline_pct"] = round(float(baseline_pct), 4)
     out["event_shock_applied"] = event_shock_applied
+    # T4 谷底/峰顶时点分布：每条路径最低价出现的天序（1-based）分位数，
+    # 回答「何时见谷」而非仅「终点在哪」（纯终点分布无时点信息）。
+    argmin_idx = prices.argmin(axis=1) + 1
+    out["trough_day"] = {"p5": int(np.percentile(argmin_idx, 5)),
+                         "p50": int(np.percentile(argmin_idx, 50)),
+                         "p95": int(np.percentile(argmin_idx, 95))}
+    if tgt is not None:
+        prob_hit_final = float((final >= tgt).mean())
+        path_max = prices.max(axis=1)
+        path_min = prices.min(axis=1)
+        if tgt >= s0:
+            prob_touch = float((path_max >= tgt).mean())
+            touch_mask = prices >= tgt
+        else:
+            prob_touch = float((path_min <= tgt).mean())
+            touch_mask = prices <= tgt
+        any_touch = touch_mask.any(axis=1)
+        first_touch_out = None
+        if any_touch.any():
+            ft = touch_mask.argmax(axis=1)[any_touch] + 1   # 首触天序（1-based）
+            first_touch_out = {"p5": int(np.percentile(ft, 5)),
+                               "p50": int(np.percentile(ft, 50)),
+                               "p95": int(np.percentile(ft, 95))}
+        out["target"] = {"price": round(tgt, 4),
+                         "prob_hit_final": round(prob_hit_final, 4),
+                         "prob_touch_anyday": round(prob_touch, 4),
+                         "first_touch_day": first_touch_out,
+                         "touch_side": "up" if tgt >= s0 else "down"}
+    if drift_model == "ou":
+        out["ou"] = {"mean_price": round(mp, 4),
+                     "reversion_speed": round(th, 4),
+                     "median_final": round(float(np.median(final)), 4),
+                     "half_life_days": (round(math.log(0.5) / math.log(a), 2) if a > 0 and a < 1 else None)}
+        if band is not None:
+            out["ou"]["reversion_band_pct"] = round(band, 4)
+            out["ou"]["band_low"] = round(mp * (1 - band / 100.0), 4)
+            out["ou"]["band_high"] = round(mp * (1 + band / 100.0), 4)
     if vol_model_used == "garch" and gp is not None:
         out["sigma_path"] = [round(float(x), 6) for x in gp]
         out["vol_model"] = "garch"

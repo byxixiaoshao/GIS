@@ -1,0 +1,85 @@
+{# 单个持仓的「买入详情」面板：历史买入逐笔 + 累计投入 + 加仓 / 卖出（可部分卖） #}
+{% set pd = pos_detail %}
+{% set pos = pd.position %}
+<div class="pos-detail">
+  <div class="pos-detail-head">
+    <div class="pos-detail-title">
+      <span class="sym">{{ pos.symbol }}</span>
+      <span class="{{ 'up' if pos.side == 'buy' else 'down' }}">{{ '做多' if pos.side == 'buy' else '做空' }}</span>
+      <span class="muted">杠杆 {{ pd.leverage }}x{% if pd.multiplier and pd.multiplier != 1 %} · 合约乘数 {{ pd.multiplier }}{% endif %}</span>
+    </div>
+    <button class="btn btn--ghost btn--sm" type="button" data-action="sim-pos-close">关闭</button>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><div class="stat-val">{{ pd.current_qty }}</div><div class="stat-label">持仓数量 · 均价 {{ '%.4f'|format(pd.avg_entry_price) }}</div></div>
+    <div class="stat"><div class="stat-val">{{ '%.2f'|format(pd.current_cost) }}</div><div class="stat-label">当前投入（已按部分卖出折减）</div></div>
+    <div class="stat"><div class="stat-val">{{ '%.2f'|format(pd.buy_cost_sum) }}</div><div class="stat-label">累计买入花费 · {{ pd.buys|length }} 笔</div></div>
+  </div>
+
+  <div class="sim-head">历史买入明细<span class="muted">每笔时间 / 数量 / 成交价 / 花费</span></div>
+  <div class="tw">
+    <table class="dt">
+      <thead><tr><th>#</th><th>时间</th><th class="r">数量</th><th class="r">成交价</th><th class="r">花费资金</th></tr></thead>
+      <tbody>
+        {% for b in pd.buys %}
+          <tr>
+            <td class="muted">{{ loop.index }}</td>
+            <td class="muted">{{ (b.time or '')[:19] }}</td>
+            <td class="r">{{ b.qty }}</td>
+            <td class="r">{{ '%.4f'|format(b.price) }}</td>
+            <td class="r">{{ '%.2f'|format(b.cost) }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="5" class="muted">无买入记录。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {% if pd.sells %}
+    <div class="sim-head">已卖出记录</div>
+    <div class="tw">
+      <table class="dt">
+        <thead><tr><th>时间</th><th class="r">数量</th><th class="r">卖出价</th><th class="r">已实现盈亏</th></tr></thead>
+        <tbody>
+          {% for s in pd.sells %}
+            <tr>
+              <td class="muted">{{ (s.time or '')[:19] }}</td>
+              <td class="r">{{ s.qty }}</td>
+              <td class="r">{{ '%.4f'|format(s.price) }}</td>
+              <td class="r {{ 'up' if (s.realized_pnl or 0) >= 0 else 'down' }}">{{ '%+.2f'|format(s.realized_pnl) }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% endif %}
+
+  <div class="sim-head">加仓 / 卖出</div>
+  <form class="sim-form sim-pos-form" hx-post="/api/sim-trade/buy" hx-target="#sim-trade-live" hx-swap="outerHTML">
+    <input type="hidden" name="tab" value="{{ tab }}">
+    <input type="hidden" name="symbol" value="{{ pos.symbol }}">
+    <label class="sim-field">加仓数量<input class="input" type="number" name="qty" min="0.0001" step="0.0001" placeholder="再买入数量" required></label>
+    <button class="btn" type="submit">加仓（加权均价）</button>
+    <span class="trade-busy">下单中…</span>
+  </form>
+  <form class="sim-form sim-pos-form" hx-post="/api/sim-trade/sell" hx-target="#sim-trade-live" hx-swap="outerHTML">
+    <input type="hidden" name="tab" value="{{ tab }}">
+    <input type="hidden" name="position_id" value="{{ pos.id }}">
+    <label class="sim-field">卖出数量<input class="input" type="number" name="qty" min="0.0001" step="0.0001" placeholder="留空 = 全部卖出"></label>
+    <button class="btn" type="submit">卖出</button>
+    <span class="trade-busy">卖出中…</span>
+  </form>
+</div>
+
+<style>
+  /* 详情/卖出 面板（在弹窗内展示，弹窗面板自带边框与底色） */
+  .sim-pos-body .pos-detail { border: none; border-radius: 0; padding: 0; margin: 0; background: transparent; }
+  .pos-detail { border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; margin: 12px 0; background: var(--surface); }
+  .pos-detail-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  .pos-detail-title { display: flex; align-items: baseline; gap: 10px; font-size: 14px; }
+  .pos-detail-title .sym { font-size: 17px; font-weight: 700; }
+  .pos-detail .sim-head:first-of-type { margin-top: 4px; }
+  .pos-detail .stats { margin-bottom: 4px; }
+</style>

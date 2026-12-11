@@ -55,8 +55,7 @@ description: 智能中枢问题路由技能。当收到用户问题、需要决�
 
 ## 4. 边界
 
-- 组合仅限 `ALL_AGENTS` 中已注册的 Agent（最终形态：12 个领域 Agent + 6 个宏观因子 Agent，
-  含 `CrossAssetAgent`，共 18 个，全部已实现）。
+- 组合仅限 `ALL_AGENTS` 中已注册的 Agent（最终形态：**20 个**——12 个领域 + 6 个宏观因子 + `CrossAssetAgent` + `MacroCycleAgent`（第 19，周期/长线路由）+ `SimTradeAgent`（第 20，模拟盘交易，**不参与问题路由组合**），全部已实现）。
 - 每个 Agent 只在其 `tools` 白名单内取数；汇总不编造、不给投资建议。
 - 问题含硬敏感词（战争 / 死亡等）时先脱敏再送 LLM。
 
@@ -90,3 +89,11 @@ description: 智能中枢问题路由技能。当收到用户问题、需要决�
 - **侧边栏收纳条 + 一键关机（2026-12-10 增）**：base.html 侧边栏改三段式（顶部 brand 固定 / 中部 `.nav-scroll` 仅分类滚动 / 底部 `.side-foot` 状态+开源+**关闭服务按钮**）；3 个 `.nav-group` 改可折叠收纳条（互斥手风琴，初始仅展开含 `.nav a.active` 的分类）；`#shutdown-modal` 确认弹窗（关机≠清空数据文案，取消/Escape/遮罩关闭）；`POST /api/shutdown` 延迟 0.6s 发 SIGTERM 优雅停机（只停 Web 服务进程不动数据，后台 daemon 独立不受影响）；start_all.sh 去 `--reload`（PRoot 下 StatReload worker segfault 源头）+ env 锁单线程。验收：浏览器实测互斥展开/初始仅激活项展开/弹窗开·取消·Escape·视觉/**真实关机端到端（POST 200→优雅停机 exit 143 无 segfault→curl 000）**→重启全页 200。
 - **WebUI 体验修正（2026-12-10 增）：改名 / 文字换行 / 就业下拉**：① 页面更名「宏观周期研究室」→「宏观周期」（`base.html` 导航项 + `main.py` 路由 `title`）。② `theme.css` `.sec-note` 去 `white-space:nowrap` + 加 `min-width:0`，修长说明文字不折行撑宽页面（宏观周期页实测横向溢出 121px→0，全局生效，扫 4 个代表页页面级溢出均 0）。③ `partials/macro_strip.html` 就业国家从 11 个横向 `.chip` 改单个 `<select class="select">`（保留 htmx，`hx-trigger="change from:select"`），与全站下拉范式一致。验收：py_compile + jinja 解析通过；重启后相关页 200；浏览器选「中国」就业面板 htmx 更新成功、页面溢出 0、侧边栏与标题均显「宏观周期」。
 - **周期页相位网格 + GDP 对比多选（2026-12-11 增）**：① 相位网格加 `stats--phase` 类，theme.css 用 `.stats.stats--phase`（提高特异性，否则被早定义 `.stats` 的 `display:grid` 压掉）固定 2 列 + `@media(max-width:560px)` 单列，修窄屏周期名/数值 ellipsis 截断（实测 412px 单列、截断 0）。② GDP 对比加「经济体多选」下拉（后端 `_macro_cycle_ctx` 改传 `list(CYCLE_ECON_SOURCES)` 返回 18 国曲线；前端勾选面板默认核心 9 国，勾选即时重绘 + 标签更新 + 点外部关闭）。实测 18 选项、勾选澳大利亚 series 9→10、溢出 0。300 DPI 大图仍美国为锚（多国需重写渲染器，未动）。验收 pytest 119 passed（1 failed=test_ingest_macro_calendar_mock 既有无关）。
+
+## 6. 模拟盘交易决策与一次性唤醒任务（2026-12-11 增）
+
+- **模拟盘决策（`ChiefAgent.run_sim_round(instruction, mode)`）**：唯一交易决策者——唤醒子 Agent 取情报 + 只读账户（`SimTradeAgent` 第 20 个，白名单只读 `get_account_summary`/`get_position_detail`，禁交易）→ LLM 输出**结构化**决策（JSON）→ `trade_engine` 确定性落地 → 记决策链（`events`：intel→decision→mcp_call→execution）→ 高压强平/达标。唤醒组合含 `SimTradeAgent` + 情报 Agent（GlobalLiquidity/EventRadar/SupplyDemand/Narrative/Industry/Liquidity/Gold/TechNews/Event/Policy/FinanceNews/Volatility/Forex/Macro/StockFund/TechInnovation/WarNews/CrossAsset）。
+- **自动交易已移除（T22）**：无每 10 分钟守护线程自动开/平仓；交易全权由人工（WebUI `/sim-trade` 买卖/平仓）或 AI 决策触发（`/api/sim-trade/step` 手动推演一步、MCP `sim_trade(action="sim_round_step")`）。
+- **一次性唤醒任务（AI 自唤醒）**：AI 用 MCP `sim_trade(action="wake_soon", instruction, in_seconds / trigger_at, condition, title)` 注册 → 得 `task_id` + `sleep_seconds` → 再用**内置 terminal 工具**起后台任务（`notify=true`、`command="sleep <N>"`、`title="wake-<task_id>"`）→ 到点 AiCode **自动通知 AI 会话（唤醒一次）** → 执行 `instruction` → `sim_trade(action="wake_fire", task_id=...)` 标记（一次性、幂等）。**关键约束：MCP 服务端不能主动唤醒 AI**（协议约束，服务端只能响应客户端调用）；**进程重启导致后台任务丢失时**，AI 调 `sim_trade(action="wake_due")` 补触发。
+- **监控条件唤醒（`sim_trade(action="wake_condition")`）**：AI 用 MCP `sim_trade(action="wake_condition", condition=..., instruction=..., title=..., poll_interval=..., timeout_sec=...)` 注册监控条件任务（`trigger_type=condition`）→ 得 `task_id` + `poll_command` → 用**内置 terminal 工具**起后台任务（`notify=true`、`command="<poll_command>"`、`title="wake-<task_id>"`）→ 脚本每 `poll_interval` 秒调 `wake_engine.evaluate_condition` 判定 → **条件满足 exit 0 → AiCode 通知唤醒一次**；`timeout_sec>0` 超时 exit 1（不触发）。条件支持数值比较（`price`/`gold_spot`/`vix`/`fedwatch_hike`/`equity`）与等值判定（`liquidity_state`），取不到数据 fail-closed（不误触发）。
+- **MCP 工具（并入 finance-macro server，共 13 工具）**：模拟盘 1 个统一入口 `sim_trade`（`action=open|close|summary|detail|sim_round_step|wake_soon|wake_fire|wake_list|wake_due|wake_cancel|wake_condition` + mode/symbol/side/qty/leverage/profit_target_ratio/position_id/close_all/instruction/in_seconds/trigger_at/condition/title/poll_interval/timeout_sec/status/task_id）；`core_engine.fetch_trade` op=`open/close/summary/detail/sim_round_step/wake_soon/wake_fire/wake_list/wake_due/wake_cancel/wake_condition`。

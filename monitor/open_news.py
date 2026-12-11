@@ -8,6 +8,7 @@ import logging
 import re
 from urllib.parse import quote
 
+import apiconfig
 from curl_cffi import requests as creq
 
 log = logging.getLogger("open_news")
@@ -26,8 +27,8 @@ def search(keyword, time_limit=None, max_results=60, timeout=20):
         return []
     if time_limit and time_limit in _SPAN:
         q = "%s when:%s" % (q, _SPAN[time_limit])
-    url = ("https://news.google.com/rss/search?q=%s&hl=en-US&gl=US&ceid=US:en"
-           % quote(q))
+    url = (str(apiconfig.get("news", "google_rss_url",
+            "https://news.google.com/rss/search?q=%s&hl=en-US&gl=US&ceid=US:en")) % quote(q))
     try:
         r = creq.get(url, headers={"User-Agent": UA}, impersonate="chrome",
                      timeout=timeout)

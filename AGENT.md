@@ -16,6 +16,7 @@
 路由逻辑（`monitor/agent_tree.py`）：
 - `route()` → `_llm_route()`（先 `_agent_context()` 读 AGENT.md 拼入 system prompt，再让 LLM 基于职责 + 可用 Agent 列表规划）→ 兜底 `_rule_route()`（`ROUTE_RULES` 关键词）。
 - `_agent_context()` 读 `ROOT/AGENT.md`，缺失/读取失败返回 `None` 并回退为仅用 `ALL_AGENTS` 键名 + `ROUTE_RULES`，不报错。
+- **模拟盘唯一交易决策者**：`ChiefAgent.run_sim_round(instruction, mode)` —— 触发一局 → 唤醒子 Agent 取情报 + 只读账户 → LLM 输出结构化交易决策（JSON）→ `trade_engine` 落地（确定性核算）→ 记决策链（intel→decision→mcp_call→execution）→ 高压强平/达标判断。子 Agent **禁止交易**（白名单只读），交易写接口唯一归 `ChiefAgent` / finance-macro MCP 的 trade 工具。
 
 ## 2. 核心铁律：精确计算层（Agents propose, typed code computes）
 
@@ -45,7 +46,7 @@
 
 详见 [monte_carlo_implementation.md](../monte_carlo_implementation.md)（实现详解）与 [monte_carlo_prompt.md](../monte_carlo_prompt.md)、[expectation_gap_prompt.md](../expectation_gap_prompt.md)（任务提示词）。
 
-## 3. 子 Agent（18 个，全部已实现：12 领域 + 6 宏观因子）
+## 3. 子 Agent（20 个，全部已实现：12 领域 + 6 宏观因子 + 宏观周期 + 模拟盘情报）
 
 ### FinanceNewsAgent — 金融新闻分析师
 - tools：`search_news`、`get_latest_news`
@@ -122,6 +123,11 @@
 - 职责：观察全球流动性、事件流动性、股市、黄金、基金，找出**相关性异常或逻辑背离**（规则 A/B/C：A 流动性收紧、B 避险升温、C 背离红色警告）。
 - 规则单一来源：`monitor/relationship.py`（确定性非 LLM），Agent 只判定不重算；WebUI factors 页 Tab3【宏观传导】同源复用。
 
+### SimTradeAgent — 模拟盘账户情报（只读，ALL_AGENTS 第 20 个）
+
+- `tools`：`["get_account_summary", "get_position_detail"]`（**仅只读**，读 `data/trade.db` 活跃模拟账户，为交易决策提供持仓现状）。
+- **禁止交易**：`open_position`/`close_position`/`sim_trade` **永不出现在白名单**；越权由 `BaseSubAgent._allowed` 抛 `PermissionError`（“无权调用”）。交易写接口唯一归 `ChiefAgent.run_sim_round()` / finance-macro MCP 的 trade 工具。
+
 ## 4. 高阶思维框架（ChiefAgent 铁律，隐式运用、输出用通俗中文）
 
 `_aggregate` 生成最终报告时强制注入以下原则（`THINKING_FRAMEWORK_PROMPT`）；所有数字必须来自工具真值，禁止自行计算或编造：
@@ -157,11 +163,18 @@
 - 送 LLM 前脱敏（战争 / 流血 / 死亡等硬词），避免国内模型 400。
 - 单 Agent 失败不影响其他；`ChiefAgent` 汇总不编造数据、不给具体投资建议。
 - **授权红线**：`Finance-Guru` 为 AGPL-3.0，**只借鉴模式、不复制代码**；`jiheng` 为 MIT 可复用。
-- **概率推演解读铁律**（2026-12-11 复盘 #3）：无漂移 GBM 的 ~50% 是**数学基准、不含事件信息**，
+- **概率推演解读铁律**（2026-12-11 复盘 #3）：无漂移/无事件冲击纯 GBM 的 ~50% 是**数学基准、不含事件信息**，
   **禁止输出"市场无方向/短期五五开"**；方向判断必须叠加 event_shock 后的概率（如鹰派 17.6% / 偏鸽 53.6%），
   并在报告标注"纯随机基准，不构成方向判断"。
+- **模拟盘铁律（2026-12-11 增，双轨制模拟交易）**：`ChiefAgent` 是唯一交易决策者；子 Agent **禁止交易**
+  （`SimTradeAgent` 白名单只读 `get_account_summary`/`get_position_detail`，调 `open/close/sim_trade` 抛 `PermissionError`）；
+  价格/净值/盈亏/保证金/强平/胜率全部由 `monitor/trade_engine.py` 确定性计算（Agents propose / typed code computes）；
+  取不到实时价 → fail-closed 拒单（`no_quote`，**绝不用估算价**）；合约乘数缺失 → `unknown_contract`（不猜）；
+  高压生存轨净值 ≤0.8×初始资金强平并结束、≥盈利目标止盈结束、到截止日期（`accounts.deadline`，可空）自动平仓结束 `deadline`；**全程模拟盘，无真实资金/经纪，仅供验证预测胜率，不构成投资建议**。
 - **就业解读铁律**（2026-12-11 复盘 #6/#11）：就业指标解读**必须看"持续申请（CCSA）vs 初请（ICSA）"分歧**；
-  持续申请失业金上行 = 软化早期信号（强于初请短期改善），方向判断以持续申请为准，避免只报初请的乐观读数。
+  持续申请失业金上行 = 软化早期信号（强于初请短期改善）；方向判断**以持续申请为准**——持续申请上行时，
+  即使初请改善（ICSA 下行）也报「软化早期信号（持续申请上行），就业韧性转弱」，**禁止输出「韧性尚存」**，
+  避免只报初请的乐观读数。
 
 ## 8. 项目约定摘要（重写时保留）
 
@@ -236,3 +249,4 @@
 - **多周期共振 + 宏观周期研究室（2026-12-10 增）**：`monitor/cycle_calc.py` 新建（纯函数 numpy 滤波）——康波/基钦/朱格拉/库兹涅茨相位由真实 FRED 序列（美实际 GDP `GDPC1` / 欧元区 `CLVMNACSCAB1GQEA19` / 日本 `JPNRGDPEXP` + 美联邦基金 `DFF` + M2 `M2SL` + 工商业贷款 `BUSLOANS` + 总信贷 `TOTLL` + 欧元区 HICP `CP0000EZ19M086NEST`）H-P / FFT 带通推导（`FRED_IDS` 追加 8 条 + `FRED_YOY` 加 `EZ_HICP_IDX→CPI_YOY_EZ`；新增 `get_series_full` 全量取数不受 400 限制）；达利欧债务周期（债务/GDP × 利率）与普林格阶段（增长×通胀×利率）为 typed code 规则判定；历史关键节点 6 个（1929/1973/1979/2000/2008/2020）硬编码事实库（`NODE_LIBRARY`），节点宏观状态按真实序列算。**康波在 79 年窗口无 FFT 频点** → H-P 大 λ 近似 + 置信度标「低」（covered 1.45，诚实 fail-closed 底线之上）。**MCP 第 12 工具 `macro_cycle(economies, with_curves, render_chart)`**——`core_engine.fetch_macro_cycle`（惰性加载 tools_api/cycle_calc）+ `mcp_server.macro_cycle`，返回多经济体（默认 18，9 个到当前 us/eu/jp/cn/de/uk/fr/kr/ca）相位/共振/节点 + 可选曲线/300 DPI 大图路径，数据不足 blocked。**WebUI 独立页 `/macro-cycle`**（base.html 导航 i-cycle + 模板 pages/macro_cycle.html + 图片路由 `/data-img` 挂 data/ 使大图 HTTP 可达）——相位快照卡片 + GDP 对比 ECharts + 相位雷达 ECharts + 300 DPI 大图 + 节点卡片；`MacroCycleAgent` 第 19 个子 Agent（`ROUTE_RULES` 周期/康波/共振/经济周期/大级别；`REPORT_SECTORS` 宏观与政策板块）。**经济体扩展（2026-12-10，从 3 个到 18 个）**：`tools_api.CYCLE_ECON_SOURCES`——**9 个到当前**：美/欧/日（FRED）+ **中国（东方财富 `RPT_ECONOMY_GDP` 累计同比重建季度实际指数 `ingest_cn_gdp_eastmoney`）** + 德/英（akshare 金十）+ 法/韩/加/澳/印尼（**OECD SDMX `DSD_NAMAIN1@DF_QNA,1.1` 季度实际 GDP 数量指数，到 2026Q3，`ingest_oecd_gdp`**）；**OECD 自动补齐（2026-12-10）**：`ingest_oecd_gdp` 自带限流感知节流——缺失期 30min / 维护期 24h 独立窗口（读 `source_health['oecd_gdp']` 的 updated_at，成功失败都记 → 限流后等待重试），缺失国优先、单次限 3 国，源滞后的国（如 MEX 停在 2021）归入维护走 24h 不空刷；已从 heavy 的 24h 节流中拆出、挂进 webapp 后台周期轮（`_run_bg_cycle`）+ 启动初始化，靠分轮幂等补齐/刷新。当前 **16 个经济体有数据**（+ 意/西/荷/瑞典/墨，OECD QNA 已补）。**OECD SDMX 踩坑**：13 维度 KEY 顺序 FREQ 第1位 / REF_AREA 第3位 / COUNTERPART_SECTOR 忱 `S1`，数据流版本 `1.1`；CSV 未按时间排序需自行排序；**限流严（约 5 请求/窗口 → 429）**，需退避 + 单次限抓 3 国幂等补齐（已有 ≥40 点的序列跳过不重抓）；各国参考年不同（GBR 2024 / FRA-KOR 2020）但周期分析用带通去均值，各经济体独立无坊。中国基钦/朱格拉/库兹涅茨可算（20 年，康波 fail-closed），普林格过热/扩张；意/西/荷/瑞典/墨/印尼/澳已由 OECD SDMX 补齐（现共 16 国到当前），印/巴非 OECD 成员且 FRED `NAEXKP01` 全 404 暂无季度源，均诚实 fail-closed。**踩坑：PRoot + uvicorn worker + OpenBLAS 多线程 segfault**（worker 变僵尸、服务 000）→ 启动需 `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1`；TestClient 触发 lifespan 后台线程同样 segfault，pytest 路由 200 用 curl 而非 TestClient。验收：pytest **120 passed**（新增 test_macro_cycle.py 8 用例）；页面三块渲染（canvas×2 + 大图 2400px 加载）+ `/data-img` 大图 HTTP 200。**路由兜底（2026-12-10 修）**：`ChiefAgent.route` 原优先 LLM 路由，LLM 对周期问题只选 MacroAgent、漏 MacroCycleAgent → 报告只有定性解读、拿不到 typed 相位；已加确定性兜底（指令含周期强意图词且缺 MacroCycleAgent 时强制追加），端到端报告现含相位摘要（库兹涅茨↓11.5%/朱格拉↓18.7%/基钦↓44.5%/康波↑95.1% + 达利欧 debt_to_gdp 0.1203，evidence_id quant_*）+ 13 Agent 唤醒。
 - **WebUI 体验修正（2026-12-10 增）：改名 / 文字换行 / 就业下拉**：① 页面更名——「宏观周期研究室」→「宏观周期」，改 `base.html` 侧边栏导航项 `item('/macro-cycle',...,'宏观周期')` + `main.py` `/macro-cycle` 路由 `title="宏观周期"`（代码内部注释不变）。② 长说明文字换行——根因：`.sec-note` 原 `white-space:nowrap`，宏观周期页的 section 说明极长（如「全部数值来自 cycle_calc 确定性计算…不造周期指数」），nowrap 使整段不折行，实测把页面横向撑到 533px（容器 412px，溢出 121px）；修法 `theme.css` `.sec-note` 去 `nowrap` + 加 `min-width:0`（flex/grid 内可收缩折行），短说明不受影响。实测溢出 121px→**0**，长说明折两行；全局生效（扫 `/macro-geo`/`/macro-cycle`/`/factors`/`/events` 页面级横向溢出均为 0，仅余受控 ellipsis）。③ 就业国家切换改下拉——`partials/macro_strip.html` 原为 11 个横向 `.chip`（radio）会撑宽页面，改为单个 `<select class="select" name="country" aria-label="选择国家/地区">`（US/CN/DE/FR/EU/JP/GB/KR/AU/CA/HK），保留 htmx（`hx-get=/partials/employment` + `hx-target=#emp-panel` + `hx-trigger="change from:select"` + `hx-include="closest form"`），与全站下拉范式（`.toolbar` 内 `.select`）一致。验收：py_compile + jinja 解析通过；重启后 `/`/`/macro-geo`/`/macro-cycle`/`/partials/employment` 均 200；浏览器实测选「中国」→ `#emp-panel` htmx 更新为中国就业数据（城镇调查失业率 4.1% 等）；页面横向溢出 0；侧边栏与页面标题均显「宏观周期」、研究室残留 0。
 - **周期页相位网格 + GDP 对比多选 + 注释校正（2026-12-11 增）**：① 相位快照窄屏截断修复——相位卡原用通用 `.stats`（`repeat(auto-fit,minmax(118px,1fr))`）+ `.stat-val` nowrap/ellipsis，窄屏下周期名/数值（如「库兹涅茨」「下行 15.0」）被截断；给相位网格加 `stats--phase` 类，theme.css 用 `.stats.stats--phase`（提高特异性，否则被早定义的 `.stats` 带的 `display:grid` 压掉）固定 2 列 + `@media(max-width:560px)` 改单列 + `.stat-val` 16px。实测 412px 视口相位网格变单列（160px）、截断数 **0**。② GDP 对比图经济体多选——后端 `_macro_cycle_ctx` 改 `get_cycle_curves(economies=list(CYCLE_ECON_SOURCES))` 返回全部 18 经济体曲线（in/br 虽当前相位 fail-closed 但有可绘 GDP 序列，也 ok）；前端加「经济体多选」下拉（按钮 `.gdp-picker-btn` + 勾选面板 `.gdp-picker-panel`，JS 由 curves 动态生成 18 个 checkbox，默认勾选核心 9 国，勾选变更即时 `setOption(option,true)` 重绘 + 标签「已选 N 个经济体」，点外部关闭 + `aria-expanded`）。浏览器实测：面板 18 选项、默认勾 9、勾选澳大利亚→图表 series 9→10、标签更新、点外部关闭、页面溢出 0。③ 300 DPI 大图仍以美国为锚（`render_macro_cycle_chart(us)`，上板美国GDP+下板相位曲线+未来区间），做多国选择需重写渲染器，本次不动。④ `tools_api.py` 旧注释校正——`CYCLE_ECON_SOURCES`/`quant_cycle_phase` 原标「fr/kr/ca/in/it/es/nl/se/br/mx/id FRED OECD MEI 停 2023Q3 当前不可算」已过时，改为「fr/kr/ca/it/es/nl/se/mx/id/au 经 OECD SDMX 到当前；in/br 非 OECD/无季度源 fail-closed」。验收：py_compile/jinja 解析通过；pytest **119 passed**（1 failed=test_ingest_macro_calendar_mock 既有无关）；重启后 /macro-cycle 200，curves 含 18 经济体。
+- **双轨制模拟交易子系统（2026-12-11 增，全新子系统）**：闭环「子 Agent 取情报+只读账户 → ChiefAgent LLM 结构化决策 → Python 确定性落地 → 记决策链 → 高压强平/达标」。`SimTradeAgent` 第 20 个子 Agent（只读 `get_account_summary`/`get_position_detail`，禁交易）；`monitor/trade_engine.py`（SQLite `data/trade.db`：`accounts`/`positions`/`closed_trades`/`sim_runs`/`events`；合约乘数表；杠杆 clamp[1,30]；fail-closed no_quote；`high_pressure` 净值≤0.8×初始强平 stop_loss、≥盈利目标止盈 target_reached；`unlimited` 不设强平）；MCP 暴露：`finance_macro/mcp_server.py` 1 个统一入口 `sim_trade`（action=open|close|summary|detail|sim_round_step|wake_soon|wake_fire|wake_list|wake_due|wake_cancel|wake_condition）（`core_engine.fetch_trade` 惰性加载 `monitor/trade_engine.py`，**并入 `finance-macro` server 共 13 工具**，单一 MCP 入口；无活跃账户 `no_active_account`）；`agent_tree.py ChiefAgent.run_sim_round()`（决策链 events：intel→decision→mcp_call→execution）。验收：`tests/test_trade_engine.py` **16/16**（白名单只读/越权 PermissionError/全局无写函数/按合约类保证金/杠杆 clamp/fail-closed/强平/达标/胜率）；`monitor/tests/` 全量 **154 passed**；编排冒烟通过（打桩价+打桩 _chat）。**WebUI `/sim-trade`**（`templates/pages/sim_trade.html`：免责声明+**双 tab 切换**（复用全局 `.seg` 分段控件 `bindSegs`）+5s 轮询；`tab=unlimited` **无限资金轨**直接买入/平仓（`/api/sim-trade/buy`、`/api/sim-trade/close`，无活跃局时首笔买入自动建无限账户，无资金/强平约束）；`tab=high_pressure` **高压生存轨**手动创建一局（初始资金/目标盈利%/截止日期 `/api/sim-trade/start`）+跑一步决策（`/api/sim-trade/step`）；共用活跃账户，`/partials/sim-trade-live?tab=` 渲染对应面板；侧栏入口；**自动交易已移除（2026-12-11 依 T22 落地）**——交易全权由人工（WebUI 买卖/平仓）或 AI 决策触发（`/api/sim-trade/step` 手动推演一步、MCP `sim_trade(action="sim_round_step")`），不再有每 10 分钟自动开/平仓的守护线程）。**仅供验证预测胜率，不构成投资建议**。

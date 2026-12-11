@@ -121,6 +121,18 @@ MCP server 提供 5 个金融工具，让 AI 助手直接查询行情/新闻/政
 | `fx_currencies` | — | 可换算币种清单（usable / all / pairs 中文表 / names 中文名） |
 | `relationship_matrix` | hours, watched | 跨资产关系矩阵（流动性状态 + 规则 A/B/C 触发 + 传导链图 + 监控标的 + 黄金/纳指相关性；watched 逗号分隔标的覆盖默认监控组合） |
 
+### 2.5 模拟盘交易与唤醒（sim_trade 统一入口，action 分发）
+
+AI 可用 MCP 工具设定一个**一次性**唤醒任务（到指定时间或条件满足时唤醒 AI Agent 一次）：
+
+| 工具 | 参数 | 说明 |
+|---|---|---|
+| `sim_trade` | action（open/close/summary/detail/sim_round_step/wake_soon/wake_fire/wake_list/wake_due/wake_cancel/wake_condition）+ mode/symbol/side/qty/leverage/profit_target_ratio/position_id/close_all/instruction/in_seconds/trigger_at/condition/title/poll_interval/timeout_sec/status/task_id | 模拟盘**统一入口**（双轨制）：交易（open/close/summary/detail/sim_round_step）+ 一次性唤醒（wake_soon/wake_fire/wake_list/wake_due/wake_cancel/wake_condition），按 action 分发，单一 MCP 工具 |
+
+**唤醒机制（重要）**：MCP 服务端**不能**主动唤醒 AI（协议约束，服务端只能响应客户端调用）。因此调用 `sim_trade(action="wake_soon", ...)` 后，AI 需再用**内置 terminal 工具**起一个后台任务：`terminal action=start、notify=true、command="sleep <sleep_seconds>"、title="wake-<task_id>"`。任务结束时 AiCode 自动通知 AI 会话（即**唤醒一次**）→ AI 执行 `instruction` → 调 `sim_trade(action="wake_fire", task_id=...)` 标记。**一次性**：到点触发一次即完成；多个任务各自独立。若后台任务因进程重启丢失，AI 启动 / 轮询时调 `sim_trade(action="wake_due")` 补触发。
+
+**条件唤醒（`sim_trade(action="wake_condition", condition=..., instruction=...)`）**：监控条件满足时唤醒 AI 一次。`condition` 支持数值比较（`{"metric":"price","symbol":"NVDA","op":">","value":150}`、`{"metric":"gold_spot","op":">","value":3800}`、`{"metric":"vix","op":">","value":25}`、`{"metric":"fedwatch_hike","op":">","value":90}`、`{"metric":"equity","account_mode":"high_pressure","op":"<","value":90000}`）与等值判定（`{"metric":"liquidity_state","equals":"紧缩"}`）。调用后 AI 用内置 `terminal` 起后台任务：`command="<返回的 poll_command>"、notify=true、title="wake-<task_id>"`——脚本每 `poll_interval` 秒判定，条件满足 → exit 0 → AiCode 通知唤醒一次；`timeout_sec>0` 超时则 exit 1（不触发）。取不到监控数据 fail-closed（不误触发）。
+
 ### 3. 启用 / 验证
 
 - 改 `mcp.json` 后**新开会话**生效（MCP 配置下一次会话加载）。
@@ -141,12 +153,17 @@ api.yml 段落：
 | 段 | 内容 | 说明 |
 |---|---|---|
 | `llm` | base_url / api_key / model | 新闻多空标注 + 报告汇总；留空=不可用（analyzer 自动禁用 / 报告规则降级） |
-| `gold` | base_url / api_key | 现货免 key；OHLC 日线历史需 key |
+| `gold` | base_url / spot_url / spot_base / sina_quote_url / sina_daily_url / em_secid / em_minute_hosts / em_minute_path | 伦敦金现货（新浪 hf_XAU 主源 + gold-api 回退）+ 全量日K + 东财分钟K（分时；被墙时回退本地自建采集，见「七、1」） |
 | `sp500` | base_url / series_id | FRED 日线（免 key） |
-| `sina` | realtime_url / referer | A股/美股行情 + 日K（免 key） |
-| `eastmoney` | nav_url / kline_url / nav_referer | 基金净值 / ETF 日K（免 key） |
-| `macro` | fred_csv / vix_csv / ff_calendar / wscn_lives | 宏观数据源（FRED/VIX/日历/华尔街见闻） |
-| `news` | base_url / referer / keyword / gdelt_keyword / feeds / policy_feeds / global_feeds | 新闻源（新浪 7x24 + 华尔街见闻 + RSS）；feeds 非空则覆盖内置 RSS |
+| `sina` | realtime_url / referer / cn_detail_url / us_daily_url / futures_daily_url / roll_url | A股/美股行情 + 日K + A股详情 + 期货日K + 新闻滚动（免 key） |
+| `eastmoney` | nav_url / kline_url / nav_referer / fund_gz_url / fund_home_url / datacenter_url / quote_referer / fx_kline_url / fx_list_url | 基金净值/估值 / ETF 日K / 数据中心 / 外汇日K（免 key；fx_kline 勿改 HTTPS，被 reset） |
+| `tencent` | hk_kline_url | 港股日K（免 key；`param=%s,day,,,%d,qfq` 模板） |
+| `cme` | fedwatch_url / fedwatch_home_url / cme_home_url | CME FedWatch 加息概率（数据接口 + Referer/Origin） |
+| `net` | ip_url | 出口 IP 自检（告警） |
+| `macro` | fred_csv / vix_csv / ff_calendar / wscn_lives / eurostat_url / oecd_url / legulegu_url / legulegu_sz50_url / legulegu_index_url / wscn_macrodatas_url | 宏观数据源（FRED/VIX/日历/华尔街见闻/Eurostat/OECD/乐咕） |
+| `news` | base_url / referer / keyword / gdelt_keyword / google_rss_url / algolia_url / jin10_url / gdelt_url / feeds / mcp_feeds / policy_feeds / global_feeds | 新闻源（新浪 7x24 + 华尔街见闻 + RSS + Google/GDELT/金十）；feeds 非空则覆盖内置 RSS |
+| `policy` | pbc_url / mof_url / gov_url / treasury_url / gov_search_url / fed_news_url / fed_speeches_url / ecb_news_url / boj_news_url / boe_news_url / whitehouse_url | 政策源（央行/政府/海外官方 RSS） |
+| `yahoo` | enabled / chart_url | Yahoo Finance（本容器被墙 403，enabled=false 仅记录） |
 
 > ⚠️ 安全提醒：`api.yml` 含明文 API 密钥且**已被 git 跟踪**（`git ls-files` 可见）。若已 push 到远端，密钥视为已泄露，建议更换密钥并 `git rm --cached api.yml`（保留本地文件）后仅提交配置模板。config.yml 不含密钥，可正常入库。
 
@@ -156,7 +173,7 @@ api.yml 段落：
 
 ### 1. 多因子 Agent（agent_tree.py）
 
-18 个子 Agent（12 领域 + 6 因子，含 CrossAssetAgent 跨资产传导）由 ChiefAgent 并行调度，经证据总线汇总为四板块报告（宏观 / 地缘 / 大类资产 / 事件）。**Agents propose, typed code computes**：Agent/LLM 绝不心算或造数，数据不足 fail-closed。跨资产规则（A 流动性收紧 / B 避险升温 / C 背离警告）为确定性 `monitor/relationship.py` 单一来源，Agent 只判定不重算。
+20 个子 Agent（12 领域 + 6 因子 + 宏观周期 + 模拟盘情报，含 CrossAssetAgent 跨资产传导）由 ChiefAgent 并行调度，经证据总线汇总为四板块报告（宏观 / 地缘 / 大类资产 / 事件）。**Agents propose, typed code computes**：Agent/LLM 绝不心算或造数，数据不足 fail-closed。跨资产规则（A 流动性收紧 / B 避险升温 / C 背离警告）为确定性 `monitor/relationship.py` 单一来源，Agent 只判定不重算。
 
 ```bash
 cd ~/workspace/monitor
@@ -165,7 +182,20 @@ cd ~/workspace/monitor
 
 > 须 `cd monitor` 运行（`import tools_api` 为目录导入）。
 
-### 2. CLI（finance_macro）
+### 2. 双轨制模拟交易（trade_engine.py，经 finance-macro MCP 暴露）
+
+闭环：子 Agent 取情报 + 只读账户 → `ChiefAgent.run_sim_round()` 让 LLM 输出**结构化**交易决策（JSON）→ Python `trade_engine` **确定性**落地（合约乘数/保证金/杠杆/净值/盈亏）→ 记决策链（`events`）→ 高压强平/达标判断。**权限隔离**：`SimTradeAgent`（第 20 个）白名单只读 `get_account_summary`/`get_position_detail`，调 `open/close/sim_trade` 抛 `PermissionError`；交易写接口唯一归 `ChiefAgent` / finance-macro MCP 的 trade 工具。价格取不到时 fail-closed 拒单（`no_quote`，绝不用估算价）。
+
+- **双轨制**：`high_pressure`（净值 ≤0.8×初始资金强平 `stop_loss` / ≥盈利目标止盈 `target_reached` / **到截止日期自动平仓结束 `deadline`** / 账户级杠杆锁定）；`unlimited`（忽略资金约束、不设强平）。
+- **合约乘数**：`USDCNY=X`=100000·杠杆20；`GC=F`/`CL=F`=100·1000·杠杆10；`AAPL`/`BTC-USD`=1·杠杆默认5。杠杆 clamp[1,30]。
+- **存储**：SQLite `data/trade.db`（`accounts`/`positions`/`closed_trades`/`sim_runs`/`events`）。
+- **MCP**：并入 `finance-macro` server（**13 工具**，其中模拟盘 1 个统一入口 `sim_trade`：`action=open|close|summary|detail|sim_round_step|wake_soon|wake_fire|wake_list|wake_due|wake_cancel|wake_condition` + mode/symbol/side/qty/leverage/profit_target_ratio/position_id/close_all/instruction/in_seconds/trigger_at/condition/title/poll_interval/timeout_sec/status/task_id；`core_engine.fetch_trade` 惰性加载 `monitor/trade_engine.py`，单一 MCP 入口，无独立 server）。
+- **WebUI**：`/sim-trade` 页（免责声明 + **双 tab 切换**：`unlimited` 无限资金轨直接买入/平仓、`high_pressure` 高压轨手动创建一局含初始资金/目标盈利%/截止日期后跑决策 + 5s 轮询账户与决策链）。
+- **测试**：`tests/test_trade_engine.py`（权限铁律 + 保证金 + 杠杆 + fail-closed + 强平/达标 + 胜率）。
+
+> ⚠️ 模拟盘，无真实资金/经纪，仅供验证预测胜率，**不构成投资建议**。
+
+### 3. CLI（finance_macro）
 
 ```bash
 cd ~/workspace/finance_macro
@@ -199,6 +229,7 @@ cd ~/workspace/finance_macro
 - **akshare 部分接口不可用**：`*_sina` 日线/指数接口报 `libmini_racer.so` 重定位错误（PRoot/musl），A股/港股日线走东财 push2 限流；可用 `stock_zh_a_spot_sina`（爬 70 页全市场快照，13.7s）。
 - **被墙/受限**：Yahoo Finance（403）、Google News/Reuters/BBC（超时）、雪球（WAF）、东财 7x24（567）、财联社（404）。
 - **可达**：新浪财经 7x24（zhibo.sina.com.cn）、FXStreet、CNBC、MarketWatch、FRED、gold-api、CBOE VIX。
+- **黄金分钟级（分时）无可用外部源**：东财 `push2his.eastmoney.com` K线接口整体被墙（HTTPS curl 56 / HTTP curl 52，连早前可用的 `119.USDEUR` 也挂）、新浪 `GlobalFuturesMinKLine` 返回空、Yahoo 403、yfinance 限流、Stooq / gold-api 无历史分钟。→ **自建分时采集**：`monitor/market_data.py` 用可达的新浪 `hf_XAU` 实时现货逐分钟落库 `data/gold_minute.db`，`gold_intraday` 东财失败时回退本地序列（`/trends` 分时视图可见，图表带「本地自建分时」标注）。**只有从开始采集起逐分钟积累的数据，无历史分钟**；东财恢复后自动优先用真实历史分钟，无需改代码。后台采集线程间隔 `GOLD_MINUTE_SEC=60`（`GOLD_MINUTE_BG=0` 关闭）；接口 URL 集中在 `api.yml [gold]`。
 - 单源失败只记 `source_health`，不拖垮整轮。
 
 ### 2. 容器限制
@@ -226,7 +257,7 @@ cd ~/workspace/finance_macro
 
 ```bash
 cd ~/workspace/monitor
-/root/monitor-venv/bin/python -m pytest tests/ -q   # 期望 82 passed
+/root/monitor-venv/bin/python -m pytest tests/ -q   # 期望 154 passed（含 test_trade_engine.py 交易子系统 16 用例）
 ```
 
 ### 6. 服务端异常告警（WebUI 弹通知）
@@ -256,7 +287,7 @@ cd ~/workspace/monitor
   - **规避**：抓日K 已降速（0.4s/只）；封禁期间**不要反复刷**同一接口，以免封更久。
 - **yfinance 限流**：`YFRateLimitError` 频繁，已自动回退新浪（`gb_` 个股 / `hf_` 商品 / 指数）；会弹 warn 告警，**回退后数据可用，无需处理**。
 - **GDELT 429**：公共 API 对本 IP 持续 429，新闻 tone 长期为空属正常；重试间隔 ≥5s。
-- **东财 push2his**：本环境只解析到 IPv6，境内无 IPv6 → 不可达；商品历史已改新浪源。
+- **东财 push2his**：K线接口整体不可达（HTTPS curl 56 / HTTP curl 52，2026-12-11 复测连早前可用的 `119.USDEUR` 也挂——「协议必须用 HTTP」的结论已失效）；商品历史改新浪源、**黄金分钟线改自建采集**（见「七、1」）。基金日K 走 `api.fund.eastmoney.com`（不同域名，仍可用）。
 - **akshare mini_racer**：musl/PRoot 下报 `OSError: Error relocating libmini_racer.so`，akshare 基本不可用；只有 `stock_zh_a_spot_sina` 能跑（爬 70 页全市场，过重，不做常规源）。
 - **热重载是 StatReload**：本环境未装 watchfiles，uvicorn 用 `--reload --reload-dir` 时退化为 StatReload（轮询 mtime），**检测有秒级延迟**；改了代码没生效可 `touch` 该 .py 强制触发。
 
@@ -285,4 +316,5 @@ cd ~/workspace/monitor
 | 弹「数据源限流」告警 | 源方限流（yfinance/GDELT 等），已自动回退新浪；告警只是提示，不影响数据展示 |
 | 弹绿色「已恢复」通知 | 该源由失败转为正常（`source_health` 状态翻转自动触发），**无需处理**；去 `/sources` 可看全部源当前状态 |
 | 某源长期不更新 | 去 `/sources` 看「陈旧」计数与最后更新时间；陈旧记录超 24h 未更新会淡化显示 |
+| 分时图无数据 / 只有几个点 | 外部分钟源全被墙，已改本地自建采集（新浪现货逐分钟），从开始采集起积累；服务关闭的时段会空档。东财恢复后自动切回真实历史分钟（见「七、1」） |
 | 港股日K 暂无数据 | 腾讯 ifzq 被 WAF 封 → 换出口网络后下轮 stock_engine 自动补抓（见「七、7」） |

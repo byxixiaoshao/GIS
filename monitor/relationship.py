@@ -8,6 +8,7 @@ import json
 import threading
 import time
 
+import apiconfig
 import server_config
 
 # 规则 C「美元指数暴涨」日内阈值（%）
@@ -287,8 +288,8 @@ def _sina_quote(symbol):
         return None
     try:
         req = urllib.request.Request(
-            "https://hq.sinajs.cn/list=" + code,
-            headers={"Referer": "https://finance.sina.com.cn/"})
+            str(apiconfig.get("sina", "realtime_url", "https://hq.sinajs.cn/list=")) + code,
+            headers={"Referer": str(apiconfig.get("sina", "referer", "https://finance.sina.com.cn/"))})
         txt = urllib.request.urlopen(req, timeout=8).read().decode("gbk", "ignore")
     except Exception:
         return None

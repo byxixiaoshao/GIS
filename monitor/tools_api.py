@@ -27,6 +27,7 @@ from curl_cffi import requests as creq
 # 复用同目录既有引擎（按文件名顶层导入，与 monitor 其它模块一致）
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import alerts
+import apiconfig
 import server_config
 import timeutil
 import fund_engine as fe
@@ -43,6 +44,12 @@ if FINANCE_MACRO_DIR not in sys.path:
 
 DATA_DIR = os.path.join(ROOT, "data")
 DB_PATH = os.path.join(DATA_DIR, "tools.db")
+
+# 接口 URL 统一走 api.yml（缺省=原硬编码值）
+_SINA_URL = str(apiconfig.get("sina", "realtime_url", "https://hq.sinajs.cn/list="))
+_WSCN_MACRO_URL = str(apiconfig.get("macro", "wscn_macrodatas_url",
+                       "https://api-one-wscn.awtmt.com/apiv1/finance/macrodatas"))
+_CME_BASE = str(apiconfig.get("cme", "fedwatch_url", "https://cmegroup-tools.quikstrike.net"))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("tools_api")
@@ -464,7 +471,7 @@ GLOBAL_INSTRUMENTS_DB = [
 def _sina_global_quote(inst):
     """新浪回退取单个全球标的（指数或港股），返回 dict 或 None。"""
     try:
-        r = creq.get("https://hq.sinajs.cn/list=" + inst["sina"],
+        r = creq.get(_SINA_URL + inst["sina"],
                      headers=se.HEADERS, impersonate="chrome", timeout=10)
         r.encoding = "gbk"
         p = r.text.split('"')[1].split(",")
@@ -978,7 +985,8 @@ def _sina_global_hist(code):
     if ent and now - ent["ts"] < _SINA_GLOBAL_HIST_TTL:
         return ent["data"]
     try:
-        url = ("https://stock.finance.sina.com.cn/futures/api/jsonp.php/"
+        url = (str(apiconfig.get("sina", "futures_daily_url",
+                "https://stock.finance.sina.com.cn/futures/api/jsonp.php/")) +
                "var%20_=/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=" + sym)
         r = creq.get(url, timeout=15)
         t = r.text
@@ -1068,7 +1076,7 @@ def _fetch_commodity_sina(meta):
     sina, sym, name = meta["sina"], meta["symbol"], meta["name"]
     factor = meta.get("sina_factor", 1.0)
     try:
-        r = creq.get("https://hq.sinajs.cn/list=" + sina, headers=se.HEADERS,
+        r = creq.get(_SINA_URL + sina, headers=se.HEADERS,
                      impersonate="chrome", timeout=10)
         r.encoding = "gbk"
         p = r.text.split('"')[1].split(",")
@@ -1160,7 +1168,7 @@ _FOREX_PAIRS = [
 def _sina_idx(sina, sym, name):
     """新浪全球指数回退：hq_str_XX="名称,最新,涨跌点,涨跌幅,..."。"""
     try:
-        r = creq.get("https://hq.sinajs.cn/list=" + sina, headers=se.HEADERS,
+        r = creq.get(_SINA_URL + sina, headers=se.HEADERS,
                      impersonate="chrome", timeout=10)
         r.encoding = "gbk"
         p = r.text.split('"')[1].split(",")
@@ -1176,7 +1184,7 @@ def _sina_idx(sina, sym, name):
 def _sina_hk(sina, sym, name):
     """新浪港股回退：hq_str_hkXXXXX="EN,中文名,昨收,开,高,低,最新,涨跌额,涨跌幅,..."。"""
     try:
-        r = creq.get("https://hq.sinajs.cn/list=" + sina, headers=se.HEADERS,
+        r = creq.get(_SINA_URL + sina, headers=se.HEADERS,
                      impersonate="chrome", timeout=10)
         r.encoding = "gbk"
         p = r.text.split('"')[1].split(",")
@@ -1189,10 +1197,118 @@ def _sina_hk(sina, sym, name):
                 "change_pct": None, "source": "error"}
 
 
+def _sina_cn_quote(code):
+    """新浪 A股/ETF 实时价回退：hq_str_shXXXXXX="名称,今开,昨收,最新,最高,最低,..."。
+
+    供 trade_engine / monte_carlo 在 search_asset（本地库）查不到时取实时价，
+    修「查得到价却买不到/拟算不了」（债基/货基/小盘 ETF 不在本地宇宙库）。
+    T1 缓存：成功写入 cache 表；新浪失败时回退最近缓存价并标 stale=True（休市/限流仍可拟算）。
+    code: sh/sz+6位 或裸 6 位（5/6 开头→sh，其余→sz）。返回 (price, prev, name, stale) 或 None。
+    """
+    c = str(code or "").strip().lower()
+    if re.fullmatch(r"\d{6}", c):
+        c = ("sh" if c[0] in ("5", "6") else "sz") + c
+    if not re.fullmatch(r"(sh|sz)\d{6}", c):
+        return None
+    ckey = "px_cn_" + c
+    try:
+        r = creq.get(_SINA_URL + c, headers=se.HEADERS,
+                     impersonate="chrome", timeout=10)
+        r.encoding = "gbk"
+        p = r.text.split('"')[1].split(",")
+        if not p or not p[0]:
+            return None  # 无效代码新浪返回空名称
+        price, prev = float(p[3]), float(p[2])
+        if price <= 0:
+            return None
+        _consensus_cache_set(ckey, {"price": price, "prev": prev, "name": p[0]})
+        return (price, prev, p[0], False)
+    except Exception as e:
+        log.warning("A股/ETF 实时价回退失败 %s: %s", code, e)
+        cached = _consensus_cache_get(ckey, ttl=10 * 86400)  # 最近价长 TTL，仅作降级
+        if cached and cached.get("price"):
+            log.info("A股/ETF %s 使用缓存价（stale）: %s", code, cached.get("price"))
+            return (float(cached["price"]), float(cached.get("prev") or cached["price"]),
+                    cached.get("name") or c, True)
+        return None
+
+
+def _sina_us_quote(symbol):
+    """新浪美股/ETF 实时价回退：hq_str_gb_XXX="名称,最新,涨跌幅%,时间,..."。
+
+    供 trade_engine 在 search_asset（本地库）查不到价时取美股实时价，修 T19「MCP 进程
+    取得到、直连取不到」的报价源不一致。与 _sina_cn_quote 同规则：成功写 cache 表，
+    新浪失败时回退最近缓存价并标 stale=True。p[2]=涨跌幅%，prev=price/(1+chg/100)。
+    返回 (price, prev, name, stale) 或 None。
+    """
+    sym = str(symbol or "").strip().upper()
+    if not re.fullmatch(r"[A-Z0-9.\-]{1,12}", sym) or sym.startswith(("SH", "SZ")):
+        return None
+    ckey = "px_us_" + sym
+    try:
+        # 新浪 gb_ 接口要求小写代码（gb_AAPL 返回空，gb_aapl 才有数据）
+        r = creq.get(_SINA_URL + "gb_" + sym.lower(), headers=se.HEADERS,
+                     impersonate="chrome", timeout=10)
+        r.encoding = "gbk"
+        p = r.text.split('"')[1].split(",")
+        if not p or not p[0]:
+            return None
+        price, chg = float(p[1]), float(p[2])
+        if price <= 0:
+            return None
+        prev = price / (1 + chg / 100) if chg else price
+        _consensus_cache_set(ckey, {"price": price, "prev": prev, "name": p[0]})
+        return (price, prev, p[0], False)
+    except Exception as e:
+        log.warning("美股实时价回退失败 %s: %s", symbol, e)
+        cached = _consensus_cache_get(ckey, ttl=10 * 86400)
+        if cached and cached.get("price"):
+            log.info("美股 %s 使用缓存价（stale）: %s", symbol, cached.get("price"))
+            return (float(cached["price"]), float(cached.get("prev") or cached["price"]),
+                    cached.get("name") or sym, True)
+        return None
+
+
+def _sina_hk_quote(symbol):
+    """新浪港股实时价回退：hq_str_rt_hkXXXXX="EN,中文名,昨收,开,高,低,最新,涨跌额,涨跌幅,..."。
+
+    供 trade_engine 在 search_asset 查不到价时取港股实时价（T19 报价源一致）。返回
+    (price, prev, name, stale) 或 None。裸 5 位自动补 hk 前缀；00700.HK 去后缀。
+    """
+    h = str(symbol or "").strip().upper()
+    if h.endswith(".HK"):
+        h = h[:-3]
+    if re.fullmatch(r"\d{5}", h):
+        h = "hk" + h
+    if not re.fullmatch(r"hk\d{5}", h):
+        return None
+    ckey = "px_hk_" + h
+    try:
+        r = creq.get(_SINA_URL + "rt_" + h, headers=se.HEADERS,
+                     impersonate="chrome", timeout=10)
+        r.encoding = "gbk"
+        p = r.text.split('"')[1].split(",")
+        if not p or not p[1]:
+            return None
+        price, prev = float(p[6]), float(p[2])
+        if price <= 0:
+            return None
+        _consensus_cache_set(ckey, {"price": price, "prev": prev, "name": p[1] or p[0]})
+        return (price, prev, p[1] or p[0], False)
+    except Exception as e:
+        log.warning("港股实时价回退失败 %s: %s", symbol, e)
+        cached = _consensus_cache_get(ckey, ttl=10 * 86400)
+        if cached and cached.get("price"):
+            log.info("港股 %s 使用缓存价（stale）: %s", symbol, cached.get("price"))
+            return (float(cached["price"]), float(cached.get("prev") or cached["price"]),
+                    cached.get("name") or h, True)
+        return None
+
+
 def _sina_fx(sina, sym, name, note):
     """新浪外汇回退：hq_str_fx_X="时间,昨收,开,最新,最高,最低,..."。"""
     try:
-        r = creq.get("https://hq.sinajs.cn/list=" + sina, headers=se.HEADERS,
+        r = creq.get(_SINA_URL + sina, headers=se.HEADERS,
                      impersonate="chrome", timeout=10)
         r.encoding = "gbk"
         p = r.text.split('"')[1].split(",")
@@ -1303,7 +1419,7 @@ def _sina_liquidity(sym):
     if not spec:
         return None
     try:
-        r = creq.get("https://hq.sinajs.cn/list=" + spec["sina"],
+        r = creq.get(_SINA_URL + spec["sina"],
                      headers=se.HEADERS, impersonate="chrome", timeout=8)
         r.encoding = "gbk"
         p = r.text.split('"')[1].split(",")
@@ -1606,7 +1722,7 @@ def get_tech_news(limit=10):
     now = timeutil.now_local()
     query = " OR ".join(["AI", "semiconductor", "chip", "tech breakthrough"])
     try:
-        r = creq.get("https://hn.algolia.com/api/v1/search",
+        r = creq.get(str(apiconfig.get("news", "algolia_url", "https://hn.algolia.com/api/v1/search")),
                      params={"query": query, "tags": "story",
                              "hitsPerPage": min(50, limit * 3)},
                      timeout=10, impersonate="chrome")
@@ -1812,6 +1928,10 @@ def _asset_hist_closes(asset, days):
     if closes:
         return closes
     key = (asset or "").upper().replace("=F", "")
+    # 裸 6 位 A股/ETF 代码规范到 sh/sz 前缀（5/6 开→sh，其余→sz），
+    # 否则 A股分支正则 (SH|SZ)\d{6} 不匹配、误入美股分支返回空（如 159915/511010）。
+    if re.fullmatch(r"\d{6}", key):
+        key = ("SH" if key[0] in ("5", "6") else "SZ") + key
     for code, sym in _SINA_GLOBAL_SYMBOL.items():
         if sym.upper() == key:
             return [c for _, c in _sina_global_hist(code)]
@@ -1920,7 +2040,6 @@ def quant_monte_carlo(current_price, volatility, days=7, simulations=10000,
 # 分工（用户确认，不混用）：宏观日历 = 绝对预期差（forecast vs actual，typed 判定）；
 # 新闻文本 = 辅助判断市场情绪偏向（鹰/鸽 + FedWatch 加息概率）。任一真值缺失 → blocked，
 # 绝不回退 LLM 填补（防幻觉铁律）。
-_WSCN_MACRO_URL = "https://api-one-wscn.awtmt.com/apiv1/finance/macrodatas"
 
 # 事件类型 → 宏观日历匹配规则（country + title 关键词）+ gap 口径 + 新闻检索词
 _CONSENSUS_EVENT_RULES = {
@@ -2340,14 +2459,13 @@ def get_employment_divergence(country="us"):
 #   /User/QuikStrikeTools.aspx（取会话 insid/qsid）→ /User/QuikStrikeView.aspx（概率表 HTML）。
 # 风控（FEDWATCH_STRESS_TEST.md）：必带 Referer/Origin（缺失 100% 被拒）；有效 QPS≤5；
 #   单会话复用（不并发打 Tools.aspx）；失败退避 2s/4s/8s + error_page/5xx 重新初始化会话。
-_CME_BASE = "https://cmegroup-tools.quikstrike.net"
 _CME_VIEWITEM = "IntegratedFedWatchTool"
 _CME_UID = "lwolf"
 _CME_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
            "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 _CME_HEADERS = {"User-Agent": _CME_UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-                "Referer": "https://www.cmegroup.cn/fed-watch/",
-                "Origin": "https://www.cmegroup.cn"}
+                "Referer": str(apiconfig.get("cme", "fedwatch_home_url", "https://www.cmegroup.cn/fed-watch/")),
+                "Origin": str(apiconfig.get("cme", "cme_home_url", "https://www.cmegroup.cn"))}
 _CME_BACKOFFS = (2.0, 4.0, 8.0)
 _FEDWATCH_CACHE_KEY = "cme_fedwatch_consensus"
 _FEDWATCH_CACHE_TTL = 3 * 3600.0   # 3h（用户确认；远大于 QuikStrike 60s 刷新，出站频率≈1/3h）
@@ -2658,6 +2776,52 @@ def get_cycle_curves(series_id="US_GDP_REAL", economies=None):
         if out[eid].get("status") == "ok":
             out[eid]["name"] = econ_map.get(eid, (sid, sid))[1]
     return json.dumps(out, ensure_ascii=False)
+
+
+# ---------------- 模拟交易只读桥接（供子 Agent 白名单）----------------
+# 铁律：这里只暴露“只读”账户/持仓汇总，供子 Agent 提供背景信息；
+# 绝不暴露 open/close/trade 写接口（写权限仅归 ChiefAgent/finance-macro MCP 的 trade 工具）。
+
+
+def get_account_summary():
+    """当前活跃模拟账户概览（只读）：现金/净值/总盈亏/胜率/模式/止损线。
+
+    子 Agent 用于只读总结持仓背景，不含任何交易动作。无活跃账户 → found=False。
+    """
+    try:
+        import trade_engine as te
+        acc = te.get_active_account()
+        if not acc:
+            return {"found": False, "note": "无活跃模拟账户"}
+        s = te.account_summary(acc["id"])
+        if s.get("status") != "ok":
+            return {"found": False, "note": s.get("reason", "unavailable")}
+        return {"found": True, "account_id": s["account_id"], "mode": s["mode"],
+                "initial_capital": s["initial_capital"], "cash": s["cash"],
+                "equity": s["equity"], "total_pnl": s["total_pnl"],
+                "pnl_pct": s["pnl_pct"], "win_rate": s["win_rate"],
+                "closed_count": s["closed_count"], "open_positions": s["open_positions"],
+                "stop_loss_line": s["stop_loss_line"], "profit_target": s["profit_target"],
+                "note": "模拟盘，仅供验证预测胜率，不构成投资建议"}
+    except Exception as e:
+        return {"found": False, "note": f"account_summary_unavailable:{e}"}
+
+
+def get_position_detail():
+    """当前活跃模拟账户逐笔持仓（只读）：标的/方向/数量/开仓价/现价/浮盈亏/仓位占比。"""
+    try:
+        import trade_engine as te
+        acc = te.get_active_account()
+        if not acc:
+            return {"found": False, "note": "无活跃模拟账户"}
+        d = te.position_detail(acc["id"])
+        if d.get("status") != "ok":
+            return {"found": False, "note": d.get("reason", "unavailable")}
+        return {"found": True, "account_id": d["account_id"], "equity": d["equity"],
+                "price_ok": d["price_ok"], "positions": d["positions"],
+                "note": "模拟盘，仅供验证预测胜率"}
+    except Exception as e:
+        return {"found": False, "note": f"position_detail_unavailable:{e}"}
 
 
 if __name__ == "__main__":

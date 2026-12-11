@@ -6,13 +6,16 @@ import asyncio
 import html
 import json
 import logging
+import hashlib
 import os
 import signal
 import sys
 import threading
 from contextlib import asynccontextmanager
+from datetime import datetime
+from typing import Optional
 
-from fastapi import FastAPI, Request, Query
+from fastapi import FastAPI, Form, Request, Query
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -30,6 +33,7 @@ import server_config  # noqa: E402
 # 非阻塞：服务立即起，初始化在 daemon 线程跑。UNIVERSE_BG=0 关停；UNIVERSE_REFRESH_SEC 调间隔。
 _stop = threading.Event()
 _bg_thread = None
+_gold_minute_thread = None
 
 
 def _run_bg_cycle(full):
@@ -92,6 +96,30 @@ def _background_refresh_loop():
         if _stop.wait(timeout=interval):
             break
     lg.info("后台刷新线程退出")
+
+
+def _gold_minute_loop():
+    """黄金自建分时采集守护：每 GOLD_MINUTE_SEC 秒采一次新浪 hf_XAU 现货落库。
+
+    东财分钟源被墙时供金价走势页分时视图回退（自建序列）。GOLD_MINUTE_SEC<=0 关闭。
+    """
+    lg = logging.getLogger("gold_minute")
+    interval = int(os.environ.get("GOLD_MINUTE_SEC", "60"))
+    if interval <= 0:
+        lg.info("黄金分钟采集已关闭（GOLD_MINUTE_SEC<=0）")
+        return
+    lg.info("黄金分钟采集线程就绪，间隔 %ds", interval)
+    while not _stop.is_set():
+        if _stop.wait(timeout=interval):
+            break
+        try:
+            import market_data
+            s = market_data.gold_minute_sample()
+            if s:
+                lg.info("黄金分钟采样 %s %.2f", s[0], s[1])
+        except Exception as e:
+            lg.error("黄金分钟采集失败: %s", e)
+    lg.info("黄金分钟采集线程退出")
 
 
 @asynccontextmanager
@@ -168,6 +196,32 @@ async def lifespan(_app):
             threading.Thread(target=_relationship_warmup, name="relationship-warmup", daemon=True).start()
         except Exception as e:
             logging.getLogger("universe").error("宏观预热线程启动失败: %s", e)
+    global _gold_minute_thread
+    if os.environ.get("GOLD_MINUTE_BG", "1") != "0":
+        _gold_minute_thread = threading.Thread(target=_gold_minute_loop,
+                                               name="gold-minute", daemon=True)
+        _gold_minute_thread.start()
+        logging.getLogger("gold_minute").info("黄金分钟采集线程已启动")
+    # T23①：启动时扫描未触发的唤醒任务——服务端/进程重启会让后台 sleep/轮询进程丢失，
+    # 任务记录仍在（pending）但不会自动触发，这里告警供 AI 用 wake_relaunch / wake_due 恢复。
+    try:
+        import trade_engine as _te_wake
+        _pend = _te_wake.list_wakes("pending")
+        _lgw = logging.getLogger("wake")
+        if _pend:
+            _lgw.warning(
+                "启动检查：%d 个唤醒任务为 pending（%s）。若环境/容器重启导致后台任务丢失，"
+                "AI 可逐个调 sim_trade(action='wake_relaunch', task_id=...) 恢复；仍在运行则勿重复恢复。",
+                len(_pend),
+                ", ".join("task%s %s(%s)" % (t.get("id"), t.get("title") or "?",
+                                         t.get("trigger_type") or "time") for t in _pend[:10]))
+        _due = _te_wake.due_wakes()
+        if _due:
+            _lgw.warning(
+                "有 %d 个唤醒任务已到期未触发：%s（AI 调 sim_trade(action='wake_fire', task_id=...) 补触发）",
+                len(_due), ", ".join("task%s" % t.get("id") for t in _due[:10]))
+    except Exception as e:
+        logging.getLogger("wake").error("唤醒任务扫描失败: %s", e)
     try:
         yield
     finally:
@@ -180,11 +234,20 @@ async def lifespan(_app):
 
 app = FastAPI(title="信息栈", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=os.path.join(_HERE, "static")), name="static")
-# 静态资源版本号（基于可编辑文件 mtime）：改 app.js/theme.css 后重启即变 URL，强制浏览器拉新。
+# 静态资源版本号（基于文件内容 md5）：改 app.js/theme.css 后重启即变 URL，强制浏览器拉新。
+# 用内容 hash 而非 mtime：PRoot 下 mtime 可能不随写入更新，会导致版本号不变、浏览器继续用缓存旧 CSS。
 _STATIC_DIR = os.path.join(_HERE, "static")
-STATIC_VER = str(int(max(
-    (os.path.getmtime(os.path.join(_STATIC_DIR, rel)) for rel in ("js/app.js", "css/theme.css")
-     if os.path.exists(os.path.join(_STATIC_DIR, rel))), default=0)))
+
+
+def _static_file_ver(rel):
+    p = os.path.join(_STATIC_DIR, rel)
+    if not os.path.exists(p):
+        return 0
+    with open(p, "rb") as f:
+        return int(hashlib.md5(f.read()).hexdigest()[:10], 16)
+
+
+STATIC_VER = str(max((_static_file_ver(r) for r in ("js/app.js", "css/theme.css")), default=0))
 templates = Jinja2Templates(directory=os.path.join(_HERE, "templates"))
 templates.env.globals["STATIC_VER"] = STATIC_VER
 
@@ -295,6 +358,60 @@ def state_pill(s):
     return f'<span class="pill pill--{cls}">{html.escape(s)}</span>'
 
 
+def _mkt_dot_cls(sess):
+    """市场状态圆点：开市绿 / 盘前盘后（可交易）黄 / 闭市灰。"""
+    if sess.get("is_open"):
+        return "is-open"
+    return "is-ext" if sess.get("allow") else "is-closed"
+
+
+def mkt_pill(symbol):
+    """列表逐行的市场交易状态简述：圆点 + 短标签。未知市场返回空串（不显示）。
+    悬停 title 给出市场 / 交易所本地时间 / 下次开盘（阶段详情）。"""
+    try:
+        import market_clock as mkt
+        s = mkt.get_session(symbol)
+    except Exception:
+        return ""
+    if not s.get("market"):
+        return ""
+    tip = s["market_label"]
+    ln = (s.get("detail") or {}).get("local_now", "")
+    if ln:
+        tip += " · " + ln
+    if s.get("next_open_label"):
+        tip += " · 下次开盘 " + s["next_open_label"]
+    return ('<span class="mst" title="%s"><i class="mst-dot %s"></i>%s</span>'
+            % (html.escape(tip, quote=True), _mkt_dot_cls(s), html.escape(str(s["label"]))))
+
+
+def mkt_status(symbol):
+    """标的详情的阶段详情块：圆点 + 市场 + 状态 + 交易所本地时间 + 下次开盘/延长时段。"""
+    try:
+        import market_clock as mkt
+        s = mkt.get_session(symbol)
+    except Exception:
+        return ""
+    if not s.get("market"):
+        return ""
+    ln = (s.get("detail") or {}).get("local_now", "")
+    # local_now 形如 "2026-12-11 12:35:45 Fri" → 只取 "12:35 Fri"
+    p = ln.split()
+    local_short = (p[1][:5] + " " + p[2]) if len(p) >= 3 else ln
+    extra = ""
+    if s.get("next_open_label"):
+        extra = "下次开盘 " + s["next_open_label"]
+    elif s.get("extended_hours"):
+        extra = "延长交易时段"
+    return ('<span class="mst mst--full">'
+            '<i class="mst-dot %s"></i><b>%s</b>'
+            '<span class="mst-label">%s</span>'
+            '<span class="mst-meta">交易所时间 %s%s</span></span>'
+            % (_mkt_dot_cls(s), html.escape(str(s["market_label"])),
+               html.escape(str(s["label"])), html.escape(local_short),
+               (' · ' + html.escape(extra)) if extra else ""))
+
+
 def safe_url(u):
     """URL 白名单：只放行 http/https（外部抓取的 url 可能被注入 javascript: 等），
     其余一律退化为 '#'；放行的也做 HTML 属性转义。"""
@@ -347,6 +464,8 @@ def macro_num(v):
 templates.env.globals["chg_html"] = chg_html
 templates.env.globals["chg_pill"] = chg_pill
 templates.env.globals["state_pill"] = state_pill
+templates.env.globals["mkt_pill"] = mkt_pill
+templates.env.globals["mkt_status"] = mkt_status
 templates.env.globals["risk_level"] = _risk_level
 templates.env.globals["sparkline"] = chart.sparkline
 templates.env.globals["assets_text"] = assets_text
@@ -571,9 +690,19 @@ def trends_chart(request: Request):
                  "min60": "黄金 · 近1月小时线"}[gran]
         chart_json = (chart.dated_chart([(label, [p[0] for p in pts],
                                           [p[1] for p in pts])]) if pts else None)
+        import market_data  # noqa: E402  惰性导入，避免拖慢 app 启动
+        src = market_data.gold_intraday_last_src
+        if not pts:
+            empty_note = ("分时暂无数据：外部分时源（东财）不可达，已切到本地新浪现货逐分钟采集，"
+                          "稍后可见走势")
+            chart_note = None
+        elif src == "local":
+            empty_note = None
+            chart_note = ("本地自建分时（新浪现货逐分钟采集）：外部分时源东财暂不可达，历史分钟不回溯")
+        else:
+            empty_note = chart_note = None
         return _render(request, "partials/trends_chart.html", title="金价走势",
-                       chart_json=chart_json,
-                       empty_note="分时数据获取失败（东财分钟源未返回），稍后重试" if not pts else None)
+                       chart_json=chart_json, empty_note=empty_note, chart_note=chart_note)
     dated = deps.dated_history()  # [{name, dates, closes, source}]
     selected = request.query_params.getlist("sel")
     series = [(m["name"], m["dates"], m["closes"])
@@ -1349,3 +1478,211 @@ def macro_cycle_page(request: Request):
     """宏观周期研究室：康波/基钦/朱格拉/库兹涅茨/达利欧/普林格长周期共振 + 历史节点。"""
     return _render(request, "pages/macro_cycle.html", title="宏观周期",
                    active="macro-cycle", **_macro_cycle_ctx())
+
+
+def _parse_deadline(s):
+    """datetime-local('YYYY-MM-DDTHH:MM') → trade_engine deadline('YYYY-MM-DD HH:MM:SS')；空→None。"""
+    s = (s or "").strip()
+    if not s:
+        return None
+    try:
+        return datetime.strptime(s, "%Y-%m-%dT%H:%M").strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _ensure_unlimited_account():
+    """无限轨是常驻沙盒（无本金、无强平），不设「激活」概念：无活跃账户时自动建户。
+    供面板上下文与买卖/平仓/推演路由共用，保证无限轨永远有可用账户。"""
+    import trade_engine as te
+    acc = te.get_active_account("unlimited")
+    if acc:
+        return acc
+    te.start_round("unlimited")
+    return te.get_active_account("unlimited")
+
+
+def _sim_trade_ctx(tab="high_pressure", pos_id=None):
+    """模拟交易页上下文：按当前 tab（unlimited/high_pressure）取活跃账户 + 持仓 + 决策链 + 历局。
+
+    双轨共用一个活跃账户（get_active_account）；tab 只决定渲染哪一轨的控制面板。
+    pos_id 给定时附上该持仓的买入明细（position_trades）供「买入详情」面板。
+    数据全部来自 trade_engine（确定性核算）；无活跃局时诚实显示空态。
+    """
+    import trade_engine as te
+    import market_clock as mkt
+    if tab not in ("unlimited", "high_pressure"):
+        tab = "high_pressure"
+    ctx = {"tab": tab,
+           "stop_loss_ratio": te.STOP_LOSS_RATIO,
+           "profit_target_ratio": te.PROFIT_TARGET_RATIO,
+           "error": None, "pos_detail": None}
+    # 各市场当前开闭市状态（每个市场取一个代表标的；面板状态条 + 决策参考）
+    try:
+        ctx["market_status"] = mkt.market_status(
+            ["sh600519", "AAPL", "GC=F", "XAUUSD=X", "USDCNY=X"])
+    except Exception as e:
+        logging.getLogger("sim_trade").warning("market_status 失败: %s", e)
+        ctx["market_status"] = []
+    acc = te.get_active_account(tab)
+    if not acc:
+        if tab == "unlimited":
+            acc = _ensure_unlimited_account()  # 无限轨常驻：无账户自动建
+        if not acc:
+            ctx.update(has_account=False, account=None, positions=[], events=[], runs=[])
+            return ctx
+    aid = acc["id"]
+    summary = te.account_summary(aid)
+    detail = te.position_detail(aid)
+    ctx.update(has_account=True, account=summary,
+               positions=detail.get("positions", []),
+               events=te.recent_events(aid), runs=te.recent_runs(limit=10))
+    if pos_id:
+        pd = te.position_trades(aid, pos_id)
+        if pd.get("status") == "ok":
+            ctx["pos_detail"] = pd
+    return ctx
+
+
+def _render_sim_panel(request, tab, **extra):
+    """渲染当前 tab 的实况面板（htmx 局部刷新目标）。"""
+    ctx = _sim_trade_ctx(tab)
+    ctx.update(extra)
+    return _render(request, "partials/sim_trade_live.html", **ctx)
+
+
+def _sim_block_msg(r):
+    """把 trade_engine 的 blocked 结果转成友好错误文案；闭市时给出市场/时段/下次开盘。"""
+    reason = r.get("reason", "")
+    d = r.get("detail") or {}
+    if reason == "market_closed":
+        nxt = d.get("next_open") or ""
+        return "市场闭市 · %s%s" % (d.get("label") or d.get("session") or "",
+                                 ("，%s" % nxt) if nxt else "")
+    return reason
+
+
+@app.get("/sim-trade", response_class=HTMLResponse)
+def sim_trade_page(request: Request, tab: str = Query("high_pressure")):
+    """双轨制模拟交易推演页（tab 切换：无限资金轨 / 高压生存轨）。模拟盘，不构成投资建议。"""
+    return _render(request, "pages/sim_trade.html", title="高压生存与推演",
+                   active="sim-trade", **_sim_trade_ctx(tab))
+
+
+@app.get("/partials/sim-trade-live", response_class=HTMLResponse)
+def sim_trade_live(request: Request, tab: str = Query("high_pressure")):
+    """当前 tab 的实况面板（htmx 轮询 / tab 切换共用）。"""
+    return _render(request, "partials/sim_trade_live.html", **_sim_trade_ctx(tab))
+
+
+@app.post("/api/sim-trade/step", response_class=HTMLResponse)
+async def sim_trade_step(request: Request, instruction: str = Form(""),
+                         mode: str = Form("high_pressure"),
+                         tab: str = Form("high_pressure")):
+    """手动跑一步模拟交易决策（ChiefAgent 唯一决策者）。返回当前 tab 实况面板。"""
+    try:
+        from agent_tree import ChiefAgent
+        ChiefAgent().run_sim_round(
+            instruction.strip() or "综合研判当前市场，给出本步模拟交易决策。", mode=mode)
+    except Exception as e:
+        logging.getLogger("sim_trade").error("手动推演失败: %s", e)
+        return _render_sim_panel(request, tab, error="决策失败：%s" % e)
+    return _render_sim_panel(request, tab)
+
+
+@app.post("/api/sim-trade/start", response_class=HTMLResponse)
+async def sim_trade_start(request: Request, mode: str = Form("high_pressure"),
+                          capital: float = Form(100000.0),
+                          profit_target_pct: float = Form(20.0),
+                          deadline: str = Form(""),
+                          tab: str = Form("high_pressure")):
+    """高压生存轨：手动创建一局（初始资金 / 目标盈利% / 日期限制）；结束当前局后开新局。"""
+    import trade_engine as te
+    ptr = profit_target_pct / 100.0
+    if ptr <= 0:
+        return _render_sim_panel(request, tab, error="目标盈利必须为正。")
+    dl = _parse_deadline(deadline)
+    acc = te.get_active_account("high_pressure")
+    if acc:
+        te.end_round(acc["id"], "manual", "round_restarted")  # 只结束当前高压局，不影响无限轨
+    r = te.start_round(mode, initial_capital=capital,
+                       profit_target_ratio=ptr, deadline=dl)
+    if r.get("status") != "ok":
+        return _render_sim_panel(request, tab, error="开局失败：%s" % r.get("reason", ""))
+    return _render_sim_panel(request, tab)
+
+
+@app.post("/api/sim-trade/buy", response_class=HTMLResponse)
+async def sim_trade_buy(request: Request, symbol: str = Form(...), qty: float = Form(...),
+                        side: str = Form("buy"), leverage: Optional[float] = Form(None),
+                        tab: str = Form("unlimited")):
+    """买入（双轨通用）：指定标的与数量；同标的同方向重复买入自动加仓合并（加权均价）。
+
+    按当前 tab 取对应轨的活跃账户（双轨独立、可同时进行）。无限轨无活跃账户时自动建
+    （现货式，杠杆 1）；高压轨需先开局（杠杆锁定、受现金约束）。杠杆由 trade_engine 按模式决定。
+    """
+    import trade_engine as te
+    sym = symbol.strip().upper()
+    if not sym or qty <= 0:
+        return _render_sim_panel(request, tab, error="请填写标的与正数量。")
+    acc = te.get_active_account(tab)
+    if not acc:
+        if tab != "unlimited":
+            return _render_sim_panel(request, tab, error="高压生存轨暂无活跃局，请先开局。")
+        te.start_round("unlimited")
+        acc = te.get_active_account("unlimited")
+    r = te.open_position(acc["id"], sym, "buy", float(qty))
+    if r.get("status") != "ok":
+        return _render_sim_panel(request, tab, error="买入失败：%s" % _sim_block_msg(r))
+    return _render_sim_panel(request, tab)
+
+
+@app.post("/api/sim-trade/sell", response_class=HTMLResponse)
+async def sim_trade_sell(request: Request, position_id: int = Form(...),
+                         qty: Optional[float] = Form(None), tab: str = Form("unlimited")):
+    """卖出：按持仓卖出。qty 留空=全仓卖出；填数量=部分卖出（按均价计已实现盈亏）。"""
+    import trade_engine as te
+    acc = te.get_active_account(tab) or (_ensure_unlimited_account() if tab == "unlimited" else None)
+    if not acc:
+        return _render_sim_panel(request, tab, error="暂无活跃局。")
+    sell_qty = float(qty) if qty not in (None, "") else None
+    r = te.close_position(acc["id"], position_id=position_id, qty=sell_qty)
+    if r.get("status") not in ("ok", "partial"):
+        return _render_sim_panel(request, tab, error="卖出失败：%s" % _sim_block_msg(r))
+    return _render_sim_panel(request, tab)
+
+
+@app.post("/api/sim-trade/early-close", response_class=HTMLResponse)
+async def sim_trade_early_close(request: Request, tab: str = Form("high_pressure")):
+    """提前结束清空虚拟账户：强平全部持仓 + 结束本局（双轨均可用）。"""
+    import trade_engine as te
+    acc = te.get_active_account(tab)
+    if not acc:
+        return _render_sim_panel(request, tab, error="暂无活跃局。")
+    r = te.early_close_round(acc["id"])
+    if r.get("status") != "ok":
+        return _render_sim_panel(request, tab, error="提前结束失败：%s" % r.get("reason", ""))
+    return _render_sim_panel(request, tab)
+
+
+@app.get("/partials/sim-trade-position/{position_id}", response_class=HTMLResponse)
+def sim_trade_position(request: Request, position_id: int, tab: str = Query("unlimited")):
+    """单个持仓的买入详情局部面板：历史买入（时间/数量/价/花费）+ 累计投入 + 加仓/卖出。"""
+    ctx = _sim_trade_ctx(tab, pos_id=position_id)
+    ctx.update(tab=tab)
+    return _render(request, "partials/sim_trade_position.html", **ctx)
+
+
+@app.post("/api/sim-trade/close", response_class=HTMLResponse)
+async def sim_trade_close(request: Request, position_id: Optional[int] = Form(None),
+                          close_all: str = Form(""), tab: str = Form("unlimited")):
+    """按持仓平仓或全部平仓（确定性实现盈亏）；保留供批量全平使用。"""
+    import trade_engine as te
+    acc = te.get_active_account(tab) or (_ensure_unlimited_account() if tab == "unlimited" else None)
+    if not acc:
+        return _render_sim_panel(request, tab, error="暂无活跃局。")
+    r = te.close_position(acc["id"], position_id=position_id,
+                          close_all=(close_all == "1"))
+    if r.get("status") not in ("ok", "partial"):
+        return _render_sim_panel(request, tab, error="平仓失败：%s" % _sim_block_msg(r))
+    return _render_sim_panel(request, tab)

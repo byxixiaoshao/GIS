@@ -12,6 +12,7 @@
     <span class="note">拖拽或双指缩放 · 悬停查看数值</span>
   </div>
   <div class="chart-canvas"></div>
+  {% if chart_note %}<p class="note chart-note">{{ chart_note }}</p>{% endif %}
 </div>
 {% else %}
 <div class="empty">

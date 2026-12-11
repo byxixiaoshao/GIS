@@ -28,24 +28,34 @@ GOLD_CACHE = os.path.join(DATA_DIR, "gold_daily.csv")
 YF_RETRY_AFTER = 600  # yfinance 失败后重试间隔（秒）
 
 # 黄金主源：新浪伦敦金现货（免 key，境内可达）。实时走 hq.sinajs.cn，
-# 日线走 GlobalFuturesService（XAU 全量历史，单次 ~5000 根）。
+# 日线走 GlobalFuturesService（XAU 全量历史，单次 ~5000 根）。URL 集中配置在 api.yml [gold]。
 SINA_HEADERS = {"Referer": apiconfig.get("sina", "referer", "https://finance.sina.com.cn/")}
-SINA_GOLD_QUOTE_URL = "%shf_XAU" % apiconfig.get("sina", "realtime_url", "https://hq.sinajs.cn/list=")
-SINA_GOLD_HIST_URL = ("https://stock.finance.sina.com.cn/futures/api/jsonp.php/"
-                      "var%20_=/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=XAU")
+SINA_GOLD_QUOTE_URL = apiconfig.get("gold", "sina_quote_url",
+                                    "%shf_XAU" % apiconfig.get("sina", "realtime_url", "https://hq.sinajs.cn/list="))
+SINA_GOLD_HIST_URL = apiconfig.get(
+    "gold", "sina_daily_url",
+    "https://stock.finance.sina.com.cn/futures/api/jsonp.php/"
+    "var%20_=/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=XAU")
 GOLD_HIST_TTL = 6 * 3600  # 全量日线重拉间隔；实时价每次都取
 _gold_hist_ts = 0.0
 
 # 黄金回退源（gold-api 现货，免 key）；配置在 api.yml [gold]
 GOLD_BASE_URL = str(apiconfig.get("gold", "base_url", "https://api.gold-api.com")).rstrip("/")
-GOLD_SPOT_URL = GOLD_BASE_URL + "/price/XAU"
+GOLD_SPOT_URL = apiconfig.get("gold", "spot_url", GOLD_BASE_URL + "/price/XAU")
 
 # 分时源：东财伦敦金（122.XAU）分钟 K 线，免 key；push2his 偶发断连，多域名重试。
 # 新浪 GlobalFuturesService.getGlobalFuturesMinKLine 实测返回空数组，不可用。
-EM_XAU_SECID = "122.XAU"
-_EM_XAU_HOSTS = ("https://push2his.eastmoney.com", "https://98.push2his.eastmoney.com")
+EM_XAU_SECID = apiconfig.get("gold", "em_secid", "122.XAU")
+_EM_XAU_HOSTS = tuple(apiconfig.get("gold", "em_minute_hosts",
+                                    ("https://push2his.eastmoney.com", "https://98.push2his.eastmoney.com")))
+EM_XAU_PATH = apiconfig.get("gold", "em_minute_path", "/api/qt/stock/kline/get")
 GOLD_INTRADAY_TTL = 60  # 分时缓存秒数
 _gold_intraday_cache = {}  # klt -> (ts, points)
+# 自建分时源：东财分钟线在本容器被墙（curl 52/56），新浪 GlobalFuturesMinKLine 返回空，
+# 无可用外部分钟源。用可达的新浪 hf_XAU 实时现货逐分钟落库自建分时序列。
+GOLD_MINUTE_DB = os.path.join(DATA_DIR, "gold_minute.db")
+GOLD_MINUTE_SAMPLE_SEC = 60  # 采集节流：同分钟内不重复打新浪
+gold_intraday_last_src = None  # 最近一次分时来源："eastmoney"|"local"|None（页面提示用）
 
 # 标普500源（FRED）配置在 api.yml [sp500]；免 key。
 SP500_URL = "%s?id=%s" % (
@@ -284,14 +294,16 @@ def gold_intraday(klt=5, limit=1500):
     """伦敦金分钟级 [[dt, price], ...]（dt 'YYYY-MM-DD HH:MM'，升序，最新在末尾）。
 
     klt: 1=当日 1 分钟 / 5=近数日 5 分钟 / 60=近一月小时线。60s 进程内缓存，
-    拉取失败回落旧值，都没有返回 None。"""
+    拉取失败回落旧值，都没有返回 None。东财分钟源不可达时回退本地自建分时
+    （新浪 hf_XAU 逐分钟采集），来源记到 gold_intraday_last_src。"""
+    global gold_intraday_last_src
     ent = _gold_intraday_cache.get(klt)
     now = time.time()
     if ent and now - ent[0] < GOLD_INTRADAY_TTL:
         return ent[1]
     for host in _EM_XAU_HOSTS:
         try:
-            r = creq.get(host + "/api/qt/stock/kline/get",
+            r = creq.get(host + EM_XAU_PATH,
                          params={"secid": EM_XAU_SECID, "fields1": "f1,f2,f3,f4,f5,f6",
                                  "fields2": "f51,f53", "klt": klt, "fqt": "1",
                                  "lmt": limit, "end": "20500101",
@@ -308,11 +320,88 @@ def gold_intraday(klt=5, limit=1500):
                     except ValueError:
                         pass
             if pts:
+                gold_intraday_last_src = "eastmoney"
                 _gold_intraday_cache[klt] = (now, pts)
                 return pts
         except Exception:
             continue  # 换域名重试
+    # 东财分钟源不可达 → 回退本地自建分时（新浪 hf_XAU 逐分钟采集落库）
+    try:
+        gold_minute_sample()
+        local = gold_minute_series(klt, limit)
+        if local:
+            gold_intraday_last_src = "local"
+            _gold_intraday_cache[klt] = (now, local)
+            return local
+    except Exception:
+        pass
+    gold_intraday_last_src = None
     return ent[1] if ent else None
+
+
+def _gold_minute_conn():
+    """自建分时库连接（建表）。"""
+    import sqlite3
+    os.makedirs(DATA_DIR, exist_ok=True)
+    conn = sqlite3.connect(GOLD_MINUTE_DB)
+    conn.execute("CREATE TABLE IF NOT EXISTS gold_minute"
+                 "(ts TEXT PRIMARY KEY, price REAL)")
+    conn.commit()
+    return conn
+
+
+def gold_minute_sample(force=False):
+    """采集一次新浪 hf_XAU 现货价并落库。节流：同分钟内不重复打新浪（除非 force）。
+
+    返回 (ts, price) 或 None（新浪取不到 / 本分钟内已采过）。"""
+    now = datetime.datetime.now()
+    cur_min = now.strftime("%Y-%m-%d %H:%M")
+    if not force:
+        conn = _gold_minute_conn()
+        try:
+            row = conn.execute("SELECT ts FROM gold_minute ORDER BY ts DESC LIMIT 1").fetchone()
+        finally:
+            conn.close()
+        if row and row[0] == cur_min and (now - datetime.datetime.strptime(
+                row[0], "%Y-%m-%d %H:%M")).total_seconds() < GOLD_MINUTE_SAMPLE_SEC:
+            return None
+    spot = _sina_gold_spot()
+    if not spot:
+        return None
+    conn = _gold_minute_conn()
+    try:
+        conn.execute("INSERT OR REPLACE INTO gold_minute(ts, price) VALUES(?,?)",
+                     (cur_min, spot))
+        conn.commit()
+    finally:
+        conn.close()
+    return (cur_min, spot)
+
+
+def gold_minute_series(klt=1, limit=1500):
+    """读本地自建分时序列，按 klt 重采样。返回 [[dt, price], ...] 升序。
+
+    klt=1 仅返回当日（对齐 UI「当日分时」）；5/60 为 5 分钟/小时桶末价。无数据返回 []。
+    """
+    conn = _gold_minute_conn()
+    try:
+        rows = conn.execute("SELECT ts, price FROM gold_minute ORDER BY ts").fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        return []
+    if klt == 1:
+        today = datetime.date.today().isoformat()
+        return [[ts, p] for ts, p in rows if ts.startswith(today)][-limit:]
+    buckets = {}
+    for ts, price in rows:
+        try:
+            dt = datetime.datetime.strptime(ts, "%Y-%m-%d %H:%M")
+        except ValueError:
+            continue
+        buckets[dt.replace(minute=(dt.minute // klt) * klt)] = price
+    pts = [[b.strftime("%Y-%m-%d %H:%M"), v] for b, v in sorted(buckets.items())]
+    return pts[-limit:]
 
 
 def get_dated_history():

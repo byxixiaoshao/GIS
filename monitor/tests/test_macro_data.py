@@ -9,6 +9,7 @@ import os
 import sys
 import types
 
+import pandas as pd
 import pytest
 
 _MON = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -141,9 +142,12 @@ def test_ingest_vix_mock(tmp_db, monkeypatch):
 
 
 def test_ingest_macro_calendar_mock(tmp_db, monkeypatch):
+    # 事件日期动态生成（明天，UTC），避免硬编码日期滑出 get_macro_calendar 的窗口
+    _d = (datetime.datetime.now() + datetime.timedelta(days=1)
+          ).strftime("%Y-%m-%dT08:30:00+00:00")
     cal = [{"title": "US CPI", "country": "USD", "impact": "high",
-            "date": "2026-12-09T08:30:00-05:00", "forecast": "0.2%", "previous": "0.1%"},
-           {"title": "", "country": "EUR", "impact": "low", "date": "2026-12-09T10:00:00+01:00"},
+            "date": _d, "forecast": "0.2%", "previous": "0.1%"},
+           {"title": "", "country": "EUR", "impact": "low", "date": _d},
            {"title": "X", "country": "EUR", "impact": "low", "date": "not-a-date"}]
     monkeypatch.setattr(md, "_http_get", _fake_http(payload_json=cal))
     assert md.ingest_macro_calendar() == 1  # 只有完整条目入库
@@ -154,11 +158,33 @@ def test_ingest_macro_calendar_mock(tmp_db, monkeypatch):
     assert md.ingest_macro_calendar() == 0
 
 
+def test_ingest_employment_mock(tmp_db, monkeypatch):
+    df = pd.DataFrame([
+        {"date": 202610, "item": "全国城镇调查失业率 ", "value": 5.1},
+        {"date": 202610, "item": "全国城镇25—59岁劳动力失业率 ", "value": 4.4},
+        {"date": 202610, "item": "全国城镇本地户籍劳动力失业率 ", "value": 5.0},
+        {"date": 202610, "item": "全国城镇外来户籍劳动力失业率 ", "value": 4.9},
+        {"date": 202609, "item": "全国城镇调查失业率 ", "value": 5.2},
+        {"date": 202609, "item": "其他口径 ", "value": 9.9},
+    ])
+    monkeypatch.setattr(md, "ak", types.SimpleNamespace(
+        macro_china_urban_unemployment=lambda: df))
+    assert md.ingest_employment() == 5  # 4 个口径全入库（item 尾随空格/长破折号归一化），未知口径剔除
+    pts = md.get_macro_series("CN_UNEMP", days=4000)["points"]
+    assert pts == [["2026-09-01", 5.2], ["2026-10-01", 5.1]]
+    assert md.get_macro_series("CN_UNEMP_2559", days=4000)["points"] == [["2026-10-01", 4.4]]
+    emp = md.get_employment_snapshot("cn")
+    assert [e["sid"] for e in emp][:2] == ["CN_UNEMP", "CN_UNEMP_2559"]
+    assert emp[0]["spark"] == [5.2, 5.1]
+    assert md.get_employment_snapshot("us") == []  # 临时库无美国数据
+
+
 def test_snapshot_shape(tmp_db):
     conn = md.get_conn()
     md._upsert_series(conn, [("VIX", "2026-12-01", 23.0, "VIX", "点")], "t")
     snap = md.get_macro_snapshot()
-    assert set(snap) == {"series", "real_rate", "calendar_next", "updated_at"}
+    assert set(snap) == {"series", "employment", "real_rate", "calendar_next",
+                        "updated_at"}
     assert snap["series"]["VIX"]["latest"] == 23.0
     assert "prev" not in snap["series"]["VIX"]  # 单点无前值键
 

@@ -114,7 +114,7 @@ VIX_CSV = apiconfig.get("macro", "vix_csv", "https://cdn.cboe.com/api/global/us_
 FF_CALENDAR = apiconfig.get("macro", "ff_calendar", "https://nfs.faireconomy.media/ff_calendar_thisweek.json")
 WSCN_LIVES = apiconfig.get("macro", "wscn_lives", "https://api-one-wscn.awtmt.com/apiv1/content/lives")
 # Eurostat 欧元区月度失业率（EA21 季调、占经济活动人口 %）；FRED 的 OECD 欧元区序列已停更，改此官方源
-EUROSTAT_UNE = apiconfig.get("macro", "eurostat_une", "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/une_rt_m")
+EUROSTAT_UNE = apiconfig.get("macro", "eurostat_url", "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/une_rt_m")
 
 # 宏观快照展示的序列（get_macro_snapshot 用）：series_id -> (中文名, 单位, 地区)
 SNAPSHOT_IDS = {
@@ -217,12 +217,31 @@ def get_conn(db_path=None):
     return conn
 
 
-def _http_get(url, timeout=HTTP_TIMEOUT):
-    """curl_cffi 带 UA 拉取；直接 feedparser/裸 urllib 会被 403，必须伪装浏览器指纹。"""
-    r = creq.get(url, headers={"User-Agent": UA}, impersonate="chrome",
-                 timeout=timeout)
-    r.raise_for_status()
-    return r
+def _http_get(url, timeout=HTTP_TIMEOUT, retries=2):
+    """curl_cffi 带 UA 拉取；直接 feedparser/裸 urllib 会被 403，必须伪装浏览器指纹。
+
+    对瞬时连接失败（curl error 7 连接被 RST / 超时，FRED 等慢源出口时通时断）重试
+    retries 次（指数退避 2s/4s）；HTTP 4xx/5xx（raise_for_status）不重试——那是确定性失败。
+    """
+    import time as _t
+    last = None
+    for attempt in range(retries + 1):
+        try:
+            r = creq.get(url, headers={"User-Agent": UA}, impersonate="chrome",
+                         timeout=timeout)
+            r.raise_for_status()
+            return r
+        except Exception as e:
+            # 仅对连接类瞬时错误重试；raise_for_status 的 HTTPStatusError 属确定性失败，直接抛
+            msg = str(e).lower()
+            transient = ("failed to connect" in msg or "connection" in msg
+                         or "timed out" in msg or "timeout" in msg
+                         or "curl: (7)" in msg or "curl: (28)" in msg)
+            if not transient or attempt >= retries:
+                raise
+            last = e
+            _t.sleep(2 * (attempt + 1))
+    raise last
 
 
 def _upsert_series(conn, points, source):
@@ -467,7 +486,8 @@ def ingest_cn_gdp_eastmoney():
     累计绝对值差分成单季名义 → 单季同比 → 链式重建季度指数（去年内累计锯齿与季节）。
     供 quant_cycle_phase('cn') 用。名义单季（含价格因素），带通频段外季节自动滤除。
     返回入库点数。"""
-    url = ("https://datacenter-web.eastmoney.com/api/data/v1/get"
+    url = (str(apiconfig.get("eastmoney", "datacenter_url",
+            "https://datacenter-web.eastmoney.com/api/data/v1/get")) +
            "?reportName=RPT_ECONOMY_GDP&columns=REPORT_DATE,TIME,DOMESTICL_PRODUCT_BASE,SUM_SAME"
            "&pageSize=200&pageNumber=1&sortColumns=REPORT_DATE&sortTypes=1&source=WEB&client=WEB")
     data = _http_get(url).json()
@@ -640,12 +660,12 @@ _PE_COLS = ["日期", "指数", "等权静态市盈率", "静态市盈率", "静
 def _stock_index_pe_lg(symbol="沪深300"):
     """抓乐咕乐股指数市盈率历史。token=md5(日期)（对应原 JS hex 的小写）。
     服务端偶发 504/超时，长退避重试（最多 3 轮：10/20s）。"""
-    page = "https://legulegu.com/stockdata/sz50-ttm-lyr"
-    api = "https://legulegu.com/api/stockdata/index-basic-pe"
+    page = str(apiconfig.get("macro", "legulegu_sz50_url", "https://legulegu.com/stockdata/sz50-ttm-lyr"))
+    api = str(apiconfig.get("macro", "legulegu_index_url", "https://legulegu.com/api/stockdata/index-basic-pe"))
     code = _SYMBOL_PE[symbol]
     token = hashlib.md5(datetime.date.today().isoformat().encode()).hexdigest()
     s = creq.Session()
-    s.headers.update({"User-Agent": UA, "Referer": "https://legulegu.com/"})
+    s.headers.update({"User-Agent": UA, "Referer": str(apiconfig.get("macro", "legulegu_url", "https://legulegu.com/"))})
     last = None
     for attempt in range(3):
         try:
@@ -826,9 +846,9 @@ def ingest_metals(days=90):
 
     # 伦敦金/银现：新浪 hf_ 快照（"最新,,买,卖,高,低,时间,昨结算,..."）
     try:
-        r = creq.get("https://hq.sinajs.cn/list=hf_XAG,hf_XAU",
+        r = creq.get(str(apiconfig.get("sina", "realtime_url", "https://hq.sinajs.cn/list=")) + "hf_XAG,hf_XAU",
                      headers={"User-Agent": UA,
-                              "Referer": "https://finance.sina.com.cn/"},
+                              "Referer": str(apiconfig.get("sina", "referer", "https://finance.sina.com.cn/"))},
                      impersonate="chrome", timeout=HTTP_TIMEOUT)
         today = datetime.date.today().isoformat()
         pts = []
@@ -900,8 +920,9 @@ def ingest_macro_light():
 
 # OECD SDMX 季度实际 GDP（数量指数，不变价/季调），到 2026Q3，远超 FRED OECD-MEI 断供的 2023Q3。
 # 覆盖 OECD 成员国（含澳/印尼；中/印/巴非成员不在 QNA，分别用东方财富/FRED）。
-_OECD_QNA_URL = ("https://sdmx.oecd.org/public/rest/data/OECD.SDD.NAD,DSD_NAMAIN1@DF_QNA,1.1/"
-                 "Q.Y.{iso3}.S1.S1.B1GQ._Z._Z._Z.IX.D.N.T0102?format=csv&startPeriod=1970-Q1")
+_OECD_QNA_URL = str(apiconfig.get("macro", "oecd_url",
+    "https://sdmx.oecd.org/public/rest/data/OECD.SDD.NAD,DSD_NAMAIN1@DF_QNA,1.1/"
+    "Q.Y.{iso3}.S1.S1.B1GQ._Z._Z._Z.IX.D.N.T0102?format=csv&startPeriod=1970-Q1"))
 _OECD_QNA_COUNTRIES = [
     ("DEU", "DE_GDP_REAL"), ("GBR", "UK_GDP_REAL"), ("FRA", "FR_GDP_REAL"), ("KOR", "KR_GDP_REAL"),
     ("CAN", "CA_GDP_REAL"), ("ITA", "IT_GDP_REAL"), ("ESP", "ES_GDP_REAL"), ("NLD", "NL_GDP_REAL"),

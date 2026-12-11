@@ -15,6 +15,7 @@ import os
 import sqlite3
 
 import akshare as ak
+import apiconfig
 from curl_cffi import requests as creq
 
 import timeutil
@@ -442,8 +443,8 @@ def fetch_daily_global(symbol):
     tc = _tencent_symbol(symbol)
     if not tc:
         return []
-    url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
-           "param=%s,day,,,80,qfq" % tc)
+    url = str(apiconfig.get("tencent", "hk_kline_url",
+            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=%s,day,,,%d,qfq")) % (tc, 80)
     try:
         r = creq.get(url, headers=se.HEADERS, impersonate="chrome", timeout=10)
         data = r.json().get("data", {}).get(tc, {})

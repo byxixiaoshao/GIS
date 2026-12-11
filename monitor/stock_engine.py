@@ -93,7 +93,7 @@ def _get(url):
 def _egress_ip(timeout=5):
     """查当前出口 IP（腾讯 WAF 类封禁的排查依据）；失败返回空串，不阻塞主流程。"""
     try:
-        r = creq.get("https://api.ip.sb/ip", impersonate="chrome", timeout=timeout)
+        r = creq.get(str(apiconfig.get("net", "ip_url", "https://api.ip.sb/ip")), impersonate="chrome", timeout=timeout)
         ip = r.text.strip() if r.status_code == 200 else ""
         return ip if re.fullmatch(r"[\d.]+|[\da-f:]+", ip, re.I) else ""
     except Exception:
@@ -149,7 +149,8 @@ def fetch_realtime(codes):
 # ---------- 日 K 线 ----------
 
 def fetch_daily_cn(symbol, datalen=CN_KEEP):
-    url = ("https://quotes.sina.cn/cn/api/json_v2.php/"
+    url = (str(apiconfig.get("sina", "cn_detail_url",
+            "https://quotes.sina.cn/cn/api/json_v2.php/")) +
            "CN_MarketDataService.getKLineData?symbol=%s&scale=240&ma=no&datalen=%d"
            % (symbol, datalen))
     rows = pd.read_json(io.StringIO(_get(url)))
@@ -158,7 +159,8 @@ def fetch_daily_cn(symbol, datalen=CN_KEEP):
 
 
 def fetch_daily_us(symbol):
-    url = ("https://stock.finance.sina.com.cn/usstock/api/jsonp_v2.php/"
+    url = (str(apiconfig.get("sina", "us_daily_url",
+            "https://stock.finance.sina.com.cn/usstock/api/jsonp_v2.php/")) +
            "var%20_=/US_MinKService.getDailyK?symbol=" + symbol)
     text = _get(url)
     m = re.search(r'\((\[.*\])\)', text, re.S)
@@ -174,8 +176,8 @@ def fetch_daily_hk(symbol):
     """
     import json as _json
     try:
-        url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=%s,day,,,%d,qfq"
-               % (symbol, _hk_keep()))
+        url = str(apiconfig.get("tencent", "hk_kline_url",
+                "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=%s,day,,,%d,qfq")) % (symbol, _hk_keep())
         j = _json.loads(_get(url))
         data = j.get("data", {}).get(symbol, {})
         k = data.get("qfqday") or data.get("day") or []

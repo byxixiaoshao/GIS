@@ -4,6 +4,8 @@
   <span class="sec-note">{{ code }}</span>
   <button type="button" class="btn btn--ghost watch-rm" data-action="watch-add-symbol" data-symbol="{{ code }}">加入监控</button>
 </div>
+{% set _mst = mkt_status(code) %}
+{% if _mst %}<div class="mst-row">{{ _mst | safe }}</div>{% endif %}
 
 {% if closes %}
 {% set span = closes[-1] - closes[0] %}

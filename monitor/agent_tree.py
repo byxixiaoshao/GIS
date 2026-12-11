@@ -1151,6 +1151,61 @@ ROUTE_RULES = [
     ("CrossAssetAgent", ["跨资产", "传导", "相关性", "背离", "关系矩阵", "联动",
                          "美元黄金", "黄金美股", "risk-on", "risk-off", "同涨"]),
 ]
+# ================= 模拟交易（双轨制）子 Agent =================
+class SimTradeAgent(BaseSubAgent):
+    """模拟账户只读总结子 Agent。
+
+    铁律：白名单只含只读账户/持仓工具（get_account_summary/get_position_detail），
+    **永不含** open_position/close_position/mcp_trade_* 等任何交易写接口；
+    越权调用由 BaseSubAgent._allowed（:176）拦戱。交易落地唯一归 ChiefAgent。
+    """
+    role = "模拟账户只读总结员（提供当前模拟持仓背景，不做任何交易动作）"
+    tools = ["get_account_summary", "get_position_detail"]  # 仅只读，无交易写接口
+
+    def gather(self, instruction):
+        acc = self._allowed("get_account_summary")()
+        pos = self._allowed("get_position_detail")()
+        return {"account": acc, "positions": pos}
+
+
+# 交易决策 prompt：LLM 只提方向/标的/数量（Agents propose），
+# 价格/保证金/净值/强平由 trade_engine typed code 计算（Typed code computes）。
+TRADING_DECISION_PROMPT = """你是模拟盘的唯一交易决策者（ChiefAgent）。综合各子 Agent 情报与当前模拟账户现状，决定本步是否开仓/平仓/观望。
+
+【铁律】
+1. 这是模拟盘，仅供验证预测胜率，不构成真实投资建议。
+2. 你只输出一个 JSON 决策对象，不要输出其他文字。格式：
+   {"action": "open"|"close"|"hold", "symbol": "标的", "side": "buy"|"sell", "qty": 数量, "reasoning": "一句话依据"}
+3. action=hold 时 symbol/side/qty 可为 null。
+4. symbol 只能从【可交易标的】里选；数量 qty 必须为正数。
+5. 禁止编造价格/净值/盈亏（由系统确定性计算）；禁止给具体投资建议。
+6. 真实市场开闭市约束：标的对应市场闭市（含 A股午休/盘外、美股夜盘、周末、节假日、期货结算暂停）时不要提交该标的的开仓/平仓，系统会直接拒绝（market_closed）；盘前/盘后可交易但流动性低。闭市时应观望（hold）或改选当前开市的标的。
+
+【市场开闭市状态】
+%s
+
+【可交易标的（白名单）】
+%s
+
+【当前模拟账户（只读现状）】
+%s
+
+【各子 Agent 情报】
+%s
+
+现在输出你的 JSON 交易决策。"""
+
+# 可交易标的白名单（全市场：黄金/大宗/外汇/股票/ETF；价格均走既有工具，fail-closed）
+TRADEABLE_SYMBOLS = {
+    "XAUUSD=X": "伦敦金现（现货黄金）", "GC=F": "COMEX 黄金期货",
+    "CL=F": "WTI 原油期货", "BZ=F": "布伦特原油期货",
+    "USDCNY=X": "美元兑人民币", "USDCNH=X": "美元兑离岸人民币",
+    "EURUSD=X": "欧元兑美元", "JPY=X": "美元兑日元",
+    "AAPL": "苹果（美股）", "NVDA": "英伟达（美股）",
+    "sh600519": "贵州茅台（A股）", "sh518880": "黄金 ETF（场内）",
+}
+
+
 ALL_AGENTS = {
     "FinanceNewsAgent": FinanceNewsAgent,
     "TechNewsAgent": TechNewsAgent,
@@ -1171,6 +1226,7 @@ ALL_AGENTS = {
     "SupplyDemandAgent": SupplyDemandAgent,
     "EventAgent": EventAgent,
     "CrossAssetAgent": CrossAssetAgent,
+    "SimTradeAgent": SimTradeAgent,
     "MacroCycleAgent": MacroCycleAgent,
 }
 
@@ -1541,6 +1597,94 @@ class ChiefAgent:
                 "quant_calls": quant_calls,
                 "debate": debate_out,
                 "report": report}
+
+    # ---------- 双轨制模拟交易（进程内编排）：唯一决策者 = ChiefAgent ----------
+    def run_sim_round(self, instruction, mode=None):
+        """模拟交易一局的一步决策。子 Agent 情报 + 持仓只读总结 → 统一汇入 →
+        LLM 输出结构化交易决策 → trade_engine typed code 落地（价格/保证金/净值/强平全确定性）
+        → 记决策链 → 高压强平/达标判断。LLM 只提方向/标的/数量，不碰数值。
+        """
+        import trade_engine as te
+        acc = te.get_active_account(mode or "high_pressure")
+        if not acc:
+            r = te.start_round(mode or "high_pressure")
+            if r.get("status") != "ok":
+                return {"status": "blocked", "reason": r.get("reason")}
+            acc = te.get_account(r["account_id"])
+        account_id = acc["id"]
+        # 1) 子 Agent 情报 + 持仓只读总结（SimTradeAgent 必唤醒，仅只读）
+        agents = self.route(instruction)
+        if "SimTradeAgent" not in [type(a).__name__ for a in agents]:
+            agents.append(ALL_AGENTS["SimTradeAgent"]())
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(agents)) as ex:
+            futs = {ex.submit(a.run, instruction): a for a in agents}
+            results = [f.result() for f in concurrent.futures.as_completed(futs)]
+        intel = "\n".join("- %s: %s" % (r.get("agent"), ce.sanitize_news(r.get("summary", ""))[:200])
+                          for r in results)
+        # 2) 账户只读现状（经 trade_engine 只读接口，非子 Agent 写路径）
+        summary = te.account_summary(account_id)
+        positions = te.position_detail(account_id)
+        # 2b) 各市场开闭市状态（让决策 LLM 像真实市场一样“等开盘/换标的”）
+        try:
+            import market_clock as mkt
+            mkt_rows = [{"market": r["market_label"], "session": r["session"], "label": r["label"],
+                         "can_trade": r["allow"],
+                         "next_open": r["next_open_label"]} for r in
+                        mkt.market_status(list(TRADEABLE_SYMBOLS.keys()))]
+        except Exception as e:
+            log.warning("market_status for decision failed: %s", e)
+            mkt_rows = []
+        acct_ctx = json.dumps({"market_status": mkt_rows,
+                               "summary": summary,
+                               "positions": positions.get("positions", [])},
+                              ensure_ascii=False, default=str)
+        # 3) LLM 结构化交易决策（只提方向/标的/数量）
+        symbols = "\n".join("  %s: %s" % (k, v) for k, v in TRADEABLE_SYMBOLS.items())
+        mkt_txt = "\n".join("  %s: %s（%s）%s" % (r["market"], r["label"], r["session"],
+                                                 "· " + r["next_open"] if r.get("next_open") else "")
+                            for r in mkt_rows) or "  未知（fail-open，正常交易）"
+        sys_p = TRADING_DECISION_PROMPT % (mkt_txt, symbols, acct_ctx, intel)
+        user_p = "市场研判指令：%s\n请给出本步 JSON 交易决策。" % ce.sanitize_news(instruction)
+        raw = _chat(sys_p, user_p, max_tokens=1024)
+        decision = self._parse_trade_decision(raw)
+        te.log_event(account_id, "intel", {"instruction": instruction,
+                                           "agents": [r.get("agent") for r in results],
+                                           "intel": intel[:2000]})
+        te.log_event(account_id, "decision", {"llm_raw": (raw or "")[:1000], "decision": decision})
+        # 4) 落地（typed code）：仅 open/close；hold/解析失败不交易
+        act = decision.get("action")
+        if act == "open":
+            execution = te.open_position(account_id, decision.get("symbol"),
+                                         decision.get("side"), decision.get("qty"))
+        elif act == "close":
+            execution = te.close_position(account_id, symbol=decision.get("symbol"),
+                                          side=decision.get("side"))
+        else:
+            execution = {"status": "ok", "action": "hold"}
+        te.log_event(account_id, "mcp_call", {"step": "execution",
+                                              "decision": decision, "result": execution})
+        return {"status": "ok", "account_id": account_id, "mode": acc["mode"],
+                "decision": decision, "execution": execution,
+                "account": te.account_summary(account_id),
+                "agents_used": [r.get("agent") for r in results]}
+
+    @staticmethod
+    def _parse_trade_decision(raw):
+        """从 LLM 输出解析交易决策 JSON；失败/不可用 → hold（不交易，绝不瞎猜）。"""
+        if not raw:
+            return {"action": "hold", "reasoning": "LLM 不可用，确定性降级为观望"}
+        m = re.search(r"\{.*\}", raw, re.S)
+        if not m:
+            return {"action": "hold", "reasoning": "无法解析决策，保守观望"}
+        try:
+            d = json.loads(m.group(0))
+        except Exception:
+            return {"action": "hold", "reasoning": "决策 JSON 解析失败，保守观望"}
+        act = str(d.get("action", "hold")).lower()
+        if act not in ("open", "close", "hold"):
+            act = "hold"
+        return {"action": act, "symbol": d.get("symbol"), "side": d.get("side"),
+                "qty": d.get("qty"), "reasoning": d.get("reasoning", "")}
 
     @staticmethod
     def _build_evidence(results, quant_calls):

@@ -1,7 +1,4 @@
 {% extends "base.html" %}
-{% block page_sub %}
-<p class="page-sub">查看单标的近期历史走势与相关新闻 · 相关新闻按中文名 / 代码 / 英文名匹配 · 仅作研究参考</p>
-{% endblock %}
 {% block content %}
 {# 类型切换 + 标的选择：htmx 局部刷新。
    #detail-main 包住工具栏 + 主体：切「类型」重渲染整块（code 下拉跟随 kind 重填）；

@@ -1,7 +1,4 @@
 {% extends "base.html" %}
-{% block page_sub %}
-<p class="page-sub">聚合多来源财经新闻 · 情绪由 LLM 打分（-1 ~ 1）· 默认显示最近 24 小时，可切换时间范围或按关键词搜索全量历史</p>
-{% endblock %}
 {% block content %}
 <div class="filters"
      hx-get="/partials/news-table"

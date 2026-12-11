@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block page_actions %}
+<span class="note">模拟盘（本地 data/trade.db）· 自动交易已移除 · 交易由人工或 AI 决策触发</span>
+{% endblock %}
+{% block content %}
+<div class="seg" data-seg="#sim-live" role="tablist" aria-label="模拟盘轨道切换">
+  <button type="button" data-url="/partials/sim-trade-live?tab=unlimited"
+          class="{{ 'is-active' if tab == 'unlimited' else '' }}"
+          aria-selected="{{ 'true' if tab == 'unlimited' else 'false' }}">无限资金轨</button>
+  <button type="button" data-url="/partials/sim-trade-live?tab=high_pressure"
+          class="{{ 'is-active' if tab == 'high_pressure' else '' }}"
+          aria-selected="{{ 'true' if tab == 'high_pressure' else 'false' }}">高压生存轨</button>
+</div>
+
+<div id="sim-live" data-poll="5" data-poll-url="/partials/sim-trade-live?tab={{ tab }}">
+  <div class="loading">加载实况中…</div>
+</div>
+
+{# 持仓详情/卖出 弹窗：位于 #sim-live 之外，轮询刷新实况面板时不销毁 #}
+<div class="alert-modal sim-pos-modal" id="sim-pos-modal" aria-hidden="true">
+  <div class="alert-modal__panel sim-pos-panel" role="dialog" aria-modal="true" aria-label="持仓详情 / 卖出">
+    <header class="alert-modal__head">
+      <span class="alert-modal__title">持仓详情 / 卖出</span>
+      <button class="alert-modal__close" type="button" data-action="sim-pos-close" aria-label="关闭持仓详情弹窗">✕</button>
+    </header>
+    <div class="alert-modal__list sim-pos-body" id="sim-pos-modal-body">
+      <div class="loading">加载详情中…</div>
+    </div>
+  </div>
+</div>
+{% endblock %}

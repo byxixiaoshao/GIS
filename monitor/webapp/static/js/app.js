@@ -273,6 +273,9 @@
   function isBusy(el) {
     if (el.matches(":hover")) return true;
     var a = document.activeElement;
+    var tag = a && a.tagName;
+    // 任一表单控件聚焦（输入代码/数量、打开原生日期选择器）时暂停轮询，避免innerHTML 替换打断输入/关掉日期弹窗
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return true;
     if (a && a !== document.body && el.contains(a)) return true;
     return Date.now() - lastInteract < 2500;
   }
@@ -654,6 +657,33 @@
   if (apiconfigModal) {
     apiconfigModal.addEventListener("click", function (e) {
       if (e.target === apiconfigModal) apiconfigClose();
+    });
+  }
+
+  /* ---------- 模拟盘 持仓详情/卖出 弹窗（htmx 局部刷新触发）---------- */
+  var simPosModal = document.getElementById("sim-pos-modal");
+  function openSimPosModal() { if (simPosModal) simPosModal.classList.add("is-open"); }
+  function closeSimPosModal() { if (simPosModal) simPosModal.classList.remove("is-open"); }
+  // 表格「详情 / 卖出」按钮：详情加载进 #sim-pos-modal-body 后打开弹窗
+  document.body.addEventListener("htmx:afterSwap", function (e) {
+    var t = e.detail && e.detail.target;
+    if (t && t.id === "sim-pos-modal-body") openSimPosModal();
+  });
+  // 弹窗内加仓/卖出提交：成功（响应无 trade-error）关闭弹窗；失败保留弹窗供改量重试
+  document.body.addEventListener("htmx:afterRequest", function (e) {
+    var el = e.detail && e.detail.elt;
+    if (!el || !el.classList || !el.classList.contains("sim-pos-form")) return;
+    var txt = (e.detail.xhr && e.detail.xhr.responseText) || "";
+    // 精确匹配错误 div（style 里的 .trade-error 选择器不应误判）
+    if (txt.indexOf('class="trade-error"') === -1) closeSimPosModal();
+  });
+  document.addEventListener("click", function (e) {
+    var el = e.target.closest ? e.target.closest("[data-action='sim-pos-close']") : null;
+    if (el) closeSimPosModal();
+  });
+  if (simPosModal) {
+    simPosModal.addEventListener("click", function (e) {
+      if (e.target === simPosModal) closeSimPosModal();
     });
   }
 

@@ -3,7 +3,7 @@
 <div class="tw tw--sticky">
   <table class="dt">
     <thead><tr>
-      <th>基金名称</th><th>类型</th><th>最新价/净值</th><th>日涨跌</th><th>盘中估算</th>
+      <th>基金名称</th><th>类型</th><th>交易状态</th><th>最新价/净值</th><th>日涨跌</th><th>盘中估算</th>
     </tr></thead>
     <tbody>
       {% for r in rows %}
@@ -14,6 +14,7 @@
           {% elif r.type == 'offsite' %}<span class="pill">场外</span>
           {% else %}{{ r.type or '—' }}{% endif %}
         </td>
+        <td>{{ mkt_pill(r.code) | safe }}</td>
         <td>{{ '{:,.4f}'.format(r.price) if r.price is not none else '—' }}</td>
         <td>{{ chg_html(r.chg_pct) | safe }}</td>
         <td>
@@ -23,7 +24,7 @@
         </td>
       </tr>
       {% else %}
-      <tr><td colspan="5" class="dim">没有符合条件的基金</td></tr>
+      <tr><td colspan="6" class="dim">没有符合条件的基金</td></tr>
       {% endfor %}
     </tbody>
   </table>

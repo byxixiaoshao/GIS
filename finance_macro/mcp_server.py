@@ -18,6 +18,7 @@ import datetime
 import logging
 import os
 import sys
+from typing import Optional, Literal
 
 # MCP 宿主以绝对路径启动本脚本，CWD 不一定在 finance_macro，
 # 而 core_engine/sub_agents 是同目录平级模块，故把脚本所在目录显式加入 sys.path。
@@ -148,6 +149,8 @@ def fx(base: str = "USD", quote: str = "CNY", days: int = 365) -> dict:
            "low": round(min(r for _, r in hist), 6),
            "points": len(hist), "from": hist[0][0], "to": hist[-1][0],
            "hist": [[d, round(r, 6)] for d, r in hist]}
+    out.update(ce._session_marker(base_u + quote_u + "=X"))
+    out["as_of"] = out["to"]
     return _envelope(out, 1, 1)
 
 
@@ -189,7 +192,10 @@ def relationship_matrix(hours: int = 24, watched: str = "") -> dict:
 @mcp.tool()
 def monte_carlo(asset: str = "GC=F", days: int = 7, simulations: int = 10000,
                 current_price: float = 0, prob: float = 0, drift_shift: float = 0,
-                vol_multiplier: float = 1, render_chart: int = 0, use_fedwatch: int = 0) -> dict:
+                vol_multiplier: float = 1, render_chart: int = 0, use_fedwatch: int = 0,
+                target_price: float = 0, drift_model: str = "gbm",
+                mean_price: float = 0, reversion_speed: float = 0.1,
+                reversion_band: float = 0) -> dict:
     """概率推演（Monte Carlo，确定性非 LLM）：未来价格区间 + 上涨概率。
 
     给定标的（默认黄金 GC=F；也支持 sh510300、NVDA 等股票/基金），自动取当前价 +
@@ -200,6 +206,10 @@ def monte_carlo(asset: str = "GC=F", days: int = 7, simulations: int = 10000,
     current_price: 显式当前价（0=自动取实时价）；render_chart: 1=生成概率路径区间图并返回路径。
     use_fedwatch: 1=自动取 CME FedWatch 加息概率参与推演（prob 下限=计价概率、
     drift 按“市场已部分计价”折减，确定性），结果含 fedwatch 字段；默认 0 不参与。
+    target_price: 目标价位（>0，输出 P(终点达目标)+P(路径内首触)+首触时点分布，T3）。
+    drift_model: "gbm"（默认）| "ou"（均值回归，T4，需 mean_price>0）。
+    mean_price: OU 长跑均值 μ（>0）；reversion_speed: 回归速度 θ（0~1/天，默认 0.1）。
+    reversion_band: OU 回归带 ±%（>0，仅标注，不影响模拟）。
     """
     days = max(1, min(int(days or 7), 365))
     simulations = max(1, min(int(simulations or 10000), 1000000))
@@ -210,7 +220,12 @@ def monte_carlo(asset: str = "GC=F", days: int = 7, simulations: int = 10000,
     try:
         d = ce.fetch_monte_carlo(str(asset or "GC=F"), days, simulations,
                                 float(current_price or 0) or None,
-                                shock, int(render_chart or 0), int(use_fedwatch or 0))
+                                shock, int(render_chart or 0), int(use_fedwatch or 0),
+                                target_price=(float(target_price) if float(target_price or 0) > 0 else None),
+                                drift_model=str(drift_model or "gbm"),
+                                mean_price=(float(mean_price) if float(mean_price or 0) > 0 else None),
+                                reversion_speed=float(reversion_speed or 0.1),
+                                reversion_band=(float(reversion_band) if float(reversion_band or 0) > 0 else None))
     except Exception as e:
         return _envelope({"error": str(e)[:160]}, 0, 1)
     if isinstance(d, dict) and d.get("status") in ("error", "blocked"):
@@ -258,12 +273,12 @@ def employment(country: str = "us", spark_points: int = 40) -> dict:
 
 
 @mcp.tool()
-def macro_cycle(economies: str = "us,eu,jp", with_curves: bool = False, render_chart: bool = False) -> dict:
+def macro_cycle(economies: str = "us,eu,jp,cn", with_curves: bool = False, render_chart: bool = False) -> dict:
     """多周期共振相位（宏观周期研究室，确定性计算非 LLM）。
 
     康波/基钦/朱格拉/库兹涅茨/达利欧/普林格多层周期相位、共振强度与历史关键节点宏观状态。
     相位由真实 FRED 序列（GDP/利率/信贷）经 monitor/cycle_calc 滤波推导，绝不估算、绝不造周期指数。
-    economies: 逗号分隔 us/eu/jp（默认 us,eu,jp；中国 GDP 数据源实测不可达不纳入）。
+    economies: 逗号分隔 us/eu/jp/cn（默认 us,eu,jp,cn；中国 GDP 序列已接入东财源）。
     with_curves: 附绘图曲线（GDP 同比+各周期滤波）；render_chart: 生成 300 DPI 大图并返回本地路径。
     返回 {status, economies, count, phases[, curves][, chart_path]}；
     数据不足 status=blocked（fail-closed），绝不估算。
@@ -277,6 +292,62 @@ def macro_cycle(economies: str = "us,eu,jp", with_curves: bool = False, render_c
         return _envelope({"error": d.get("reason")}, 0, 1)
     ok = d.get("count", 0) if isinstance(d, dict) else 0
     return _envelope(d, ok, 1)
+
+
+def _trade_envelope(data):
+    """交易工具信封：保留 trade_engine 给出的 status（ok/blocked + reason），补 fetched_at。"""
+    status = data.get("status", "blocked") if isinstance(data, dict) else "blocked"
+    return {"status": status,
+            "fetched_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            **(data if isinstance(data, dict) else {"error": str(data)[:160]})}
+
+
+@mcp.tool()
+def sim_trade(action: Literal["open", "close", "summary", "detail", "sim_round_step",
+                             "wake_soon", "wake_condition", "wake_fire", "wake_list",
+                             "wake_due", "wake_cancel", "wake_relaunch"],
+              mode: str = "high_pressure",
+              symbol: Optional[str] = None, side: Optional[str] = None,
+              qty: Optional[float] = None, leverage: Optional[int] = None,
+              profit_target_ratio: Optional[float] = None,
+              position_id: Optional[int] = None, close_all: bool = False,
+              instruction: Optional[str] = None,
+              in_seconds: Optional[float] = None, trigger_at: str = "",
+              condition: str = "", title: str = "",
+              poll_interval: int = 60, timeout_sec: int = 0, timeout_action: str = "silent",
+              status: str = "pending", task_id: Optional[int] = None) -> dict:
+    """模拟盘统一入口（双轨制，确定性非 LLM）：复用 monitor/trade_engine.py，与 WebUI /sim-trade、agent_tree 决策层同源。
+
+    action：
+      open            开仓（symbol/side/qty/mode/leverage/profit_target_ratio）
+      close           平仓（position_id 或 symbol+side，或 close_all=True 全平；mode）
+      summary         当前活跃账户概览（只读，mode）
+      detail          当前活跃账户详细持仓（只读，mode）
+      sim_round_step  跑一步双轨制模拟交易决策（instruction；ChiefAgent 唯一决策者）
+      wake_soon       设定一次性唤醒任务（instruction + in_seconds/trigger_at/condition/title）
+      wake_condition  设定监控条件一次性唤醒任务（condition/instruction/poll_interval/timeout_sec/timeout_action/title）
+      wake_fire       标记唤醒任务已触发（task_id）
+      wake_list       列出唤醒任务（status: pending|fired|cancelled，空=全部）
+      wake_due        列出已到触发时间且仍 pending 的一次性唤醒任务
+      wake_cancel     取消未触发的一次性唤醒任务（task_id）
+      wake_relaunch   为 pending 任务重新生成后台恢复命令（服务端重启后 AI 一键恢复，task_id）
+
+    仅模拟盘，无真实资金。价格取不到 → blocked no_quote（fail-closed）；无活跃账户 → blocked no_active_account。
+    """
+    if action == "wake_condition":
+        import json as _json
+        try:
+            cond = _json.loads(condition) if isinstance(condition, str) and condition else None
+        except Exception as e:
+            return {"status": "blocked", "reason": "invalid_condition", "detail": str(e)[:120]}
+        condition = cond
+    return _trade_envelope(ce.fetch_trade(
+        action, mode=mode, symbol=symbol, side=side, qty=qty, leverage=leverage,
+        profit_target_ratio=profit_target_ratio, position_id=position_id, close_all=close_all,
+        instruction=instruction, in_seconds=(float(in_seconds) if in_seconds else None),
+        trigger_at=trigger_at or None, condition=condition or None, title=title or None,
+        poll_interval=int(poll_interval), timeout_sec=int(timeout_sec), timeout_action=timeout_action or "silent",
+        status=status or "", task_id=task_id))
 
 
 if __name__ == "__main__":

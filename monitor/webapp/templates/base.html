@@ -101,6 +101,7 @@
           {{ item('/macro-geo', 'macro-geo', 'i-globe', '宏观地缘') }}
           {{ item('/factors', 'factors', 'i-radar', '多因子雷达') }}
           {{ item('/macro-cycle', 'macro-cycle', 'i-cycle', '宏观周期') }}
+          {{ item('/sim-trade', 'sim-trade', 'i-stock', '高压生存与推演') }}
           {{ item('/detail', 'detail', 'i-detail', '标的详情') }}
           {{ item('/perf', 'perf', 'i-gauge', '性能监控') }}
           {{ item('/sources', 'sources', 'i-warn', '数据源健康') }}
@@ -140,7 +141,6 @@
       <header class="page-head">
         <div>
           <h1 class="page-title">{{ title }}</h1>
-          {% block page_sub %}{% endblock %}
         </div>
         <div class="page-actions">{% block page_actions %}{% endblock %}</div>
       </header>

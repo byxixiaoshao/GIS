@@ -34,6 +34,7 @@ warnings.filterwarnings("ignore")
 import feedparser  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import apiconfig
 import timeutil  # noqa: E402
 import tools_api as ta  # noqa: E402
 
@@ -60,11 +61,12 @@ def _diag(source, ok, count=0, detail=""):
 
 # ================= 国内源 =================
 
-GOV_CN_API = ("https://sousuo.www.gov.cn/search-gov/data"
-              "?t=zhengcelibrary&q=&timetype=timeqb&mintime=&maxtime="
-              "&sort=pubtime&sortType=1&searchfield=title"
-              "&pcodeJiguan=&childtype=&subchildtype=&tsbq=&filetype="
-              "&p={page}&n={n}")
+GOV_CN_API = (str(apiconfig.get("policy", "gov_search_url",
+    "https://sousuo.www.gov.cn/search-gov/data"
+    "?t=zhengcelibrary&q=&timetype=timeqb&mintime=&maxtime="
+    "&sort=pubtime&sortType=1&searchfield=title"
+    "&pcodeJiguan=&childtype=&subchildtype=&tsbq=&filetype="
+    "&p={page}&n={n}")))
 
 
 def fetch_govcn_policies(pages=3, per_page=20):
@@ -169,27 +171,27 @@ def fetch_overseas_policies():
     rows = []
     # 美联储新闻发布
     rows += fetch_feedparser(
-        "https://www.federalreserve.gov/feeds/press_all.xml",
+        str(apiconfig.get("policy", "fed_news_url", "https://www.federalreserve.gov/feeds/press_all.xml")),
         "美联储-新闻发布", "US", max_items=12)
     # 美联储官员讲话
     rows += fetch_feedparser(
-        "https://www.federalreserve.gov/feeds/speeches.xml",
+        str(apiconfig.get("policy", "fed_speeches_url", "https://www.federalreserve.gov/feeds/speeches.xml")),
         "美联储-官员讲话", "US", max_items=12)
     # 欧洲央行（ECB）新闻发布 RSS
     rows += fetch_feedparser(
-        "https://www.ecb.europa.eu/rss/press.html",
+        str(apiconfig.get("policy", "ecb_news_url", "https://www.ecb.europa.eu/rss/press.html")),
         "欧洲央行-新闻发布", "EU", max_items=12)
     # 日本央行（BOJ）英文新闻发布 RSS
     rows += fetch_feedparser(
-        "https://www.boj.or.jp/en/news/press/data/rss.xml",
+        str(apiconfig.get("policy", "boj_news_url", "https://www.boj.or.jp/en/news/press/data/rss.xml")),
         "日本央行-新闻发布", "JP", max_items=12)
     # 英格兰银行（BoE）英文新闻 RSS
     rows += fetch_feedparser(
-        "https://www.bankofengland.co.uk/rss/news",
+        str(apiconfig.get("policy", "boe_news_url", "https://www.bankofengland.co.uk/rss/news")),
         "英格兰银行-新闻", "UK", max_items=12)
     # 白宫官方 RSS（可能被墙，失败自动跳过）
     rows += fetch_feedparser(
-        "https://www.whitehouse.gov/feed/",
+        str(apiconfig.get("policy", "whitehouse_url", "https://www.whitehouse.gov/feed/")),
         "白宫", "US", max_items=12)
     return rows
 

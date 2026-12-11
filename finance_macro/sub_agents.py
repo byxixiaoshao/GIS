@@ -154,12 +154,17 @@ class DomainSummarizer:
         self.ai_summary = ai_summary
 
     def run(self, items):
-        """返回 dict：raw=原始条目，summary=客观总结文本（未启用则为 None）。"""
+        """返回 dict：raw=原始条目，labels=规则标签（T11），summary=客观总结（未启用/失败走降级）。"""
         result = {"domain": self.domain, "raw": items, "summary": None}
+        # T11：始终按标题关键词打规则标签（国别/资产/事件类型），与是否启用 AI 无关
+        result["labels"] = [ _label_item((it or {}).get("title") if isinstance(it, dict) else it)
+                             for it in (items or [])]
         if not self.ai_summary:
+            result["summary_mode"] = "disabled"
             return result
         if not items:
             result["summary"] = "（无数据）"
+            result["summary_mode"] = "empty"
             return result
         lines = []
         for it in items[:30]:
@@ -171,8 +176,39 @@ class DomainSummarizer:
             # 送 LLM 前脱敏，避免硬敏感词触发国内模型 400
             lines.append("- " + ce.sanitize_news(body))
         user = "以下是抓取到的原始条目，请客观总结：\n" + "\n".join(lines)
-        result["summary"] = _chat(SUMMARIZER_PROMPTS.get(self.domain, SUMMARIZER_PROMPTS["news"]), user)
+        summary = _chat(SUMMARIZER_PROMPTS.get(self.domain, SUMMARIZER_PROMPTS["news"]), user)
+        if summary:
+            result["summary"] = summary
+            result["summary_mode"] = "ai"
+        else:
+            # T12 降级：LLM 未配置/失败时不再返回 None，改用抽取式汇总 + 标签统计
+            result["summary"] = self._extractive_summary(items)
+            result["summary_mode"] = "degraded"
         return result
+
+    @staticmethod
+    def _extractive_summary(items):
+        """T12 本地抽取式汇总（无 LLM）：按规则标签统计国别/资产/类型分布 + 前 5 条标题，
+        标记 degraded（非 AI 生成）。客观计数，不编造结论。"""
+        labs = [_label_item((it or {}).get("title") if isinstance(it, dict) else it) for it in items]
+        def _top(key):
+            from collections import Counter
+            c = Counter()
+            for lb in labs:
+                v = lb.get(key)
+                for x in (v if isinstance(v, list) else [v]):
+                    if x and x != "其他":
+                        c[x] += 1
+            return ["%s×%d" % (k, n) for k, n in c.most_common(5)]
+        titles = [((it or {}).get("title") if isinstance(it, dict) else str(it)) for it in items[:5]]
+        titles = [t for t in titles if t]
+        parts = ["【规则降级汇总·非 AI】共 %d 条" % len(items)]
+        parts.append("国别: %s" % (", ".join(_top("region")) or "未识别"))
+        parts.append("资产: %s" % (", ".join(_top("assets")) or "未识别"))
+        parts.append("类型: %s" % (", ".join(_top("event_type")) or "未识别"))
+        if titles:
+            parts.append("要闻:\n- " + "\n- ".join(ce.sanitize_news(t) for t in titles))
+        return "\n".join(parts)
 
 
 # ================= 2) 政策策略师 =================
@@ -192,7 +228,40 @@ REGION_LABELS = {"US": "美国", "CN": "国内", "EU": "欧洲", "JP": "日本",
 
 
 def _region_label(region):
-    return REGION_LABELS.get(str(region or "").strip().lower(), "其他")
+    # 键多为大写（US/CN/EU/...），旧值 "intl" 为小写：先大写查，未中再小写查（大小写不敏感）
+    k = str(region or "").strip().upper()
+    return REGION_LABELS.get(k, REGION_LABELS.get(k.lower(), "其他"))
+
+
+# T11 新闻规则标签：无 LLM 时按标题关键词打 国别/资产/事件类型 标签（客观规则，非 AI 判读）
+_ASSET_KW = (("黄金", ("gold", "xau", "黄金", "金价")),
+             ("原油", ("oil", "crude", "wti", "brent", "原油", "油价")),
+             ("美元", ("dollar", "usd", "美元", "dxy", "美元指数")),
+             ("美股", ("s&p", "nasdaq", "dow", "美股", "道指", "纳指", "标普")),
+             ("A股", ("a股", "上证", "沪深", "csi", "深证", "创业板")),
+             ("国债", ("bond", "yield", "国债", "美债", "收益率")),
+             ("加密", ("btc", "bitcoin", "加密", "以太")),
+             ("铜", ("copper", "铜")))
+_TYPE_KW = (("货币政策", ("利率", "加息", "降息", "准备金", "降准", "fomc", "fed", "ecb", "boj", "央行")),
+            ("财政政策", ("财政", "赤字", "国债", "税收", "预算", "补贴")),
+            ("通胀", ("通胀", "cpi", "ppi", "物价")),
+            ("就业", ("就业", "失业", "非农", "初请", "薪资")),
+            ("贸易/地缘", ("关税", "贸易", "制裁", "地缘", "冲突", "出口管制")),
+            ("监管", ("监管", "反垄断", "处罚", "证监会", "sec")))
+_REGION_TEXT_KW = (("美国", ("fed", "fomc", "美国", "美股", "美联储", "nasdaq", "us")),
+                   ("国内", ("央行", "中国", "a股", "人民币", "国内", "证监会", "统计局")),
+                   ("欧洲", ("ecb", "欧洲", "欧元", "德国", "法国", "boe", "dax")),
+                   ("日本", ("日央行", "boj", "日元", "日本", "nikkei")),
+                   ("香港", ("香港", "港股", "恒生", "hk")))
+
+
+def _label_item(title):
+    """按标题关键词给一条新闻打 {region, assets, event_type}（纯规则，degraded 标注）。"""
+    t = str(title or "").lower()
+    region = next((r for r, kws in _REGION_TEXT_KW if any(k in t for k in kws)), "其他")
+    assets = [a for a, kws in _ASSET_KW if any(k in t for k in kws)] or ["其他"]
+    etype = next((ty for ty, kws in _TYPE_KW if any(k in t for k in kws)), "其他")
+    return {"region": region, "assets": assets, "event_type": etype, "label_method": "keyword"}
 
 
 class PolicyAgent:
@@ -217,8 +286,53 @@ class PolicyAgent:
                 ) + "\n".join(lines)
         raw = _chat(POLICY_SYSTEM, user, max_tokens=8192)
         if not raw:
-            return []
-        return self._parse_json_array(raw, policy_data)
+            return self._rule_based(policy_data)
+        parsed = self._parse_json_array(raw, policy_data)
+        return parsed if parsed else self._rule_based(policy_data)
+
+    @staticmethod
+    def _rule_based(policy_data):
+        """本地关键词规则降级解读（T9）：LLM 未配置/失败时给粗分类，
+        绝不冒充 AI 模型分析——每条标记 degraded=True 且 reasoning 注明为规则兑底。
+        仅做保守分类（policy_type/hawkish_or_dovish/affected_assets），不猜影响力度细节。
+        """
+        KW = (("货币政策", ("利率", "加息", "降息", "准备金", "降准", "公开市场", "omo", "mlf", "lpr",
+                            "fed", "fomc", "ecb", "boj", "央行", "联储")),
+              ("财政政策", ("财政", "赤字", "国债", "税收", "补贴", "支出", "预算", "财政部")),
+              ("贸易政策", ("关税", "贸易", "出口管制", "进口", "制裁", "wto")),
+              ("监管政策", ("监管", "合规", "反垄断", "处罚", "罚款", "牌照", "证监会", "sec")))
+        HAWK = ("加息", "紧缩", "鹰派", "收紧", "上调利率", "缩表", "taper",
+                "hike", "hikes", "hiking", "tighten", "hawkish", "raise rate", "rate hike", "lifting rates")
+        DOVE = ("降息", "宽松", "鸽派", "降准", "下调利率", "扩表", "刺激",
+                "cut", "cuts", "dovish", "ease", "easing", "lower rate", "rate cut", "stimulus", "inject")
+        out = []
+        for it in policy_data:
+            t = (ce.sanitize_news(it.get("title", "")) or "").lower()
+            ptype = "其他"
+            for label, kws in KW:
+                if any(k in t for k in kws):
+                    ptype = label
+                    break
+            if any(k in t for k in HAWK):
+                hob = "鹰派"
+            elif any(k in t for k in DOVE):
+                hob = "鸽派"
+            else:
+                hob = "中性"
+            out.append({
+                "title": it.get("title", ""),
+                "source": it.get("source", ""),
+                "region": _region_label(it.get("region")),
+                "published": it.get("published", ""),
+                "policy_type": ptype,
+                "hawkish_or_dovish": hob,
+                "affected_assets": "需人工判读（降级模式未分析）",
+                "impact_magnitude": 0,
+                "reasoning": "本地关键词规则兑底（非 AI 模型分析）：仅按标题关键词粗分类政策类型与鹰鸽倾向，"
+                             "受影响资产与力度需人工或 AI 复核。",
+                "degraded": True,
+            })
+        return out
 
     @staticmethod
     def _parse_json_array(text, policy_data):

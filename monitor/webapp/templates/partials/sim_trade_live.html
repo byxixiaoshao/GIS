@@ -1,0 +1,202 @@
+{# 模拟盘实况面板（内容片段，无自轮询/无 tab：由页面层 #sim-live 统一轮询与轨道切换） #}
+<div id="sim-trade-live">
+  {% if error %}<div class="trade-error">错误：{{ error }}</div>{% endif %}
+
+  {% if market_status %}
+    <div class="mkt-strip">
+      <span class="mkt-strip-title">市场状态</span>
+      {% for m in market_status %}
+        <span class="mkt" title="{{ m.market_label }} · {{ m.detail.local_now }}{% if m.next_open_label %} · {{ m.next_open_label }}{% endif %}">
+          <i class="mkt-dot {{ 'is-open' if m.is_open else ('is-ext' if m.allow else 'is-closed') }}"></i>{{ m.market_label }}
+          <b>{{ m.label }}</b>{% if m.next_open_label %}<span class="mkt-next">{{ m.next_open_label }}</span>{% endif %}
+        </span>
+      {% endfor %}
+    </div>
+  {% endif %}
+
+  {% if not has_account %}
+    <div class="empty">
+      {% if tab == 'high_pressure' %}
+        <p>高压生存轨 · 暂无活跃局。创建一局后开始。</p>
+        <form class="sim-form" hx-post="/api/sim-trade/start" hx-target="#sim-trade-live" hx-swap="outerHTML">
+          <input type="hidden" name="mode" value="high_pressure">
+          <input type="hidden" name="tab" value="high_pressure">
+          <label class="sim-field">初始资金<input class="input" type="number" name="capital" value="100000" min="1000" step="1000" required></label>
+          <label class="sim-field">目标盈利%<input class="input" type="number" name="profit_target_pct" value="20" min="1" step="1" required></label>
+          <label class="sim-field">截止日期<input class="input" type="date" name="deadline" value=""></label>
+          <button class="btn btn--primary" type="submit">创建高压局</button>
+        </form>
+      {% else %}
+        <p>无限资金轨 · 无本金、无现金约束（现货式，杠杆 1）。在下方输入标的与数量买入即可开始。</p>
+      {% endif %}
+    </div>
+  {% else %}
+
+    {% if tab == 'high_pressure' %}
+      <div class="stats">
+        <div class="stat"><div class="stat-val">{{ '%.2f'|format(account.equity) }}</div><div class="stat-label">净值（现金+持仓）</div></div>
+        <div class="stat"><div class="stat-val {{ 'up' if account.total_pnl >= 0 else 'down' }}">{{ '%+.2f'|format(account.total_pnl) }} <span class="sim-sub">({{ '%+.2f'|format(account.total_return_pct) }}%)</span></div><div class="stat-label">总盈亏 · 较初始</div></div>
+        <div class="stat"><div class="stat-val">{{ '%.2f'|format(account.cash) }}</div><div class="stat-label">持有资金（可用）</div></div>
+        <div class="stat"><div class="stat-val">{{ '%.2f'|format(account.margin_total) }}</div><div class="stat-label">持仓占用</div></div>
+        <div class="stat"><div class="stat-val">{% if account.win_rate is not none %}{{ '%.1f'|format(account.win_rate) }}%{% else %}—{% endif %}</div><div class="stat-label">胜率（{{ account.wins }}/{{ account.closed_count }}）</div></div>
+      </div>
+      <div class="sim-meta">
+        <span>初始资金 <b>{{ '%.2f'|format(account.initial_capital) }}</b></span>
+        <span>目标盈利 <b>{{ '%.2f'|format(account.profit_target or 0) }}</b>（达标自动止盈）</span>
+        <span>强平线 <b class="down">{{ '%.2f'|format(account.stop_loss_line or 0) }}</b>（净值 80%）</span>
+        <span>截止 <b>{{ account.deadline or '未设' }}</b></span>
+        <span>杠杆 <b>{{ account.leverage or '—' }}x</b></span>
+      </div>
+      <div class="sim-actions">
+        <form hx-post="/api/sim-trade/step" hx-target="#sim-trade-live" hx-swap="outerHTML">
+          <input type="hidden" name="mode" value="high_pressure">
+          <input type="hidden" name="tab" value="high_pressure">
+          <button class="btn" type="submit">手动推演一步</button>
+        </form>
+        <form hx-post="/api/sim-trade/early-close" hx-target="#sim-trade-live" hx-swap="outerHTML"
+              hx-confirm="确定提前结束并清空全部持仓？将按现价全部平仓并结束本局。">
+          <input type="hidden" name="tab" value="high_pressure">
+          <button class="btn btn--danger" type="submit">提前结束 · 清空账户</button>
+        </form>
+      </div>
+    {% endif %}
+
+    {% if tab == 'unlimited' %}
+      <div class="stats">
+        <div class="stat"><div class="stat-val">{{ '%.2f'|format(account.equity) }}</div><div class="stat-label">净值（现金+持仓）</div></div>
+        <div class="stat"><div class="stat-val {{ 'up' if account.total_pnl >= 0 else 'down' }}">{{ '%+.2f'|format(account.total_pnl) }} <span class="sim-sub">({{ '%+.2f'|format(account.total_return_pct) }}%)</span></div><div class="stat-label">总盈亏</div></div>
+        <div class="stat"><div class="stat-val {{ 'down' if account.cash < 0 else '' }}">{{ '%.2f'|format(account.cash) }}</div><div class="stat-label">现金（负=透支）</div></div>
+      </div>
+    {% endif %}
+
+    <div class="sim-head">买入<span class="muted">同标的重复买入 = 加仓并按加权均价合并</span></div>
+    <form class="sim-form sim-buy" hx-post="/api/sim-trade/buy" hx-target="#sim-trade-live" hx-swap="outerHTML">
+      <input type="hidden" name="tab" value="{{ tab }}">
+      <input class="input sim-symbol" type="text" name="symbol" placeholder="标的代码，如 nvda / sh600519 / GC=F" required>
+      <input class="input sim-qty" type="number" name="qty" min="0.0001" step="0.0001" placeholder="数量" required>
+      <button class="btn btn--primary" type="submit">买入</button>
+      <span class="trade-busy">下单中…</span>
+    </form>
+
+    {% if tab == 'unlimited' %}
+      <div class="sim-actions">
+        <form hx-post="/api/sim-trade/step" hx-target="#sim-trade-live" hx-swap="outerHTML">
+          <input type="hidden" name="mode" value="unlimited">
+          <input type="hidden" name="tab" value="unlimited">
+          <button class="btn" type="submit">AI 推演一步</button>
+        </form>
+      </div>
+    {% endif %}
+
+    <div class="sim-head">当前持仓<span class="muted">{{ positions|length }} 个标的 · 点「详情 / 卖出」弹窗内加仓 / 卖出（可部分卖）</span></div>
+    <div class="tw">
+      <table class="dt">
+        <thead><tr>
+          <th>标的</th><th>方向</th><th class="r">数量</th><th class="r">买入均价</th><th class="r">投入资金</th>
+          <th class="r">现价</th><th class="r">浮动盈亏</th><th class="r">收益率</th><th>操作</th>
+        </tr></thead>
+        <tbody>
+          {% for p in positions %}
+            <tr>
+              <td class="sym">{{ p.symbol }}</td>
+              <td class="{{ 'up' if p.side == 'buy' else 'down' }}">{{ '多' if p.side == 'buy' else '空' }}</td>
+              <td class="r">{{ p.qty }}</td>
+              <td class="r">{{ '%.4f'|format(p.entry_price) }}</td>
+              <td class="r">{{ '%.2f'|format(p.margin) }}</td>
+              <td class="r">{% if p.last_price is not none %}{{ '%.4f'|format(p.last_price) }}{% else %}<span class="muted">—</span>{% endif %}</td>
+              <td class="r {{ 'up' if (p.unrealized_pnl or 0) >= 0 else 'down' }}">{% if p.unrealized_pnl is not none %}{{ '%+.2f'|format(p.unrealized_pnl) }}{% else %}—{% endif %}</td>
+              <td class="r {{ 'up' if (p.return_pct or 0) >= 0 else 'down' }}">{% if p.return_pct is not none %}{{ '%+.2f'|format(p.return_pct) }}%{% else %}—{% endif %}</td>
+              <td><button class="btn btn--ghost btn--sm" hx-get="/partials/sim-trade-position/{{ p.id }}?tab={{ tab }}" hx-target="#sim-pos-modal-body" hx-swap="innerHTML">详情 / 卖出</button></td>
+            </tr>
+          {% else %}
+            <tr><td colspan="9" class="muted">暂无持仓。在上方买入。</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    {% if tab == 'high_pressure' %}
+      <div class="sim-head">已结束局<span class="muted">最近</span></div>
+      <div class="tw">
+        <table class="dt">
+          <thead><tr><th>开始</th><th>结束</th><th>结果</th><th class="r">净值</th><th class="r">平仓数</th><th class="r">胜率</th><th>原因</th></tr></thead>
+          <tbody>
+            {% for r in runs %}
+              <tr>
+                <td class="muted">{{ (r.started_at or '')[:16] }}</td>
+                <td class="muted">{{ (r.ended_at or '')[:16] }}</td>
+                <td><span class="pill pill-{{ 'up' if r.result == 'target_reached' else ('down' if r.result == 'stop_loss' else 'warn') }}">{{ {'target_reached':'达标止盈','stop_loss':'强平出局','deadline':'到期平仓','manual':'手动结束','early_close':'提前清空'}.get(r.result, r.result or '—') }}</span></td>
+                <td class="r">{{ '%.2f'|format(r.final_equity) if r.final_equity is not none else '—' }}</td>
+                <td class="r">{{ r.closed_count }}</td>
+                <td class="r">{% if r.win_rate is not none %}{{ '%.1f'|format(r.win_rate) }}%{% else %}—{% endif %}</td>
+                <td class="muted">{{ r.trigger_reason or '' }}</td>
+              </tr>
+            {% else %}
+              <tr><td colspan="7" class="muted">暂无已结束局。</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endif %}
+
+    <details class="sim-note">
+      <summary>决策链 / 风控日志</summary>
+      <div class="tw">
+        <table class="dt dt--text">
+          <tbody>
+            {% for e in events %}
+              <tr><td class="muted">{{ (e.created_at or '')[:19] }}</td><td><span class="pill">{{ e.kind }}</span></td><td class="muted">{{ e.message }}</td></tr>
+            {% else %}
+              <tr><td colspan="3" class="muted">暂无日志。</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  {% endif %}
+
+  <details class="sim-note sim-note--info">
+    <summary>模拟盘说明 / 免责</summary>
+    <div class="note">
+      本页所有交易为本地模拟（无真实资金、无经纪通道），用于验证「子Agent情报 + LLM 决策 + 确定性核算」的预测胜率，不构成任何投资建议。<br>
+      <b>无限资金轨</b>：无本金、无现金约束，现货式买入（杠杆 1），可透支、不设强平；账户常驻（无活跃局时自动建户，无需手动激活）。账户级无「详情」概念，逐标的明细请点各持仓的「详情」。<br>
+      <b>高压生存轨</b>：手动创建一局（初始资金 / 目标盈利% / 截止日期），净值跌破初始资金 80% 自动强平、达标自动止盈、到截止日期自动平仓结束。<br>
+      行情为真实实时价（yfinance / 新浪 / 东财），成交按实时价确定性核算。
+    </div>
+  </details>
+</div>
+
+<style>
+  .sim-head { display: flex; align-items: baseline; gap: 8px; font-size: 13.5px; font-weight: 600; margin: 18px 0 8px; }
+  .sim-head .muted { font-weight: 400; font-size: 12px; color: var(--text-faint); }
+  .sim-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin: 0 0 4px; }
+  .sim-field { display: inline-flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-faint); }
+  .sim-buy .sim-symbol { flex: 1 1 220px; min-width: 0; }
+  .sim-buy .sim-qty { width: 120px; }
+  .sim-buy button[type="submit"] { align-self: flex-end; }
+  .sim-meta { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12px; color: var(--text-faint); margin: 10px 0 2px; }
+  .sim-meta b { color: var(--text); font-weight: 600; }
+  .sim-meta .down { color: var(--down); }
+  .sim-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0 0; }
+  .sim-note { margin-top: 14px; }
+  .sim-note summary { cursor: pointer; color: var(--text-faint); font-size: 12.5px; user-select: none; }
+  .sim-note summary:hover { color: var(--text); }
+  .sim-note[open] summary { color: var(--text-dim); margin-bottom: 8px; }
+  .sim-note--info { margin-top: 20px; }
+  .trade-busy { display: none; color: var(--warn); font-size: 12px; align-self: flex-end; line-height: 32px; }
+  .sim-form.htmx-request .trade-busy { display: inline; }
+  .sim-form.htmx-request button[type="submit"] { opacity: .6; pointer-events: none; }
+  .trade-error { color: var(--down); font-size: 13px; padding: 6px 0; }
+  .sym { font-weight: 600; }
+  .sim-sub { font-size: 12.5px; color: var(--text-faint); font-weight: 500; }
+  .btn--sm { height: 26px; padding: 0 10px; font-size: 12px; font-weight: 500; }
+  .mkt-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; margin: 0 0 6px; font-size: 12px; color: var(--text-faint); }
+  .mkt-strip-title { font-weight: 600; color: var(--text-dim); margin-right: 2px; }
+  .mkt { display: inline-flex; align-items: center; gap: 5px; }
+  .mkt b { color: var(--text); font-weight: 600; }
+  .mkt-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+  .mkt-dot.is-open { background: var(--up); box-shadow: 0 0 0 3px color-mix(in srgb, var(--up) 18%, transparent); }
+  .mkt-dot.is-ext { background: var(--warn); }
+  .mkt-dot.is-closed { background: var(--text-faint); opacity: .6; }
+  .mkt-next { color: var(--text-faint); font-size: 11.5px; }
+</style>
