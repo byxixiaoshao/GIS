@@ -157,6 +157,8 @@ class BaseSubAgent:
     """
     role = "基础子 Agent"
     tools = []
+    # 是否生成 event_shock（事件冲击假设，LLM 提议；News/Policy 类子类置 True）
+    emits_event_shock = False
 
     def __init__(self):
         self.name = type(self).__name__
@@ -235,8 +237,51 @@ class BaseSubAgent:
             log.warning("%s 取数失败: %s", self.name, e)
             data = {"error": str(e)}
         summary = self.summarize(instruction, data)
+        # 事件冲击假设（仅 emits_event_shock 的子类且指令命中推演意图时，LLM 提议）
+        shock = self._event_shock(instruction, data)
+        if shock and isinstance(data, dict):
+            data["event_shock"] = shock
         return {"agent": self.name, "role": self.role,
                 "summary": summary, "data": data}
+
+    def _event_shock(self, instruction, data):
+        """重大事件 → LLM 推理 event_shock 假设；非推演指令或无事件 → None。
+
+        event_shock = {"prob", "drift_shift", "vol_multiplier"}（Agents propose，
+        数值计算由 monte_carlo typed code 完成，此处只提议不计算）。
+        """
+        if not self.emits_event_shock:
+            return None
+        if not any(k in (instruction or "").lower() for k in MC_INTENT_KEYWORDS):
+            return None
+        try:
+            payload = ce.sanitize_news(
+                json.dumps(_clean(data or {}), ensure_ascii=False)[:1500])
+        except Exception:
+            payload = ""
+        text = _chat(ce.sanitize_news(EVENT_SHOCK_PROMPT),
+                     "用户问题：%s\n数据：%s" % (ce.sanitize_news(instruction), payload))
+        if not text:
+            return None
+        try:
+            s, e = text.find("{"), text.rfind("}")
+            d = json.loads(text[s:e + 1]) if s != -1 and e > s else {}
+        except Exception:
+            log.info("%s event_shock 解析失败，无冲击假设", self.name)
+            return None
+        if not isinstance(d, dict) or not d:
+            return None
+        try:
+            prob = float(d.get("prob", 0))
+            drift = float(d.get("drift_shift", 0))
+            volm = float(d.get("vol_multiplier", 1))
+        except (ValueError, TypeError):
+            return None
+        if not (0 <= prob <= 1) or not (volm > 0):
+            return None
+        shock = {"prob": prob, "drift_shift": drift, "vol_multiplier": volm}
+        log.info("%s 生成 event_shock: %s", self.name, shock)
+        return shock
 
 
 # ================= 领域子 Agent（底层） =================
@@ -244,6 +289,7 @@ class BaseSubAgent:
 class FinanceNewsAgent(BaseSubAgent):
     role = "金融新闻分析师"
     tools = ["search_news", "get_latest_news"]
+    emits_event_shock = True
 
     def gather(self, instruction):
         r = self._allowed("search_news")(instruction, limit=10)
@@ -255,6 +301,7 @@ class FinanceNewsAgent(BaseSubAgent):
 class TechNewsAgent(BaseSubAgent):
     role = "科技新闻分析师"
     tools = ["search_news", "get_latest_news"]
+    emits_event_shock = True
 
     def gather(self, instruction):
         r = self._allowed("search_news")(instruction, limit=10)
@@ -307,6 +354,7 @@ class TechInnovationAgent(BaseSubAgent):
 class WarNewsAgent(BaseSubAgent):
     role = "战争与地缘政治分析师"
     tools = ["search_news", "get_latest_news"]
+    emits_event_shock = True
 
     def gather(self, instruction):
         r = self._allowed("search_news")(instruction, limit=10)
@@ -447,9 +495,21 @@ class PolicyAgent(BaseSubAgent):
     工具边界：仅可调 get_latest_policies / search_policy，两函数均返回干净 JSON。
     """
     role = ("全球宏观政策分析师：必须区分地域（US 美联储 / CN 中国 / EU 欧洲央行 / "
-            "JP 日本央行 / HK 香港），并推演跨国政策分化对汇率与全球资产的影响。")
+            "JP 日本央行 / HK 香港），并推演跨国政策分化对汇率与全球资产的影响。"
+            "在解读任何宏观经济数据或货币政策时，你绝对不能只看数据绝对值的好坏。"
+            "你必须区分：符合预期、超预期、不及预期。"
+            "判断依据必须是 get_market_consensus 返回的真值；无真值时声明「未获取一致预期，按绝对值解读」，"
+            "不得凭训练记忆猜测市场预期。"
+            "当宏观事件结果符合或接近市场一致预期，且事件前资产已呈现单边趋势时，"
+            "必须触发「利空/利多出尽」的反转逻辑。drift_shift 应向相反方向偏移。"
+            "你现在拥有 CME FedWatch 的加息概率真值（如加息25bp概率94.6%），以及宏观日历的实际值/预期值。"
+            "若 FedWatch 加息概率已超 90% 且事件落地符合预期（完全计价/Price-in），即使宏观日历显示利空，"
+            "也必须触发「利空出尽」反转，event_shock.drift_shift 应向相反方向（小幅正）偏移。")
     tools = ["get_latest_policies", "search_policy", "get_macro_indicators",
-             "get_global_liquidity", "quant_real_rate"]
+             "get_global_liquidity", "quant_real_rate",
+             "get_market_consensus", "quant_expectation_gap",
+             "get_cme_fedwatch_consensus"]
+    emits_event_shock = True
 
     def gather(self, instruction):
         text = str(instruction or "").strip()
@@ -475,6 +535,29 @@ class PolicyAgent(BaseSubAgent):
         # 费雪实际利率（黄金定价锚）：需名义利率 + CPI 两个真值；
         # 缺任一则 fail-closed 跳过，绝不估算（当前无 CPI 源时保持诚实 blocked）
         data["real_rate"] = self._real_rate()
+        # 预期差引擎（§二/§四）：指令含宏观事件 → 一致预期真值（typed 判定）+ 映射；
+        # 任一真值缺失 blocked（防幻觉，不 LLM 填补）；数值由 quant_expectation_gap 决定
+        et = _detect_event_type(text)
+        if et:
+            try:
+                data["consensus"] = json.loads(
+                    self._allowed("get_market_consensus")(et))
+            except Exception as e:
+                data["consensus"] = {"status": "blocked", "reason": str(e)}
+            if data["consensus"].get("status") == "ok":
+                try:
+                    data["expectation_gap"] = json.loads(
+                        self._allowed("quant_expectation_gap")(
+                            data["consensus"].get("consensus_gap")))
+                except Exception as e:
+                    data["expectation_gap"] = {"status": "blocked", "reason": str(e)}
+            # CME FedWatch（FOMC 专用真值，§九）：加息概率 + 降级宏观日历判 gap，独立于 news 环
+            if et == "fomc":
+                try:
+                    data["fedwatch"] = json.loads(
+                        self._allowed("get_cme_fedwatch_consensus")())
+                except Exception as e:
+                    data["fedwatch"] = {"status": "blocked", "reason": str(e)}
         return data
 
     def _real_rate(self):
@@ -670,7 +753,11 @@ class MacroAgent(BaseSubAgent):
     判断经济周期阶段（美林时钟）与通胀趋势。数值全为工具真值，不估算。
     """
     role = ("宏观数据因子分析师：结合 CPI/PPI/PMI/社融/M2/利率/LPR 等真实宏观序列，"
-            "判断经济周期阶段（复苏/过热/滞胀/衰退）与通胀趋势。")
+            "判断经济周期阶段（复苏/过热/滞胀/衰退）与通胀趋势。"
+            "在解读任何宏观经济数据或货币政策时，你绝对不能只看数据绝对值的好坏。"
+            "你必须区分：符合预期、超预期、不及预期。"
+            "判断依据必须是 get_market_consensus 返回的真值；无真值时声明「未获取一致预期，按绝对值解读」，"
+            "不得凭训练记忆猜测市场预期。")
     tools = ["get_macro_snapshot", "get_macro_indicators", "get_global_liquidity"]
 
     def gather(self, instruction):
@@ -704,6 +791,40 @@ class MacroAgent(BaseSubAgent):
             parts.append("实际利率 %s%%" % rr["real_rate"])
         base = (";".join(parts) if parts else "（暂无宏观序列真值）")
         return "[%s] 宏观数据：%s。" % (self.name, base)
+
+
+class MacroCycleAgent(BaseSubAgent):
+    """长周期共振：康波/基钦/朱格拉/库兹涅茨/达利欧/普林格多层叠加 + 历史节点宏观状态。
+    相位值/共振强度/节点状态由 cycle_calc typed code 算；LLM 只做定性推演与节点状态解读。"""
+    role = ("长周期共振分析师：综合康波/基钦/朱格拉/库兹涅茨/达利欧/普林格多层周期相位，"
+            "判断未来大级别拐点与共振方向（复苏/过热/滞胀/衰退）。"
+            "相位值、共振强度、历史节点宏观状态全部来自 quant_cycle_phase 返回的 typed code 真值；"
+            "你只做定性推演与节点状态解读，绝不计算、绝不编造周期日期或指数。")
+    tools = ["quant_cycle_phase"]
+
+    def gather(self, instruction):
+        out = {}
+        try:
+            res = json.loads(self._allowed("quant_cycle_phase")())
+            self._record_quant("quant_cycle_phase", {"economies": ["us", "eu", "jp"]}, res)
+            out["cycle_phase"] = res
+        except Exception as e:
+            out["cycle_phase"] = {"error": str(e)}
+        return out
+
+    def _rule_summary(self, data):
+        res = (data or {}).get("cycle_phase") or {}
+        if res.get("status") != "ok":
+            return "[%s] 周期相位：%s" % (self.name,
+                   res.get("reason") or res.get("error") or "无数据")
+        parts = []
+        for eid, v in res["value"].items():
+            val = v.get("value") or {}
+            rv = (val.get("resonance") or {}).get("value") or {}
+            parts.append("%s %s(强度%s)" % (val.get("name"), rv.get("kind"),
+                                            rv.get("strength")))
+        return "[%s] 长周期共振：%s。" % (self.name,
+               ";".join(parts) if parts else "暂无周期数据")
 
 
 class IndustryAgent(BaseSubAgent):
@@ -1015,6 +1136,10 @@ ROUTE_RULES = [
     # 宏观因子层（SKILL.md §1）：非农/PMI/波动率/供需/突发事件 等
     ("MacroAgent", ["cpi", "通胀", "ppi", "pmi", "社融", "m2", "lpr", "利率",
                      "gdp", "经济数据", "宏观数据"]),
+    # 长周期共振（宏观周期研究室，2026-12-10 增）：周期/康波/长线/共振/大级别
+    ("MacroCycleAgent", ["周期", "康波", "基钦", "朱格拉", "库兹涅茨", "共振",
+                         "经济周期", "长线", "大级别", "拐点", "衰退", "普林格",
+                         "达利欧", "债务周期", "多周期"]),
     ("IndustryAgent", ["非农", "就业", "景气", "实体经济", "gdp", "制造业",
                        "消费", "pmi"]),
     ("LiquidityAgent", ["资金流向", "流动性", "央行购金", "etf申赎", "持仓",
@@ -1046,6 +1171,7 @@ ALL_AGENTS = {
     "SupplyDemandAgent": SupplyDemandAgent,
     "EventAgent": EventAgent,
     "CrossAssetAgent": CrossAssetAgent,
+    "MacroCycleAgent": MacroCycleAgent,
 }
 
 
@@ -1076,7 +1202,7 @@ MERMAID_OUTPUT_RULE = (
 # 每项为 (板块标题, [归属的子 Agent 名])。
 REPORT_SECTORS = [
     ("宏观与政策", ["PolicyAgent", "FinanceNewsAgent", "EventRadarAgent",
-                     "MacroAgent", "IndustryAgent", "EventAgent"]),
+                     "MacroAgent", "IndustryAgent", "EventAgent", "MacroCycleAgent"]),
     ("地缘与汇率", ["WarNewsAgent", "ForexAgent", "GlobalLiquidityAgent",
                      "LiquidityAgent"]),
     ("科技与产业", ["TechNewsAgent", "TechInnovationAgent"]),
@@ -1107,6 +1233,52 @@ CROSS_ASSET_RULES = (
     "（市场或交易非理性狂热/严重通胀），必须在报告中发出【红色警告】。\n"
     "- 与科技吸血效应（TECH_SIPHON_RULE）并存不冲突：规则 C 关注「美元+黄金+美股同涨」的"
     "极端背离，吸血效应关注「科技→黄金」跷跷板，二者互补。\n"
+)
+
+# 概率推演（Monte Carlo）：Agents propose（event_shock 假设），typed code computes。
+# 指令命中这些关键词时，ChiefAgent 走 MC 链路（取价 → 自身日波动率 → 概率区间 → 研报段）。
+MC_INTENT_KEYWORDS = [
+    "未来", "下周", "概率", "推演", "会跌到", "会涨到", "会跌多少", "会涨多少",
+    "价格区间", "区间", "模拟", "蒙特卡洛", "monte", "会不会跌", "跌到哪", "涨到哪",
+]
+MC_ASSET = "GC=F"        # 默认推演标的（黄金期货代码，与现货同价）
+MC_DAYS = 7             # 默认推演天数
+MC_SIMULATIONS = 10000  # 默认模拟路径数
+
+# 预期差引擎：指令 → 事件类型（供 PolicyAgent 判定 consensus 事件）
+_EVENT_TYPE_KW = [
+    ("fomc", ["fomc", "议息", "加息", "降息", "利率决议", "美联储"]),
+    ("cpi", ["cpi"]),
+    ("pce", ["pce"]),
+    ("nfp", ["非农"]),
+    ("ppi", ["ppi"]),
+    ("pmi", ["pmi"]),
+]
+
+
+def _detect_event_type(text):
+    """指令文本 → 事件类型（fomc/cpi/nfp/ppi/pmi），无命中返回 None。"""
+    t = str(text or "").lower()
+    for et, kws in _EVENT_TYPE_KW:
+        if any(k in t for k in kws):
+            return et
+    return None
+
+
+EVENT_SHOCK_PROMPT = (
+    "你是事件冲击假设生成器。判断给定的新闻/政策数据中是否存在影响黄金（大宗商品）的"
+    "重大事件（如央行政策突变、地缘冲突升级、经济数据爆表、制裁升级等）。"
+    "若有，输出 JSON：{\"prob\": 0~1（事件发生概率），"
+    "\"drift_shift\": 数值（对未来收益率的日漂移影响，负=利空，如 -0.02），"
+    "\"vol_multiplier\": 数值（波动放大倍数，>0，如 1.5）}。"
+    "若无重大事件，输出 {}。只输出 JSON，不要解释。"
+    "注意：这是假设，不做数值计算；prob 反映事件真实发生可能性。"
+    "若数据含一致预期，同时输出 \"consensus_gap\": \"meet\"（meet/over/under，符合/超/不及预期）"
+    "与 \"pre_trend\": \"down\"（up/down/flat，事件前单边走势）。"
+    "铁律：符合预期（meet）时 drift_shift 不得取极端值（应小幅反向偏移，代表利空/利多出尽）；"
+    "drift_shift/vol_multiplier 最终数值由 typed code（quant_expectation_gap）映射决定，本输出仅作建议。"
+    "补充铁律：无事件冲击纯 GBM 的 ~50% 上涨概率是数学结果、不含事件信息，"
+    "禁止解读为「市场无方向/短期五五开」；方向判断必须叠加 event_shock 后的概率。"
 )
 
 
@@ -1158,9 +1330,19 @@ class ChiefAgent:
     def route(self, instruction):
         """决定唤醒哪些子 Agent。LLM 可用时用 LLM 规划，否则规则路由。"""
         chosen = self._llm_route(instruction)
-        if chosen:
-            return chosen
-        return self._rule_route(instruction)
+        if not chosen:
+            chosen = self._rule_route(instruction)
+        # 周期共振强意图：LLM 路由可能漏选专属 Agent，确定性兜底确保唤醒。
+        # （相位/共振数值由 cycle_calc typed code 算，仅 MacroAgent 定性解读拿不到 typed 相位）
+        text = (instruction or "").lower()
+        cyc_kws = ["周期", "康波", "基钦", "朱格拉", "库兹涅茨", "共振",
+                   "经济周期", "长线", "大级别", "拐点", "衰退", "普林格",
+                   "达利欧", "债务周期", "多周期"]
+        if any(k in text for k in cyc_kws):
+            names = [type(a).__name__ for a in chosen]
+            if "MacroCycleAgent" not in names:
+                chosen.append(ALL_AGENTS["MacroCycleAgent"]())
+        return chosen
 
     def _rule_route(self, instruction):
         text = (instruction or "").lower()
@@ -1336,9 +1518,17 @@ class ChiefAgent:
         for a in futs.values():
             quant_calls.extend(getattr(a, "quant_calls", []))
         evidence = self._build_evidence(results, quant_calls)
+        # 概率推演（未来价格区间指令）：event_shock 假设 + 当前价 + 自身日波动率 → typed code 算
+        mc_section, mc_ev = (None, None)
+        if self._is_mc_instruction(instruction):
+            mc_section, mc_ev = self._monte_carlo_link(results)
+            if mc_ev:
+                evidence = evidence + [mc_ev]
         # 注入大宗商品 + 地缘风险指数，供汇总时综合推演
         macro_context = self._macro_context()
         report = self._aggregate(instruction, results, macro_context, evidence)
+        if mc_section:
+            report = report + "\n\n" + mc_section
         debate_out = None
         if debate:
             debate_out = self._debate(instruction, results, macro_context, evidence)
@@ -1490,6 +1680,241 @@ class ChiefAgent:
         except Exception as e:
             log.warning("全球市场背景获取失败: %s", e)
         return "；".join(bits)
+
+    @staticmethod
+    def _is_mc_instruction(instruction):
+        """是否命中「未来价格区间 / 概率推演」意图（走 Monte Carlo 链路）。"""
+        t = (instruction or "").lower()
+        return any(k in t for k in MC_INTENT_KEYWORDS)
+
+    def _monte_carlo_link(self, results):
+        """未来价格区间推演：当前价 + 标的自身日波动率 + 子 Agent 的 event_shock 假设
+        → quant_expectation_gap（预期差 typed 映射，若有 consensus）→ quant_monte_carlo
+        （typed code），返回 (三段式报告, 证据总线项)。
+
+        三段式逻辑链（因→变量→果）：①预期差判定 ②参数修正+MC 结果 ③整合叙述。
+        任何一环失败确定性降级（blocked 文案），不伪造数值。
+        """
+        shock = consensus = eg = fw = None
+        for r in results or []:
+            d = r.get("data") or {}
+            if not isinstance(d, dict):
+                continue
+            s = d.get("event_shock")
+            if isinstance(s, dict) and s and shock is None:
+                shock = s
+            if d.get("consensus") and consensus is None:
+                consensus = d["consensus"]
+            if d.get("expectation_gap") and eg is None:
+                eg = d["expectation_gap"]
+            if d.get("fedwatch") and fw is None:
+                fw = d["fedwatch"]
+        title = "## 概率推演（黄金未来 %d 天 · Monte Carlo）" % MC_DAYS
+        price = None
+        try:
+            comm = json.loads(tools.get_commodities())
+            price = (comm.get("gold") or {}).get("price")
+        except Exception as e:
+            log.warning("推演取黄金当前价失败: %s", e)
+        if not price:
+            return title + "\n\n（本轮未生成：当前价取不到，不伪造数值。）", None
+        try:
+            vol = json.loads(tools.quant_asset_volatility(MC_ASSET, window=120))
+        except Exception as e:
+            log.warning("推演波动率失败: %s", e)
+            vol = {"status": "blocked", "reason": str(e)}
+        if vol.get("status") != "ok":
+            return (title + "\n\n（日波动率不可算：%s，未生成区间。）"
+                    % vol.get("reason", "数据不足")), None
+        # 预期差修正（§四：typed code 决定数值，覆盖 LLM 提议；无 consensus 不修正）
+        eg_ok = (isinstance(consensus, dict) and consensus.get("status") == "ok"
+                 and isinstance(eg, dict) and eg.get("status") == "ok")
+        # Price-in（§9.3）：FedWatch 加息概率>90% 且落地符合预期（完全计价）→ 强制反转；
+        # 独立于 news 环（即使 get_market_consensus 因新闻情绪 blocked，只要 gap=meet 仍触发）
+        # 概率普遍加权（用户确认 2026-12-10）：非阈值时按“市场已部分计价”折减剩余冲击（typed code，确定性）
+        price_in = False
+        fedwatch_priced = 0.0
+        if isinstance(fw, dict) and fw.get("status") == "ok" and fw.get("hike_25bp_pct") is not None:
+            hike = float(fw.get("hike_25bp_pct"))
+            fedwatch_priced = min(max(hike, 0.0), 100.0) / 100.0  # 市场计价程度 0~1
+            gap_meet = (isinstance(consensus, dict) and consensus.get("consensus_gap") == "meet")
+            if not gap_meet and fw.get("consensus_gap") == "meet":
+                gap_meet = True
+            if hike > 90 and gap_meet:
+                price_in = True
+                eg = {"status": "ok", "drift_shift": 0.01, "vol_multiplier": 1.15,
+                      "reversal_warn": True,
+                      "reversal_reason": ("Price-in：CME FedWatch 加息概率 %.1f%%>90%%"
+                                           " 且落地符合预期 → 利空出尽反转" % hike),
+                      "pre_trend": "down"}  # Price-in 固定「利空出尽」语义（加息已完全计价）
+                eg_ok = True
+                log.info("[预期差] Price-in 触发 hike=%.1f%% 强制反转", hike)
+            elif eg_ok and fedwatch_priced > 0:
+                # 概率普遍加权：市场已按 hike% 计价 → 剩余（未计价）冲击按比例折减
+                orig = eg.get("drift_shift", 0.0)
+                eg = dict(eg)
+                eg["drift_shift"] = orig * (1.0 - fedwatch_priced)
+                log.info("[预期差] fedwatch 部分计价 %.1f%% → 剩余冲击 %.4f（原 %.4f）",
+                         hike, eg["drift_shift"], orig)
+        if eg_ok:
+            base = shock or {"prob": 1.0, "drift_shift": 0.0, "vol_multiplier": 1.0}
+            prob = base.get("prob", 1.0)
+            if fedwatch_priced > 0:
+                prob = max(prob, fedwatch_priced)  # 事件概率下限 = 市场计价概率（确定性）
+            shock = {"prob": prob,
+                     "drift_shift": eg["drift_shift"],
+                     "vol_multiplier": eg["vol_multiplier"]}
+        # §十 一票否决（通胀分域）：核心 CPI 上行/超预期 → 压制「利空出尽」反转、维持偏空；
+        # 与 FOMC Price-in 分域不混用（通胀事件不看利率计价，反之亦然）。
+        _et = consensus.get("event_type") if isinstance(consensus, dict) else None
+        domain = tools.event_domain(_et)
+        core_veto = None
+        core_status = None
+        if domain == "inflation":
+            try:
+                core_status = json.loads(tools.get_core_cpi_status())
+            except Exception as e:
+                log.warning("核心CPI真值取数失败: %s", e)
+                core_status = {"status": "blocked", "core_cpi_up": None}
+            if core_status.get("core_cpi_up") is True:
+                try:
+                    core_veto = json.loads(tools.quant_core_cpi_veto(core_status))
+                except Exception as e:
+                    log.warning("核心CPI否决映射失败: %s", e)
+                    core_veto = {"status": "blocked", "reason": str(e)}
+                if core_veto.get("status") == "ok":
+                    eg = {"status": "ok", "drift_shift": core_veto["drift_shift"],
+                          "vol_multiplier": core_veto["vol_multiplier"],
+                          "reversal_warn": False,
+                          "reversal_reason": core_veto["reversal_reason"]}
+                    eg_ok = True
+                    price_in = False       # 通胀分域不用利率 Price-in
+                    fedwatch_priced = 0.0  # 折减也不适用（非利率事件）
+                    log.info("[预期差] 核心CPI一票否决生效 → 偏空 drift=%.3f 反转压制",
+                             eg["drift_shift"])
+                else:
+                    core_veto = None  # 映射 blocked → 不启用否决，落入下方 fail-closed
+            elif core_status.get("core_cpi_up") is None:
+                # fail-closed：核心CPI 真值不可得 → 不启用否决，也不得「总体符合→反转」
+                if eg_ok:
+                    eg = dict(eg)
+                    eg["reversal_warn"] = False
+                    eg["reversal_reason"] = ("核心CPI真值不可得，不启用一票否决、"
+                                             "不做反转（fail-closed）")
+                    if isinstance(consensus, dict) and consensus.get("consensus_gap") == "meet":
+                        eg["drift_shift"] = 0.0  # 反转前提不成立 → 中性化反转漂移
+                    eg_ok = True
+                log.info("[预期差] 通胀事件核心CPI真值不可得 → fail-closed 压制反转")
+            # core_cpi_up is False → 核心平稳：保留既有预期差反转逻辑（不误伤）
+            # 否决/中性化可能改写了 eg，而 shock 已在本块之前按旧 eg 构建 → 重建 shock
+            if eg_ok:
+                base = shock or {"prob": 1.0, "drift_shift": 0.0, "vol_multiplier": 1.0}
+                prob = base.get("prob", 1.0)
+                if fedwatch_priced > 0:
+                    prob = max(prob, fedwatch_priced)
+                shock = {"prob": prob, "drift_shift": eg["drift_shift"],
+                         "vol_multiplier": eg["vol_multiplier"]}
+        try:
+            mc = json.loads(tools.quant_monte_carlo(
+                price, vol["volatility"], days=MC_DAYS,
+                simulations=MC_SIMULATIONS, event_shock=shock))
+        except Exception as e:
+            log.warning("Monte Carlo 计算失败: %s", e)
+            return title + "\n\n（计算失败：%s）" % e, None
+        if mc.get("status") == "blocked":
+            return title + "\n\n（概率推演：%s）" % mc.get("reason"), None
+        shock_txt = ("无重大事件冲击（中性漂移）" if not shock else
+                     "事件冲击假设：发生概率 %.0f%%、日漂移 %+.2f%%、波动 ×%.1f"
+                     % (shock["prob"] * 100, shock["drift_shift"] * 100,
+                        shock["vol_multiplier"]))
+        # 展示用冲击（无 shock 时中性，避免 None 下标）
+        disp_shock = shock or {"prob": 1.0, "drift_shift": 0.0, "vol_multiplier": 1.0}
+        # §2 GBM 基准解读铁律（#3）：无漂移/无事件纯 GBM 的 ~50% 是数学基准、不含事件信息，
+        # 禁止解读为「市场无方向/五五开」；方向判断只用叠加 event_shock 后的 probability_up。
+        baseline_pct = mc.get("baseline_pct")
+        shock_applied = bool(mc.get("event_shock_applied"))
+        pure_random = (isinstance(baseline_pct, (int, float))
+                       and abs(float(baseline_pct) - 0.5) <= 0.03 and not shock_applied)
+        if pure_random:
+            dir_txt = ("纯随机基准（上涨概率约 %.1f%%），不构成方向判断；"
+                       "方向判断需叠加事件冲击后的概率。" % (float(baseline_pct) * 100))
+        elif shock_applied and isinstance(baseline_pct, (int, float)):
+            dir_txt = ("方向判断基于叠加事件冲击后的上涨概率 %.1f%%"
+                       "（纯随机基准 %.1f%% 仅作对照，不作为方向依据）。"
+                       % (mc["probability_up"] * 100, float(baseline_pct) * 100))
+        else:
+            dir_txt = ""
+        # 三段式逻辑链：①预期差（因）→ ②参数修正（变量）→ ③概率分布（果）
+        if eg_ok:
+            gap = consensus.get("consensus_gap")
+            gap_cn = {"meet": "符合", "over": "超", "under": "不及"}.get(gap, gap)
+            reversal = bool(eg.get("reversal_warn"))
+            rev_txt = ("触发%s反转逻辑" % ("利空出尽" if eg.get("pre_trend") == "down" else "利多出尽")) \
+                if reversal else "未触发反转（无单边趋势或非符合预期）"
+            if price_in:
+                rev_txt = ("触发「利空出尽」反转逻辑"
+                           "（Price-in：CME FedWatch 加息概率超90%%已完全计价，落地利空出尽）")
+            core_extra = ""
+            if isinstance(core_status, dict) and core_status.get("core_cpi_up") is True \
+                    and core_veto and core_veto.get("status") == "ok":
+                rev_txt = "核心CPI上行/超预期 → 一票否决反转信号，维持偏空"
+                core_extra = "；核心CPI（%s）" % core_status.get("anchors", "上行")
+            elif isinstance(core_status, dict) and core_status.get("core_cpi_up") is None \
+                    and eg.get("reversal_warn") is False:
+                core_extra = "；核心CPI真值不可得，不启用一票否决（fail-closed）"
+            src_cn = "宏观日历"
+            src = str(consensus.get("source") or "")
+            if "fedwatch" in src:
+                src_cn = "CME FedWatch"
+            elif "forexfactory" in src:
+                src_cn = "宏观日历（ForexFactory）"
+            elif "wscn_macro" in src:
+                src_cn = "宏观日历（华尔街见闻）"
+            fw_extra = ""
+            if isinstance(fw, dict) and fw.get("status") == "ok" and fw.get("hike_25bp_pct") is not None:
+                _h = float(fw["hike_25bp_pct"])
+                _tag = "完全计价" if _h > 90 else ("部分计价" if _h > 0 else "未计价")
+                fw_extra = "；CME FedWatch 加息25bp概率 %.1f%%（%s）" % (_h, _tag)
+                if 0 < _h <= 90 and not price_in:
+                    fw_extra += "，市场已按 %.0f%% 计价，剩余冲击折减至 %.0f%%" % (_h, 100.0 - _h)
+            sect1 = ("①预期差：根据 %s，本次事件%s预期（预期 %s、实际 %s），%s；"
+                     "漂移量修正为 %+.2f%%。%s%s" % (
+                         src_cn,
+                         gap_cn, consensus.get("expected_value"), consensus.get("actual_value"),
+                         rev_txt, eg["drift_shift"] * 100, fw_extra, core_extra))
+        else:
+            fw_extra = ""
+            if isinstance(fw, dict) and fw.get("status") == "ok" and fw.get("hike_25bp_pct") is not None:
+                _h = float(fw["hike_25bp_pct"])
+                _tag = "完全计价" if _h > 90 else ("部分计价" if _h > 0 else "未计价")
+                fw_extra = "；CME FedWatch 加息25bp概率 %.1f%%（%s）" % (_h, _tag)
+            sect1 = "①预期差：未获取一致预期，按绝对值解读（不带反转、漂移不修正）。%s" % fw_extra
+        sect2 = ("②参数修正：基于上述修正后的冲击参数（日漂移 %+.2f%%，波动 ×%.1f），"
+                 "模拟 %d 次得出：\n"
+                 "   当前价 %.2f；日波动率 %.3f%%（标的自身日线日收益标准差）\n"
+                 "   区间：5%%分位 %.2f ｜ 50%%分位 %.2f ｜ 95%%分位 %.2f；上涨概率 %.1f%%"
+                 % (disp_shock["drift_shift"] * 100, disp_shock["vol_multiplier"], MC_SIMULATIONS,
+                    price, vol["volatility"] * 100,
+                    mc["worst_case_5pct"], mc["median_50pct"], mc["best_case_95pct"],
+                    mc["probability_up"] * 100))
+        sect3 = ("③整合：%s；%s（数值由 typed code 模拟得出，非估计）。%s"
+                 % ("因→预期差→参数修正→概率分布" if eg_ok
+                    else "无预期差真值，按绝对值解读 → 概率分布",
+                    shock_txt, dir_txt))
+        section = title + "\n\n" + sect1 + "\n" + sect2 + "\n" + sect3
+        payload = {"asset": MC_ASSET, "price": price,
+                   "volatility": vol["volatility"], "days": MC_DAYS,
+                   "simulations": MC_SIMULATIONS, "event_shock": shock,
+                   "consensus": consensus, "expectation_gap": eg,
+                   "core_cpi_status": core_status, "core_cpi_veto": core_veto}
+        ev = {
+            "evidence_id": _eid("quant", "quant_monte_carlo",
+                                json.dumps(payload, sort_keys=True, default=str),
+                                str(mc)),
+            "agent": self.name, "tool": "quant_monte_carlo", "payload": payload,
+            "status": "ok", "value": mc, "deterministic": True,
+        }
+        return section, ev
 
 
 if __name__ == "__main__":

@@ -421,6 +421,28 @@
     });
   }
 
+  /* ---------- 侧栏收纳条：互斥展开（展开一个自动收起其它分类）---------- */
+  var navGroups = Array.prototype.slice.call(document.querySelectorAll(".nav-scroll .nav-group"));
+  function setGroupOpen(group, open) {
+    group.classList.toggle("is-open", open);
+    var btn = group.querySelector(".nav-toggle");
+    if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+  // 初始：仅展开当前页所在分类（无 active 则全开），保持侧栏整洁
+  var anyActive = navGroups.some(function (g) { return g.querySelector(".nav a.active"); });
+  navGroups.forEach(function (g) {
+    setGroupOpen(g, anyActive ? !!g.querySelector(".nav a.active") : true);
+  });
+  document.addEventListener("click", function (e) {
+    var t = e.target.closest('[data-action="nav-toggle"]');
+    if (!t) return;
+    var group = t.closest(".nav-group");
+    if (!group) return;
+    var willOpen = !group.classList.contains("is-open");
+    if (willOpen) navGroups.forEach(function (g) { if (g !== group) setGroupOpen(g, false); });
+    setGroupOpen(group, willOpen);
+  });
+
   /* ---------- topbar：服务端正在抓取状态 ---------- */
   var actEl = document.getElementById("activity-status");
   if (actEl) {
@@ -634,6 +656,57 @@
       if (e.target === apiconfigModal) apiconfigClose();
     });
   }
+
+  /* ---------- 关机：确认弹窗 + 优雅关闭服务（只停服务，不动数据）---------- */
+  var shutdownModal = document.getElementById("shutdown-modal");
+  var shutdownStatus = document.getElementById("shutdown-status");
+  function shutdownOpen() { if (shutdownModal) shutdownModal.classList.add("is-open"); }
+  function shutdownClose() { if (shutdownModal) shutdownModal.classList.remove("is-open"); }
+  function shutdownStatusMsg(text) {
+    if (shutdownStatus) { shutdownStatus.hidden = false; shutdownStatus.textContent = text; }
+  }
+  function confirmShutdown() {
+    shutdownStatusMsg("正在关闭服务…");
+    fetch("/api/shutdown", { method: "POST",
+      headers: { "Content-Type": "application/json" } })
+      .then(function () {
+        // 服务收到请求后延迟发 SIGTERM 优雅退出；轮询直到连接失败即确认已停
+        var tries = 0;
+        var timer = setInterval(function () {
+          tries += 1;
+          fetch("/api/activity", { cache: "no-store" })
+            .then(function () {
+              if (tries > 40) {
+                clearInterval(timer);
+                shutdownStatusMsg("仍在等待服务退出…可稍后刷新确认。数据未受影响。");
+              }
+            })
+            .catch(function () {
+              clearInterval(timer);
+              shutdownStatusMsg("服务已关闭，本页面不再刷新。重新运行 start_all.sh 可再次打开；数据与数据库未受影响。");
+              var live = document.querySelector(".side-foot .live");
+              if (live) { live.textContent = "服务已关闭"; live.style.color = "var(--text-faint)"; }
+            });
+        }, 700);
+      })
+      .catch(function () { shutdownStatusMsg("关闭请求失败，服务可能仍在运行。"); });
+  }
+  document.addEventListener("click", function (e) {
+    var el = e.target.closest ? e.target.closest("[data-action^='shutdown-']") : null;
+    if (!el) return;
+    var act = el.dataset.action;
+    if (act === "shutdown-open") shutdownOpen();
+    else if (act === "shutdown-cancel") shutdownClose();
+    else if (act === "shutdown-confirm") confirmShutdown();
+  });
+  if (shutdownModal) {
+    shutdownModal.addEventListener("click", function (e) {
+      if (e.target === shutdownModal) shutdownClose();
+    });
+  }
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && shutdownModal && shutdownModal.classList.contains("is-open")) shutdownClose();
+  });
 
   /* ---------- 顶部进度条 ---------- */
   var bar = document.getElementById("progress");

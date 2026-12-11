@@ -315,6 +315,10 @@ def fetch_policy_events(keywords=None, hours=None, max_per_source=None):
             kind = spec["kind"]
             if kind == "rss":
                 raw = _rss_items(spec["url"], max_per_source * 2)
+                # _rss_items 的 source 取 feed.title（如 "FRB: Press Release - ..."），
+                # 统一改回配置里的中文名，保证政策页来源筛选/展示口径一致
+                for i in raw:
+                    i["source"] = spec["name"]
             elif kind == "govcn":
                 raw = _govcn_items(spec["url"], spec["name"],
                                    referer=spec.get("referer"),
@@ -444,18 +448,31 @@ def fetch_stock(us=None, cn=None):
 # ================= 黄金域 =================
 
 def fetch_gold(spot_symbol="XAU", etf="sh518880"):
-    """客观抓取黄金现货 + 国内黄金ETF，返回 {spot, etf}。"""
+    """客观抓取黄金现货 + 国内黄金ETF，返回 {spot, etf}。
+
+    现货主源为新浪 hf_XAU（伦敦金现货，免 key、境内可达），失败才回退 gold-api。"""
     res = {"spot": None, "etf": None}
     try:
-        r = creq.get("https://api.gold-api.com/price/" + spot_symbol,
+        r = creq.get("https://hq.sinajs.cn/list=hf_" + spot_symbol, headers=HDR,
                      impersonate="chrome", timeout=TIMEOUT)
+        r.encoding = "gbk"
         res["spot"] = {"symbol": spot_symbol,
-                       "price": float(json.loads(r.text)["price"]),
-                       "source": "gold-api"}
-        _record_health("gold-api", True)
+                       "price": float(r.text.split('"')[1].split(",")[0]),
+                       "source": "sina"}
+        _record_health("gold-spot-sina", True)
     except Exception as e:
-        log.warning("gold spot 失败: %s", e)
-        _record_health("gold-api", False, e)
+        log.warning("gold spot 新浪失败: %s", e)
+        _record_health("gold-spot-sina", False, e)
+        try:
+            r = creq.get("https://api.gold-api.com/price/" + spot_symbol,
+                         impersonate="chrome", timeout=TIMEOUT)
+            res["spot"] = {"symbol": spot_symbol,
+                           "price": float(json.loads(r.text)["price"]),
+                           "source": "gold-api"}
+            _record_health("gold-api", True)
+        except Exception as e2:
+            log.warning("gold spot 失败: %s", e2)
+            _record_health("gold-api", False, e2)
     try:
         r = creq.get("https://hq.sinajs.cn/list=" + etf, headers=HDR,
                      impersonate="chrome", timeout=TIMEOUT)
@@ -553,6 +570,87 @@ def fetch_relationship_matrix(hours=24, watched=None):
     except Exception as e:
         log.warning("relationship_matrix 失败: %s", e)
         return {"status": "error", "reason": str(e)}
+
+
+def fetch_monte_carlo(asset="GC=F", days=7, simulations=10000, current_price=None,
+                      event_shock=None, render_chart=0, use_fedwatch=0):
+    """概率推演（Monte Carlo，确定性非 LLM）：取标的当前价 + 自身日波动率 → 概率区间。
+
+    复用 monitor/tools_api（取价 + quant_asset_volatility）+ monitor/monte_carlo
+    （GBM 全向量化模拟），与 ChiefAgent._monte_carlo_link、WebUI 同一来源，不新建抓取。
+    fail-closed：数据不足/参数非法返回 blocked，绝不估算。
+    event_shock: {"prob","drift_shift","vol_multiplier"}（LLM 提议的事件冲击假设）。
+    """
+    try:
+        import importlib.util as _ilu
+        import json as _json
+        import sys as _sys
+        _mp = os.path.join(ROOT, "monitor", "monte_carlo.py")
+        _tp = os.path.join(ROOT, "monitor", "tools_api.py")
+        if not os.path.exists(_mp) or not os.path.exists(_tp):
+            return {"status": "error", "reason": "monitor/monte_carlo.py 或 tools_api.py 不存在"}
+        _mon_dir = os.path.join(ROOT, "monitor")
+        if _mon_dir not in _sys.path:
+            _sys.path.insert(0, _mon_dir)  # tools_api.py 内部 plain import（activity/monte_carlo）
+        _spec = _ilu.spec_from_file_location("_monte_carlo", _mp)
+        _mc = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mc)
+        _tspec = _ilu.spec_from_file_location("_tools_api", _tp)
+        _tools = _ilu.module_from_spec(_tspec)
+        _tspec.loader.exec_module(_tools)
+    except Exception as e:
+        return {"status": "error", "reason": "monte_carlo 加载失败: %s" % e}
+    price = current_price
+    if not price:
+        try:
+            if str(asset).upper() in ("GC=F", "GOLD", "XAUUSD"):
+                comm = _json.loads(_tools.get_commodities())
+                price = (comm.get("gold") or {}).get("price")
+            else:
+                s = _tools.search_asset(asset)
+                if isinstance(s, str):
+                    s = _json.loads(s)
+                price = ((s.get("asset") or {}).get("price_or_nav"))
+        except Exception as e:
+            return {"status": "blocked", "reason": "取当前价失败: %s" % e}
+    if not price:
+        return {"status": "blocked", "reason": "当前价取不到（数据源限流/休市），不伪造"}
+    try:
+        vol = _json.loads(_tools.quant_asset_volatility(asset, window=120))
+    except Exception as e:
+        return {"status": "blocked", "reason": "波动率失败: %s" % e}
+    if vol.get("status") != "ok":
+        return {"status": "blocked", "reason": vol.get("reason", "波动率不可算")}
+    # fedwatch 参与（用户确认 2026-12-10）：use_fedwatch=1 时自动取 CME 加息概率，
+    # 按“市场已部分计价”调整事件冲击（prob 下限=计价概率、drift 折减剩余冲击），确定性非 LLM。
+    fedwatch_info = None
+    if int(use_fedwatch or 0):
+        try:
+            fr = _json.loads(_tools.get_cme_fedwatch_consensus())
+            if fr.get("status") == "ok" and fr.get("hike_25bp_pct") is not None:
+                _hike = float(fr["hike_25bp_pct"])
+                _priced = min(max(_hike, 0.0), 100.0) / 100.0
+                fedwatch_info = {"hike_25bp_pct": _hike, "priced": round(_priced, 4),
+                                 "meeting_date": fr.get("next_meeting_date"),
+                                 "source": fr.get("source")}
+                _es = dict(event_shock) if isinstance(event_shock, dict) else {}
+                _es["prob"] = max(float(_es.get("prob", 0) or 0), _priced)
+                _es["drift_shift"] = float(_es.get("drift_shift", 0) or 0) * (1.0 - _priced)
+                _es.setdefault("vol_multiplier", 1.0)
+                event_shock = _es
+        except Exception as e:
+            fedwatch_info = {"error": "fedwatch 取数失败: %s" % e}
+    try:
+        r = _mc.monte_carlo_price_paths(price, vol["volatility"], days=days,
+                                        simulations=simulations, event_shock=event_shock,
+                                        render_chart=render_chart, title=str(asset))
+    except Exception as e:
+        return {"status": "error", "reason": "模拟失败: %s" % e}
+    if fedwatch_info:
+        if isinstance(r, dict):
+            r = dict(r)
+            r["fedwatch"] = fedwatch_info
+    return r
 
 
 # ================= 地缘政治监控 =================
@@ -838,7 +936,7 @@ def _govcn_items(url, source_name, referer=None, limit=30):
     for attempt in range(2):
         r = creq.get(url, headers=hdrs, impersonate="chrome", timeout=TIMEOUT)
         html = r.text
-        out = _parse_govcn_list(html, source_name)
+        out = _parse_govcn_list(html, source_name, base_url=url)
         if out:
             break
         if attempt == 0:
@@ -849,15 +947,28 @@ def _govcn_items(url, source_name, referer=None, limit=30):
     return out[:limit]
 
 
-def _parse_govcn_list(html, source_name):
+# 官网列表页里的页脚/导航噪音标题（备案号、版权等），一律不入政策库。
+# 「京公网安备 11010202000016号」此前被当成新闻条目每轮入库，霸屏政策页最新列表。
+PAGE_NOISE_RE = re.compile(
+    r"京公网安备|备案|ICP|版权所有|网站地图|无障碍| aides|帮助中心|联系我们|"
+    r"主辦|主办|站点地图|违法和不良信息举报")
+
+
+def _parse_govcn_list(html, source_name, base_url=""):
     """解析官方部委列表 HTML：<a href=".../(20d{6})...">标题</a>。
 
     兼容两种官网列表模式：
       - 央行：<a href=".../20261208xxx/index.html" title="...">；
       - 财政部：<a href="http://nys.mof.gov.cn/.../202611/t20261124_4005326.htm">。
-    从 href 提取 YYYYMMDD 作 published；title 优先取 title 属性，缺失取锚文本
-    （锚文本为纯日期时跳过，避免抓到无标题的日期导航链接）。
+    从 href 提取 YYYYMMDD 作 published（非法日期如备案号数字串解析出的
+    「2020-20-00」直接丢弃）；title 优先取 title 属性，缺失取锚文本；
+    相对链接用 base_url 的 origin 补全（此前硬编码 www.gov.cn，
+    央行链接会被拼错域名）。
     """
+    origin = ""
+    if base_url:
+        om = re.match(r"(https?://[^/]+)", base_url)
+        origin = om.group(1) if om else ""
     out = []
     for m in re.finditer(
             r'<a([^>]*href="[^"]*(?:20\d{6})[^"]*"[^>]*)>(.*?)</a>', html, re.S):
@@ -871,13 +982,23 @@ def _parse_govcn_list(html, source_name):
         else:
             title = re.sub(r"<[^>]+>", "", seg).strip()
         title = re.sub(r"\s+", " ", title)
+        if not title or PAGE_NOISE_RE.search(title):
+            continue
         dm = re.search(r"(20\d{6})", href)
         # 纯日期锚文本（如导航/分页“20261124”）无标题语义，跳过
         if not title or re.fullmatch(r"20\d{6}", title) or not dm:
             continue
-        published = "%s-%s-%s" % (dm.group(1)[:4], dm.group(1)[4:6], dm.group(1)[6:8])
+        ds = dm.group(1)
+        try:
+            datetime.datetime.strptime(ds, "%Y%m%d")  # 非法日期（噪音数字串）跳过
+        except ValueError:
+            continue
+        published = "%s-%s-%s" % (ds[:4], ds[4:6], ds[6:8])
         if not href.startswith("http"):
-            href = "https://www.gov.cn" + href if href.startswith("/") else href
+            if origin and href.startswith("/"):
+                href = origin + href
+            elif href.startswith("/"):
+                href = "https://www.gov.cn" + href
         out.append({"title": title[:100], "url": href.strip(),
                     "source": source_name, "published": published})
     return out
@@ -1212,3 +1333,126 @@ def fx_currencies():
             names.setdefault(code[3:], name[3:])
     return {"usable": usable, "all": sorted(all_codes), "pairs": pairs,
             "names": names, "max_days": FX_MAX_DAYS}
+
+
+def fetch_cme_fedwatch():
+    """CME FedWatch 加息概率真值（FOMC 下次会议，确定性非 LLM）。
+
+    复用 monitor/tools_api.get_cme_fedwatch_consensus（QuikStrike 链路 + 3h SQLite 缓存 +
+    多级降级宏观日历判 gap），与 PolicyAgent、WebUI 同一来源，不新建抓取。
+    成功：hike_25bp_pct / hold_pct / price_in_pct（=hike）/ next_meeting_date / source；
+    fail-closed：全失败返回 blocked，绝不估算。
+    """
+    try:
+        import importlib.util as _ilu
+        import json as _json
+        import sys as _sys
+        _tp = os.path.join(ROOT, "monitor", "tools_api.py")
+        if not os.path.exists(_tp):
+            return {"status": "error", "reason": "monitor/tools_api.py 不存在"}
+        _mon_dir = os.path.join(ROOT, "monitor")
+        if _mon_dir not in _sys.path:
+            _sys.path.insert(0, _mon_dir)
+        _tspec = _ilu.spec_from_file_location("_tools_api", _tp)
+        _tools = _ilu.module_from_spec(_tspec)
+        _tspec.loader.exec_module(_tools)
+    except Exception as e:
+        return {"status": "error", "reason": "tools_api 加载失败: %s" % e}
+    try:
+        r = _json.loads(_tools.get_cme_fedwatch_consensus())
+    except Exception as e:
+        return {"status": "blocked", "reason": "CME FedWatch 不可得: %s" % e}
+    if r.get("status") != "ok":
+        return {"status": "blocked", "reason": r.get("reason") or str(r.get("status"))}
+    return r
+
+
+def fetch_employment(country="us", spark_points=40):
+    """就业指标快照（11 国/地区，客观抓取非 LLM）。
+
+    复用 monitor/macro_data.get_employment_snapshot（不新建抓取，与 WebUI 就业面板同一来源）。
+    country: us/cn/de/fr/eu/jp/gb/kr/au/ca/hk；非法值回退 us。
+    返回 {status, country, count, entries}，entries 每项含 sid/name/unit/latest/date/prev/delta/spark；
+    无数据 status=blocked，绝不估算。
+    """
+    try:
+        import importlib.util as _ilu
+        import sys as _sys
+        _tp = os.path.join(ROOT, "monitor", "macro_data.py")
+        if not os.path.exists(_tp):
+            return {"status": "error", "reason": "monitor/macro_data.py 不存在"}
+        _mon_dir = os.path.join(ROOT, "monitor")
+        if _mon_dir not in _sys.path:
+            _sys.path.insert(0, _mon_dir)
+        _spec = _ilu.spec_from_file_location("_macro_data", _tp)
+        _md = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_md)
+    except Exception as e:
+        return {"status": "error", "reason": "macro_data 加载失败: %s" % e}
+    try:
+        entries = _md.get_employment_snapshot(country=country, spark_points=spark_points)
+    except Exception as e:
+        return {"status": "blocked", "reason": "就业快照不可得: %s" % e}
+    out = {"status": "ok" if entries else "blocked",
+           "country": country,
+           "count": len(entries),
+           "entries": entries}
+    # §3 就业分歧（#6/#11）：CCSA vs ICSA 方向分歧（typed code，CCSA 为准）；仅美国有意义
+    try:
+        out["employment_divergence"] = _md.get_employment_divergence(country=country)
+    except Exception as e:
+        out["employment_divergence"] = {"divergence": "mixed", "data_insufficient": True,
+                                        "direction_note": "就业分歧计算失败: %s" % e}
+    return out
+
+
+def fetch_macro_cycle(economies=None, with_curves=False, render_chart=False):
+    """多周期共振相位（宏观周期研究室，客观计算非 LLM）。
+
+    复用 monitor/tools_api.quant_cycle_phase + get_cycle_curves（委托 cycle_calc typed code 计算）：
+    康波/基钦/朱格拉/库兹涅茨/达利欧/普林格相位、共振强度、历史节点宏观状态。
+    economies: 默认 ["us","eu","jp"]；中国 GDP 数据源实测不可达不纳入。
+    with_curves: 附绘图曲线（GDP 同比 + 各周期滤波）。render_chart: 生成 300DPI 大图并返回路径。
+    返回 {status, economies, count, phases[, curves][, chart_path]}；数据不足 status=blocked，绝不估算。
+    """
+    try:
+        import importlib.util as _ilu
+        import sys as _sys
+        _tp = os.path.join(ROOT, "monitor", "tools_api.py")
+        if not os.path.exists(_tp):
+            return {"status": "error", "reason": "monitor/tools_api.py 不存在"}
+        _mon_dir = os.path.join(ROOT, "monitor")
+        if _mon_dir not in _sys.path:
+            _sys.path.insert(0, _mon_dir)
+        _spec = _ilu.spec_from_file_location("_tools_api", _tp)
+        _ta = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_ta)
+    except Exception as e:
+        return {"status": "error", "reason": "tools_api 加载失败: %s" % e}
+    try:
+        import json as _json
+        snap = _json.loads(_ta.quant_cycle_phase(economies=economies))
+        if snap.get("status") != "ok":
+            return {"status": "blocked", "reason": snap.get("reason", "周期数据不可得")}
+        out = {"status": "ok", "economies": list(snap["value"].keys()),
+               "count": len(snap["value"]), "phases": snap}
+        if with_curves:
+            try:
+                out["curves"] = _json.loads(_ta.get_cycle_curves())
+            except Exception as e:
+                out["curves"] = {"status": "blocked", "reason": str(e)}
+        if render_chart:
+            try:
+                import cycle_calc as _cc
+                import monte_carlo as _mc
+                us = (out.get("curves") or {}).get("us") or {}
+                if us.get("status") == "ok":
+                    out["chart_path"] = _mc.render_macro_cycle_chart(us, nodes=_cc.NODE_LIBRARY)
+                else:
+                    out["chart_path"] = None
+            except Exception as e:
+                out["chart_path"] = None
+                out["chart_error"] = str(e)
+        return out
+    except Exception as e:
+        return {"status": "blocked", "reason": "周期快照不可得: %s" % e}

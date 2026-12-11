@@ -1,0 +1,58 @@
+{# CME FedWatch 数据卡 + Price-in 状态 + 内嵌 MC 推演（每 60s 刷新） #}
+{% if fw and fw.get('status') == 'ok' %}
+{% set hike = fw.get('hike_25bp_pct') %}
+{% set hold = fw.get('hold_pct') %}
+{% set price_in = '完全计价' if (hike or 0) > 90 else ('部分计价' if (hike or 0) > 0 else '未计价') %}
+{% set pcls = 'up' if (hike or 0) > 50 else ('down' if (hike or 0) > 0 else 'flat') %}
+<div class="sec"><h2>FOMC 下次会议加息概率</h2>
+  <span class="sec-note">下次会议 {{ fw.get('next_meeting_date') or '—' }}</span></div>
+<div class="cards">
+  <div class="card card--{{ pcls }}">
+    <div class="card-name">加息 25bp</div>
+    <div class="card-price">{{ '%.1f%%' % hike if hike is not none else '—' }}</div>
+    <div class="card-foot"><span class="pill pill--{{ 'up' if (hike or 0) > 90 else 'accent' }}">{{ price_in }}</span></div>
+    <div class="card-sub">Price-in 概率 {{ '%.1f%%' % fw.get('price_in_pct') if fw.get('price_in_pct') is not none else '—' }}</div>
+  </div>
+  <div class="card">
+    <div class="card-name">维持利率</div>
+    <div class="card-price">{{ '%.1f%%' % hold if hold is not none else '—' }}</div>
+    <div class="card-sub">当前目标区间 {{ fw.get('current_target') or '—' }}</div>
+  </div>
+  <div class="card card--flat">
+    <div class="card-name">数据时间</div>
+    <div class="card-price">{{ fw.get('data_as_of') or '—' }}</div>
+    <div class="card-sub">来源 {{ 'CME FedWatch' if fw.get('source') == 'fedwatch' else ('宏观日历（降级）' if fw.get('source') == 'wscn_macro' else fw.get('source')) }}</div>
+  </div>
+</div>
+{% if fw.get('consensus_gap') %}
+<div class="stats"><div class="stat">
+  <div class="stat-val sm {{ 'up' if fw.get('consensus_gap') == 'meet' else 'flat' }}">
+    预期差 {{ {'meet': '符合', 'over': '超', 'under': '不及'}.get(fw.get('consensus_gap'), fw.get('consensus_gap')) }}</div>
+  <div class="stat-label">宏观日历实际 / 预期：{{ fw.get('actual_value') or '—' }} / {{ fw.get('expected_value') or '—' }}（降级源）</div>
+</div></div>
+{% endif %}
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  CME FedWatch 数据暂不可用（{{ fw.get('reason') if fw else '未知' }}）
+</div>
+{% endif %}
+
+<div class="sec"><h2>概率推演（黄金 7 日）</h2><span class="sec-note">fedwatch 加息概率作事件概率</span></div>
+{% if mc and mc.get('median_50pct') is not none %}
+<div class="stats">
+  <div class="stat">
+    <div class="stat-val">{{ '%.2f' % mc.get('median_50pct') if mc.get('median_50pct') is not none else '—' }}</div>
+    <div class="stat-label">50% 分位（当前价 {{ '%.2f' % (mc.get('current_price') or 0) }}）</div>
+  </div>
+  <div class="stat"><div class="stat-val sm up">{{ '%.2f' % mc.get('best_case_95pct') if mc.get('best_case_95pct') is not none else '—' }}</div><div class="stat-label">乐观（95% 分位）</div></div>
+  <div class="stat"><div class="stat-val sm down">{{ '%.2f' % mc.get('worst_case_5pct') if mc.get('worst_case_5pct') is not none else '—' }}</div><div class="stat-label">悲观（5% 分位）</div></div>
+  <div class="stat"><div class="stat-val sm {{ 'up' if (mc.get('probability_up') or 0) > 0.5 else 'down' }}">{{ '%.1f%%' % ((mc.get('probability_up') or 0) * 100) }}</div><div class="stat-label">上涨概率</div></div>
+</div>
+<p class="note">事件冲击概率 {{ '%.0f%%' % ((mc.get('fedwatch_prob') or 0) * 100) }}（fedwatch 加息概率）· 模拟 {{ mc.get('simulations') }} 次 × {{ mc.get('days') }} 天 · 数值由 typed code 计算，非估计</p>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  概率推演暂不可用（{{ mc.get('reason') if mc else '未知' }}）
+</div>
+{% endif %}

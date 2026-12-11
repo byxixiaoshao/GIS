@@ -278,6 +278,47 @@ def print_diagnostics():
     print("=" * 60 + "\n")
 
 
+POLICY_DOCS_INTERVAL_H = 12  # 官方原件低频（按日/周发布），节流间隔
+
+
+def ingest_policy_docs(force=False):
+    """官方政策原件自动入库（政府网公文 + 海外央行 RSS），带 source_health 节流。
+
+    与 tools_api.ingest_policies（官方快讯，webapp 每轮）互补，写同一 policies 表。
+    低频默认 12h 一次：官方原件按日/周发布，频繁抓无益且易被限流。
+    由 webapp 后台轮调用（启动即抓，首轮无记录立即执行），不再依赖手动 CLI。
+    返回 (ok, added, msg)。
+    """
+    conn = ta.get_conn()
+    try:
+        row = conn.execute(
+            "SELECT updated_at FROM source_health WHERE source='policy_docs' "
+            "AND status='ok'").fetchone()
+        if row and not force:
+            import time as _t
+            if _t.time() - float(row["updated_at"]) < POLICY_DOCS_INTERVAL_H * 3600:
+                return (True, 0, "节流中")
+    except Exception:
+        pass
+    finally:
+        conn.close()
+    try:
+        added = fetch_all()
+        try:
+            import source_health
+            source_health.record("policy_docs", True)
+        except Exception:
+            pass
+        return (True, added, "官方政策原件入库")
+    except Exception as e:
+        try:
+            import source_health
+            source_health.record("policy_docs", False, str(e)[:80])
+        except Exception:
+            pass
+        return (False, 0, "官方政策抓取失败: %s" % e)
+
+
 def main():
     ap = argparse.ArgumentParser(description="宏观政策抓取脚本")
     ap.add_argument("--domestic", action="store_true", help="仅抓国内源")

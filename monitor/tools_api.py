@@ -578,10 +578,19 @@ def ingest_policies(hours=168, max_per_source=25):
         log.warning("政策抓取失败: %s", e)
         return 0
     now = timeutil.now_local()
-    rows = [(str(i.get("title") or "").strip(), str(i.get("url") or "").strip(),
-             str(i.get("source") or "").strip(), str(i.get("region") or "").strip(),
-             timeutil.norm_local(i.get("published")) or now, now)
-            for i in items if str(i.get("title") or "").strip()]
+    try:
+        noise = ce.PAGE_NOISE_RE
+    except AttributeError:
+        noise = None
+    rows = []
+    for i in items:
+        title = str(i.get("title") or "").strip()
+        if not title or (noise and noise.search(title)):
+            continue  # 备案号/版权等官网页脚噪音不入政策库
+        rows.append((title, str(i.get("url") or "").strip(),
+                     str(i.get("source") or "").strip(),
+                     str(i.get("region") or "").strip(),
+                     timeutil.norm_local(i.get("published")) or now, now))
     conn = get_conn()
     try:
         before = conn.execute("SELECT COUNT(*) FROM policies").fetchone()[0]
@@ -870,6 +879,7 @@ _COMMODITY_SINA = {
     "brent": {"symbol": "BZ=F", "sina": "hf_OIL", "name": "布伦特原油", "cat": "能源"},
     "natgas": {"symbol": "NG=F", "sina": "hf_NG", "name": "美国天然气", "cat": "能源"},
     "gold": {"symbol": "GC=F", "sina": "hf_GC", "name": "纽约黄金", "cat": "金属"},
+    "gold_spot": {"symbol": "XAUUSD=X", "sina": "hf_XAU", "name": "伦敦金现", "cat": "金属"},
     "silver": {"symbol": "SI=F", "sina": "hf_SI", "name": "纽约白银", "cat": "金属"},
     "copper": {"symbol": "HG=F", "sina": "hf_HG", "name": "COMEX铜", "cat": "金属", "sina_factor": 0.01},
     "corn": {"symbol": "ZC=F", "sina": "hf_C", "name": "美国玉米", "cat": "农产品"},
@@ -951,7 +961,7 @@ def _store_commodities(items):
 # 比特币无新浪外盘历史（无对应），回退本地 commodities 表累积。
 _SINA_GLOBAL_SYMBOL = {
     "crude_oil": "CL", "brent": "OIL", "natgas": "NG",
-    "gold": "GC", "silver": "SI", "copper": "HG",
+    "gold": "GC", "gold_spot": "XAU", "silver": "SI", "copper": "HG",
     "corn": "C", "wheat": "W",
 }
 _SINA_GLOBAL_HIST = {}  # code -> {"ts": float, "data": [(date, close)]}
@@ -1784,6 +1794,758 @@ def quant_npv(rate, cashflows):
                          {"rate": rate, "cashflows": cashflows})
 
 
+def _asset_hist_closes(asset, days):
+    """取标的日线收盘序列：yfinance 优先，限流/空时回退境内新浪源。
+
+    asset 为行情代码（GC=F/QQQ/^GSPC/sh510300/NVDA）；yfinance 无数据时：
+    - 商品按新浪外盘期货映射回退（GC=F -> gold -> hf_GC 日K）；
+    - A股/指数/ETF（sh/sz）走新浪 CN_MarketDataService 日K；
+    - 美股走新浪 US_MinKService 日K。
+    """
+    import re
+    try:
+        hist = json.loads(get_recent_history([asset], days=days))
+    except Exception as e:
+        log.warning("历史取数失败（%s）: %s", asset, e)
+        hist = {}
+    closes = (hist.get("histories") or {}).get(asset) or []
+    if closes:
+        return closes
+    key = (asset or "").upper().replace("=F", "")
+    for code, sym in _SINA_GLOBAL_SYMBOL.items():
+        if sym.upper() == key:
+            return [c for _, c in _sina_global_hist(code)]
+    # A股 / 指数 / 场内 ETF：新浪 CN_MarketDataService 日K（境内直连）
+    if re.fullmatch(r"(SH|SZ)\d{6}", key):
+        try:
+            import stock_engine as se
+            df = se.fetch_daily_cn(key.lower(), datalen=min(max(days, 30), 400))
+            cs = [float(c) for c in df["close"].tolist() if c is not None]
+            if cs:
+                return cs
+        except Exception as e:
+            log.warning("A股日K回退失败(%s): %s", asset, e)
+    # 美股 / 美股 ETF：新浪 US_MinKService 日K
+    if re.fullmatch(r"[A-Z0-9.\^\-]+", key) and not key.startswith(("SH", "SZ")):
+        try:
+            import stock_engine as se
+            df = se.fetch_daily_us(key)
+            cs = [float(c) for c in df["close"].tolist() if c is not None]
+            if cs:
+                return cs
+        except Exception as e:
+            log.warning("美股日K回退失败(%s): %s", asset, e)
+    return closes
+
+
+def quant_asset_volatility(asset, window=120):
+    """标的自身日收益标准差（日 std，非年化）。数据不足 -> blocked。
+
+    asset 为行情代码（如 GC=F / QQQ / ^GSPC），取近 window+30 个交易日收盘算日收益 std。
+    黄金等商品在 yfinance 限流时回退新浪外盘期货日线，境内可算。
+    """
+    import monte_carlo
+    try:
+        closes = _asset_hist_closes(asset, window + 30)
+    except Exception as e:
+        return json.dumps({"status": "blocked", "reason": "历史取数失败: %s" % e},
+                          ensure_ascii=False)
+    res = monte_carlo.daily_volatility(closes, window=window)
+    log.info("[quant] asset_volatility %s -> %s", asset, res.get("status"))
+    return json.dumps(res, ensure_ascii=False)
+
+
+def quant_asset_returns(asset, window=250):
+    """标的自身历史真实日收益数组（Bootstrap 重采样源）。数据不足 -> blocked。
+
+    复用 _asset_hist_closes（yfinance→新浪多级回退），不新建抓取；
+    收益池供 monte_carlo_price_paths(returns=...) 重采样（非正态尾部，非 AI 生成）。
+    """
+    import numpy as np
+    try:
+        closes = _asset_hist_closes(asset, window + 1)
+    except Exception as e:
+        return json.dumps({"status": "blocked", "reason": "历史取数失败: %s" % e},
+                          ensure_ascii=False)
+    if len(closes) < 3:
+        return json.dumps({"status": "blocked",
+                           "reason": "历史样本不足（%d 个收盘）" % len(closes)},
+                          ensure_ascii=False)
+    a = np.asarray(closes, dtype=float)
+    rets = np.diff(a) / a[:-1]
+    rets = rets[np.isfinite(rets)]
+    if rets.size < monte_carlo_min_returns():
+        return json.dumps({"status": "blocked",
+                           "reason": "日收益样本不足 %d < %d" % (rets.size, monte_carlo_min_returns())},
+                          ensure_ascii=False)
+    log.info("[quant] asset_returns %s -> n=%d", asset, rets.size)
+    return json.dumps({"status": "ok",
+                       "returns": [round(float(x), 6) for x in rets.tolist()],
+                       "n": int(rets.size)}, ensure_ascii=False)
+
+
+def monte_carlo_min_returns():
+    """历史收益样本门槛（与 monte_carlo.MIN_BOOTSTRAP_SAMPLES 同步）。"""
+    import monte_carlo
+    return int(getattr(monte_carlo, "MIN_BOOTSTRAP_SAMPLES", 60))
+
+
+def quant_monte_carlo(current_price, volatility, days=7, simulations=10000,
+                      event_shock=None, render_chart=0, returns=None,
+                      vol_model="hist", jump=None):
+    """蒙特卡洛概率推演（GBM 全向量化）：预测未来价格区间。
+
+    event_shock: {"prob","drift_shift","vol_multiplier","decay_rate"}（LLM 假设）或 None；
+    render_chart: 0=仅数值 JSON；1=生成价格路径区间图并返回路径；
+    returns: 历史真实日收益（Bootstrap 重采样源，见 quant_asset_returns）；
+    vol_model: "hist"（固定 std）| "garch"（GARCH(1,1) 动态波动率，失败回退 hist）；
+    jump: {"lambda","jump_mean","jump_std"}（默认关，跳跃扩散尾部增强）。
+    返回 {"worst_case_5pct","median_50pct","best_case_95pct","probability_up",
+          "chart_path","baseline_pct","event_shock_applied"} 或
+          {"status":"blocked","reason":...}。
+    """
+    import monte_carlo
+    log.info("[quant] call monte_carlo s0=%s vol=%s days=%s n=%s shock=%s render=%s returns=%s vol_model=%s jump=%s",
+             current_price, volatility, days, simulations, event_shock, render_chart,
+             (None if returns is None else len(returns)), vol_model, jump)
+    res = monte_carlo.monte_carlo_price_paths(
+        current_price, volatility, days=days, simulations=simulations,
+        event_shock=event_shock, render_chart=render_chart, returns=returns,
+        vol_model=vol_model, jump=jump)
+    log.info("[quant] result monte_carlo status=%s", res.get("status", "ok"))
+    return json.dumps(res, ensure_ascii=False)
+
+
+# ===================== 预期差（Expectation Gap）引擎 =====================
+# 分工（用户确认，不混用）：宏观日历 = 绝对预期差（forecast vs actual，typed 判定）；
+# 新闻文本 = 辅助判断市场情绪偏向（鹰/鸽 + FedWatch 加息概率）。任一真值缺失 → blocked，
+# 绝不回退 LLM 填补（防幻觉铁律）。
+_WSCN_MACRO_URL = "https://api-one-wscn.awtmt.com/apiv1/finance/macrodatas"
+
+# 事件类型 → 宏观日历匹配规则（country + title 关键词）+ gap 口径 + 新闻检索词
+_CONSENSUS_EVENT_RULES = {
+    "fomc": {"country": "美国", "kw": ["fomc利率决策"], "kind": "rate", "news_kw": "加息"},
+    "rate": {"country": "美国", "kw": ["fomc利率决策"], "kind": "rate", "news_kw": "加息"},
+    "fed": {"country": "美国", "kw": ["fomc利率决策"], "kind": "rate", "news_kw": "加息"},
+    "cpi": {"country": "美国", "kw": ["cpi同比"], "exclude": ["核心"], "kind": "pct", "news_kw": "美国 CPI 通胀"},
+    # 核心CPI：总体/核心分离判定（§十）；kw 用「核心cpi」同时覆盖「核心cpi同比」等变体
+    "core cpi": {"country": "美国", "kw": ["核心cpi"], "exclude": ["环比"], "kind": "pct", "news_kw": "美国 CPI 通胀"},
+    "nfp": {"country": "美国", "kw": ["非农"], "exclude": ["劳动力", "生产力", "成本"], "kind": "pct", "news_kw": "非农"},
+    "nonfarm": {"country": "美国", "kw": ["非农"], "exclude": ["劳动力", "生产力", "成本"], "kind": "pct", "news_kw": "非农"},
+    "ppi": {"country": "美国", "kw": ["ppi同比"], "kind": "pct", "news_kw": "美国 PPI 生产者价格"},
+    "pmi": {"country": "美国", "kw": ["pmi"], "kind": "pct", "news_kw": "美国 PMI 制造业"},
+    # PCE（§十 通胀分域）：与 CPI 同为重大通胀数据；无 forecast/actual 时 consensus blocked，
+    # 但 event_type 仍为 pce → 通胀分域 → 核心 CPI 一票否决仍可生效
+    "pce": {"country": "美国", "kw": ["pce同比"], "kind": "pct", "news_kw": "美国 PCE 通胀"},
+}
+_MEET_TOL = {"rate": 0.05, "pct": 0.10}   # 符合预期容差：利率 5bp / 百分比数据 0.1pp
+_PCT_RE = re.compile(r"(概率|可能性|加息概率|降息概率)[^\d\-]{0,12}(\d{1,3}(?:\.\d+)?)\s*%")
+_HAWK_WORDS = ("加息", "鹰派", "收紧", "偏鹰", "上调", "紧缩")
+_DOVE_WORDS = ("降息", "鸽派", "宽松", "偏鸽", "下调", "放水")
+
+
+def _wscn_macro_rows(days=16):
+    """华尔街见闻全球宏观日历（境内可达）：近 days 天条目。
+
+    接口单次只允许 7 天，按周切片；返回原始条目列表，失败返回 None（不猜测）。
+    """
+    import datetime as _dt
+    tz = _dt.timezone(_dt.timedelta(hours=8))
+    now = _dt.datetime.now(tz)
+    first, last = now.date() - _dt.timedelta(days=days), now.date()
+    rows, cursor = [], first
+
+    def _ts(d, hour=0):
+        return int(_dt.datetime(d.year, d.month, d.day, hour, tzinfo=tz).timestamp())
+
+    while cursor <= last:
+        stop = min(cursor + _dt.timedelta(days=6), last)
+        try:
+            r = creq.get(_WSCN_MACRO_URL, params={"start": _ts(cursor), "end": _ts(stop, 23)},
+                          timeout=20)
+            p = r.json()
+        except Exception as e:
+            log.warning("[consensus] 宏观日历请求失败 %s~%s: %s", cursor, stop, e)
+            return None
+        items = (p.get("data") or {}).get("items") if isinstance(p, dict) else None
+        if not isinstance(items, list):
+            log.warning("[consensus] 宏观日历返回异常: %s", str(p)[:160])
+            return None
+        rows.extend(it for it in items if isinstance(it, dict) and it.get("id") is not None)
+        cursor = stop + _dt.timedelta(days=1)
+    return rows
+
+
+def _consensus_from_macro(rule, et):
+    """宏观日历 → 绝对预期差（forecast vs actual，typed 判定，无真值即 blocked）。"""
+    rows = _wscn_macro_rows()
+    if rows is None:
+        return {"status": "blocked", "reason": "宏观日历请求失败"}
+    kws = [k.lower() for k in rule["kw"]]
+    excls = [x.lower() for x in rule.get("exclude", [])]
+    cands = [it for it in rows
+             if str(it.get("country")) == rule["country"]
+             and any(k in str(it.get("title") or "").lower() for k in kws)
+             and not any(x in str(it.get("title") or "").lower() for x in excls)]
+    if not cands:
+        return {"status": "blocked",
+                "reason": "宏观日历无「%s」预期条目（可能临时取消或未收录）" % et}
+
+    def _num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+    fks, acts, titles, unit, period = [], [], [], "", ""
+    for it in cands:
+        f, a = _num(it.get("forecast")), _num(it.get("actual"))
+        if f is None and a is None:
+            continue
+        if f is not None:
+            fks.append(f)
+        if a is not None:
+            acts.append(a)
+        titles.append(str(it.get("title") or ""))
+        unit = str(it.get("unit") or "")
+        period = str(it.get("period") or "")
+    if not fks or not acts:
+        return {"status": "blocked",
+                "reason": "宏观日历缺 forecast/actual 真值（%s）" % "、".join(titles[:2])}
+    exp_mid = sum(fks) / len(fks)
+    act_mid = sum(acts) / len(acts)
+    tol = _MEET_TOL.get(rule["kind"], 0.10)
+    diff = act_mid - exp_mid
+    gap = "meet" if abs(diff) <= tol else ("over" if diff > 0 else "under")
+    log.info("[consensus] %s 宏观日历 %s 预期=%s 实际=%s 差=%+.3f gap=%s", et,
+             "、".join(titles[:2]), exp_mid, act_mid, diff, gap)
+    return {"status": "ok", "expected_value": exp_mid, "actual_value": act_mid,
+            "gap": diff, "consensus_gap": gap, "unit": unit, "period": period,
+            "title": "、".join(titles[:2]), "source": "wscn_macro"}
+
+
+def _consensus_from_news(rule, et, keyword):
+    """新闻 → 市场情绪偏向（辅助）：鹰/鸽计数 + FedWatch 加息概率文本。
+
+    无明确情绪也无明确概率 → blocked（防幻觉，不用 LLM 知识填补）。
+    """
+    kw = str(keyword or "").strip() or rule["news_kw"]
+    r = search_news(kw, limit=8)
+    if isinstance(r, str):
+        r = json.loads(r)
+    news = r.get("news") or []
+    if not news:
+        return {"status": "blocked", "reason": "新闻库无「%s」相关条目" % kw}
+    hawks = doves = 0
+    ev_news = None
+    price_in = None
+    for n in news:
+        blob = "%s %s" % (n.get("title") or "", n.get("summary") or "")
+        if any(w in blob for w in _HAWK_WORDS):
+            hawks += 1
+        if any(w in blob for w in _DOVE_WORDS):
+            doves += 1
+        m = _PCT_RE.search(blob)
+        if m and price_in is None:
+            price_in = float(m.group(2))
+            ev_news = n
+    bias = "neutral"
+    if hawks > doves:
+        bias = "hawkish"
+    elif doves > hawks:
+        bias = "dovish"
+    if bias == "neutral" and price_in is None:
+        return {"status": "blocked",
+                "reason": "新闻未呈现明确市场情绪或加息概率（防幻觉，不 LLM 填补）"}
+    if ev_news is None:
+        ev_news = news[0]
+    return {"status": "ok", "market_bias": bias, "price_in_pct": price_in,
+            "bias_hawk": hawks, "bias_dove": doves,
+            "bias_evidence": str(ev_news.get("title") or "")[:120],
+            "source": "news"}
+
+
+def get_market_consensus(event_type, keyword=""):
+    """一致预期真值（分层，不混用）：宏观日历定绝对预期差，新闻定市场情绪偏向。
+
+    event_type: fomc/rate/fed/cpi/core cpi/nfp/nonfarm/ppi/pmi；其余 blocked。
+    任一真值缺失（宏观日历无 forecast/actual，或新闻无明确情绪/概率）→ blocked。
+    """
+    et = str(event_type or "").strip().lower()
+    rule = _CONSENSUS_EVENT_RULES.get(et)
+    if not rule:
+        log.info("[consensus] %r 无共识规则", et)
+        return json.dumps({"status": "blocked",
+                           "reason": "事件类型 %r 无共识规则（fomc/rate/fed/cpi/core cpi/"
+                                      "nfp/nonfarm/ppi/pmi）" % event_type}, ensure_ascii=False)
+    try:
+        macro = _consensus_from_macro(rule, et)
+    except Exception as e:
+        macro = {"status": "blocked", "reason": str(e)}
+    if macro.get("status") != "ok":
+        log.info("[consensus] %s blocked(macro): %s", et, macro.get("reason"))
+        return json.dumps({"status": "blocked", "event_type": et,
+                           "reason": "一致预期不可得（宏观日历）：%s" % macro.get("reason", "")},
+                          ensure_ascii=False)
+    try:
+        news = _consensus_from_news(rule, et, keyword)
+    except Exception as e:
+        news = {"status": "blocked", "reason": str(e)}
+    if news.get("status") != "ok":
+        log.info("[consensus] %s blocked(news): %s", et, news.get("reason"))
+        return json.dumps({"status": "blocked", "event_type": et,
+                           "reason": "市场情绪不可得（新闻）：%s" % news.get("reason", "")},
+                          ensure_ascii=False)
+    out = {"status": "ok", "event_type": et, "source": "wscn_macro+news",
+            "as_of": time.strftime("%Y-%m-%d"),
+            **{k: v for k, v in macro.items() if k != "source"},
+            **{k: v for k, v in news.items() if k != "source"}}
+    log.info("[consensus] %s ok gap=%s bias=%s price_in=%s", et, out["consensus_gap"],
+             out["market_bias"], out["price_in_pct"])
+    return json.dumps(out, ensure_ascii=False)
+
+
+# ===================== 核心 CPI 一票否决真值（§十，typed code，不估算） =====================
+# 口径（用户确认 2026-12-10）：core_cpi_up = (日历核心CPI gap==over) OR (FRED 同比走高)。
+# 两者皆无真值 → core_cpi_up=None（不启用否决，也不得回退“总体符合→反转”）。
+_INFLATION_EVENTS = ("cpi", "core cpi", "pce")
+_FOMC_EVENTS = ("fomc", "rate", "fed")
+
+
+def event_domain(event_type):
+    """事件类型 → 分域（inflation/fomc/other）：通胀硬数据 vs FOMC 利率决议不混用（§十.2）。"""
+    et = str(event_type or "").strip().lower()
+    if et in _INFLATION_EVENTS:
+        return "inflation"
+    if et in _FOMC_EVENTS:
+        return "fomc"
+    return "other"
+
+
+def get_core_cpi_status():
+    """核心 CPI 一票否决真值（§十）：core_cpi_up = 日历 gap==over 或 FRED 同比走高。
+
+    fail-closed：两者真值均不可得 → core_cpi_up=None（不估算、不启用否决）。
+    日历真值：_consensus_from_macro(core cpi) 的 forecast/actual gap（超预期=over）。
+    FRED 真值：CPILFESL 自动同比序列 CORE_CPI_YOY_US（最近 ≥3 期走高=up）。
+    """
+    core_gap = None
+    gap_src = None
+    try:
+        cal = _consensus_from_macro(_CONSENSUS_EVENT_RULES["core cpi"], "core cpi")
+        if isinstance(cal, dict) and cal.get("status") == "ok":
+            core_gap = cal.get("consensus_gap")
+            gap_src = {"expected": cal.get("expected_value"), "actual": cal.get("actual_value"),
+                       "title": cal.get("title"), "source": "宏观日历"}
+    except Exception as e:
+        log.info("[consensus] core_cpi 日历 gap 取数失败: %s", e)
+    yoy_trend = None
+    yoy_latest = None
+    yoy_series = []
+    try:
+        import macro_data
+        ser = macro_data.get_series_full("CORE_CPI_YOY_US", max_points=40)
+        pts = [(d, float(v)) for d, v in (ser.get("points") or []) if v is not None]
+        if len(pts) >= 4:
+            yoy_latest = pts[-1][1]
+            yoy_series = [v for _, v in pts[-4:]]
+            if yoy_latest > pts[-4][1]:
+                yoy_trend = "up"
+            elif yoy_latest < pts[-4][1]:
+                yoy_trend = "down"
+            else:
+                yoy_trend = "flat"
+        elif pts:
+            yoy_latest = pts[-1][1]
+    except Exception as e:
+        log.info("[consensus] core_cpi FRED 同比取数失败: %s", e)
+    over = (core_gap == "over")
+    rising = (yoy_trend == "up")
+    if over or rising:
+        core_cpi_up = True
+    elif core_gap is None and yoy_trend is None:
+        core_cpi_up = None  # 两者真值均缺 → fail-closed
+    else:
+        core_cpi_up = False
+    anchors = []
+    if core_gap is not None:
+        anchors.append("日历核心CPI gap=%s" % core_gap)
+    if yoy_trend is not None:
+        anchors.append("FRED 同比趋势=%s(最新%.3f%%)" % (yoy_trend, yoy_latest or 0.0))
+    out = {"status": "ok", "core_cpi_up": core_cpi_up, "core_gap": core_gap,
+           "yoy_trend": yoy_trend, "yoy_latest": yoy_latest,
+           "yoy_series": yoy_series, "calendar": gap_src,
+           "anchors": "；".join(anchors) if anchors else "核心CPI 真值不可得",
+           "as_of": time.strftime("%Y-%m-%d")}
+    log.info("[consensus] core_cpi up=%s gap=%s yoy_trend=%s", core_cpi_up, core_gap, yoy_trend)
+    return json.dumps(out, ensure_ascii=False)
+
+
+def quant_core_cpi_veto(core_cpi_status):
+    """核心 CPI 黏性 → 一票否决修正冲击（§十.4 typed 映射，越界 blocked）。
+
+    仅 core_cpi_up=True 生效：drift_shift 负向（偏空）∈[-0.05,-0.02]、
+    vol_multiplier∈[1.5,2.0]、reversal_warn 强制 False（压制“利空出尽”）。
+    强度：超预期+走高 -0.05/2.0 > 单信号 -0.04/1.8 > 仅趋势走高 -0.025/1.5。
+    """
+    if not isinstance(core_cpi_status, dict) or core_cpi_status.get("core_cpi_up") is not True:
+        return json.dumps({"status": "blocked",
+                           "reason": "core_cpi_up 非 True，一票否决不适用"}, ensure_ascii=False)
+    gap = core_cpi_status.get("core_gap")
+    trend = core_cpi_status.get("yoy_trend")
+    over = (gap == "over")
+    rising = (trend == "up")
+    if over and rising:
+        drift, volm = -0.05, 2.0
+    elif over or rising:
+        drift, volm = -0.04, 1.8
+    else:
+        drift, volm = -0.025, 1.5  # core_cpi_up 由非 over/非 up 组合成 True 的兑底（理论上少见）
+    if not (_MAX_DRIFT >= abs(drift) >= 0.02) or not (2.0 >= volm >= 1.5):
+        log.info("[quant] core_cpi_veto blocked 越界 drift=%s vol=%s", drift, volm)
+        return json.dumps({"status": "blocked", "reason": "否决映射越界 drift=%s vol=%s" % (drift, volm)},
+                          ensure_ascii=False)
+    why = []
+    if over:
+        why.append("核心CPI超预期")
+    if rising:
+        why.append("同比走高")
+    reason = "一票否决：%s → 核心CPI 黏性偏空，压制利空出尽反转" % "＋".join(why)
+    log.info("[quant] core_cpi_veto drift=%.3f vol=%.2f reversal=False", drift, volm)
+    return json.dumps({"status": "ok", "core_cpi_up": True, "drift_shift": drift,
+                       "vol_multiplier": volm, "reversal_warn": False,
+                       "reversal_reason": reason}, ensure_ascii=False)
+
+
+# 预期差 → 修正冲击参数（typed code 映射；LLM 只给等级，数值硬编码，不得自撰）
+_EXPECTATION_GAP_MAP = {
+    ("over", "down"): (-0.020, 1.50),
+    ("over", "up"): (+0.020, 1.50),
+    ("over", "flat"): (-0.010, 1.30),
+    ("meet", "down"): (+0.010, 1.15),
+    ("meet", "up"): (-0.010, 1.15),
+    ("meet", "flat"): (0.0, 1.00),
+    ("under", "down"): (+0.020, 1.50),
+    ("under", "up"): (-0.020, 1.50),
+    ("under", "flat"): (0.0, 1.00),
+}
+_MAX_DRIFT = 0.05
+
+
+def _pre_trend_from_history(hist, threshold_pct=3.0, same_dir_ratio=0.80):
+    """事件前单边趋势（真值判定，非 LLM）：近 N 日累计涨跌 |Δ|≥threshold_pct% 且
+    ≥same_dir_ratio 交易日同向 → up/down，否则 flat；样本不足返回 None。"""
+    pts = [float(c) for _, c in hist if c]
+    if len(pts) < 3:
+        return None
+    rets = [b - a for a, b in zip(pts, pts[1:])]
+    cum = (pts[-1] / pts[0] - 1.0) * 100
+    if abs(cum) < threshold_pct:
+        return "flat"
+    tot = len(rets)
+    if tot == 0:
+        return "flat"
+    pos = sum(1 for r in rets if r > 0)
+    neg = sum(1 for r in rets if r < 0)
+    if cum > 0 and pos / tot >= same_dir_ratio:
+        return "up"
+    if cum < 0 and neg / tot >= same_dir_ratio:
+        return "down"
+    return "flat"
+
+
+def quant_expectation_gap(consensus_gap, pre_trend=None, asset="gold",
+                          history=None, history_days=7,
+                          threshold_pct=3.0, same_dir_ratio=0.80,
+                          employment_divergence=None):
+    """预期差 → 修正后的 event_shock 冲击参数（typed code 映射，LLM 不产数值）。
+
+    consensus_gap: over/meet/under（来自 get_market_consensus 真值）；
+    pre_trend: up/down/flat（缺省由 get_commodities_history 真值判定）；
+    history: 预取历史 [(date, close)]（避免重复抓取，测试注入）；
+    employment_divergence: 就业分歧特征（get_employment_divergence 真值），
+        softening_early（持续申请上行）=宽松前置信号 → 黄金偏多正向倾斜（仅就业事件传入）。
+    返回 {drift_shift, vol_multiplier, reversal_warn, reversal_reason} 或 blocked。
+    """
+    gap = str(consensus_gap or "").strip().lower()
+    if gap not in ("over", "meet", "under"):
+        log.info("[quant] expectation_gap blocked gap=%r", consensus_gap)
+        return json.dumps({"status": "blocked",
+                           "reason": "consensus_gap %r 非法（over/meet/under）" % consensus_gap},
+                          ensure_ascii=False)
+    trend_src = "llm"
+    if pre_trend is None:
+        hist = history if history is not None else get_commodities_history(asset, days=history_days)
+        pre_trend = _pre_trend_from_history(hist, threshold_pct, same_dir_ratio)
+        trend_src = "history"
+    trend = str(pre_trend or "").strip().lower()
+    if trend not in ("up", "down", "flat"):
+        log.info("[quant] expectation_gap blocked trend=%r", pre_trend)
+        return json.dumps({"status": "blocked",
+                           "reason": "pre_trend %r 非法（up/down/flat，须真值判定）" % pre_trend},
+                          ensure_ascii=False)
+    pair = _EXPECTATION_GAP_MAP.get((gap, trend))
+    if pair is None:
+        log.info("[quant] expectation_gap blocked 映射缺失 %s", (gap, trend))
+        return json.dumps({"status": "blocked",
+                           "reason": "映射表缺 (gap,trend)=(%s,%s)" % (gap, trend)},
+                          ensure_ascii=False)
+    drift, volm = pair
+    if abs(drift) > _MAX_DRIFT or volm <= 0:
+        log.info("[quant] expectation_gap blocked 映射越界 drift=%s vol=%s", drift, volm)
+        return json.dumps({"status": "blocked",
+                           "reason": "映射越界 drift=%s vol=%s" % (drift, volm)}, ensure_ascii=False)
+    trend_cn = "单边下跌" if trend == "down" else ("单边上涨" if trend == "up" else "无单边趋势")
+    if gap == "meet" and trend != "flat":
+        reversal = True
+        reason = ("利空出尽：符合预期 + 事件前%s → 空头回补" % trend_cn) if trend == "down" \
+            else ("利多出尽：符合预期 + 事件前%s → 多头平仓" % trend_cn)
+    else:
+        reversal = False
+        reason = "超预期 + 事件前%s → 趋势放大" % trend_cn if gap == "over" \
+            else ("不及预期 + 事件前%s → 证伪修正" % trend_cn)
+    # §3 就业分歧（#6/#11）：softening_early（持续申请上行）=宽松前置信号 → 黄金偏多正向倾斜。
+    # 仅就业事件显式传入时生效，不影响既有映射；倾斜后仍夹在 [-_MAX_DRIFT, _MAX_DRIFT]。
+    emp_note = ""
+    if employment_divergence == "softening_early":
+        drift = min(drift + 0.010, _MAX_DRIFT)
+        emp_note = "就业软化早期信号（持续申请上行）→ 宽松前置，黄金偏多倾斜 +0.010"
+    elif employment_divergence in ("tightening", "mixed"):
+        emp_note = "就业分歧=%s，不额外倾斜" % employment_divergence
+    log.info("[quant] expectation_gap gap=%s trend=%s(%s) emp=%s -> drift=%+.4f vol=%.2f reversal=%s",
+             gap, trend, trend_src, employment_divergence, drift, volm, reversal)
+    return json.dumps({"status": "ok", "consensus_gap": gap, "pre_trend": trend,
+                       "pre_trend_source": trend_src, "drift_shift": drift,
+                       "vol_multiplier": volm, "reversal_warn": reversal,
+                       "reversal_reason": reason,
+                       "employment_divergence": employment_divergence,
+                       "employment_note": emp_note}, ensure_ascii=False)
+
+
+def get_employment_divergence(country="us"):
+    """就业分歧解读（CCSA vs ICSA，typed code 非 LLM）：软化早期/收紧/混合 + 方向文案。
+
+    方向判断以持续申请(CCSA)为准；softening_early = 软化早期信号。数据不足 fail-closed。
+    """
+    import macro_data
+    log.info("[quant] call get_employment_divergence country=%s", country)
+    res = macro_data.get_employment_divergence(country=country)
+    log.info("[quant] result employment_divergence divergence=%s ccsa=%s icsa=%s insuff=%s",
+             res.get("divergence"), res.get("ccsa_direction"),
+             res.get("icsa_direction"), res.get("data_insufficient"))
+    return json.dumps(res, ensure_ascii=False)
+
+
+# ===================== CME FedWatch 加息概率（FOMC 专用真值，§九） =====================
+# 数据链路（实测）：cmegroup-tools.quikstrike.net
+#   /User/QuikStrikeTools.aspx（取会话 insid/qsid）→ /User/QuikStrikeView.aspx（概率表 HTML）。
+# 风控（FEDWATCH_STRESS_TEST.md）：必带 Referer/Origin（缺失 100% 被拒）；有效 QPS≤5；
+#   单会话复用（不并发打 Tools.aspx）；失败退避 2s/4s/8s + error_page/5xx 重新初始化会话。
+_CME_BASE = "https://cmegroup-tools.quikstrike.net"
+_CME_VIEWITEM = "IntegratedFedWatchTool"
+_CME_UID = "lwolf"
+_CME_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+_CME_HEADERS = {"User-Agent": _CME_UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                "Referer": "https://www.cmegroup.cn/fed-watch/",
+                "Origin": "https://www.cmegroup.cn"}
+_CME_BACKOFFS = (2.0, 4.0, 8.0)
+_FEDWATCH_CACHE_KEY = "cme_fedwatch_consensus"
+_FEDWATCH_CACHE_TTL = 3 * 3600.0   # 3h（用户确认；远大于 QuikStrike 60s 刷新，出站频率≈1/3h）
+
+
+def _cme_get(path, referer=None, timeout=30):
+    """CME QuikStrike 请求：必带 Referer/Origin（缺失 100% 被拒）；检测 error_page。"""
+    h = dict(_CME_HEADERS)
+    if referer:
+        h["Referer"] = referer
+    r = creq.get(_CME_BASE + path, impersonate="chrome131", timeout=timeout,
+                 verify=False, headers=h)
+    r.raise_for_status()
+    text = r.text
+    if "ErrorPage.aspx" in text or "Access to QuikStrike has been denied" in text:
+        raise RuntimeError("error_page（QuikStrike 拒绝访问，会话参数无效或缺请求头）")
+    return text
+
+
+def _cme_get_session():
+    """步骤1：取会话缓存参数 insid/qsid（不并发调用，最易被拒端点）。"""
+    text = _cme_get("/User/QuikStrikeTools.aspx?viewitemid=%s&userId=%s" % (_CME_VIEWITEM, _CME_UID))
+    m = re.search(r"insid=(\d+)&qsid=([0-9a-f-]+)", text)
+    if not m:
+        raise RuntimeError("未取到 insid/qsid（会话初始化失败）")
+    return m.group(1), m.group(2)
+
+
+def _cme_parse(html):
+    """步骤3：从 QuikStrike HTML 解析 FedWatch 概率（剥离自 test/fedwatch_api.py）。"""
+    out = {}
+    m = re.search(r"Target Rate Probabilities for ([^\"]+) Fed Meeting", html)
+    out["meeting_date"] = m.group(1) if m else None
+    m = re.search(r"Current target rate is ([\d\-]+)", html)
+    out["current_target"] = m.group(1) if m else None
+    m = re.search(r"Data as of ([^<]+?)<", html)
+    out["data_as_of"] = m.group(1).strip() if m else None
+    # 汇总：EASE / NO CHANGE / HIKE
+    m = re.search(r'<td class="number">([\d.]+)\s*%</td>\s*<td class="number">([\d.]+)\s*%</td>\s*<td class="number">([\d.]+)\s*%</td>', html)
+    if m:
+        out["summary"] = {"ease": float(m.group(1)), "no_change": float(m.group(2)),
+                          "hike": float(m.group(3))}
+    # 合同信息：ZQ? 合约 + 到期日 + mid price
+    m = re.search(r'<td class="center">(ZQ[A-Z]\d+)</td>\s*<td class="center">([^<]+)</td>\s*<td class="number">([\d.]+)</td>', html)
+    if m:
+        out["contract"] = {"symbol": m.group(1), "expires": m.group(2).strip(),
+                           "mid_price": float(m.group(3))}
+    # 概率明细表：区间 -> NOW / 1DAY / 1WEEK / 1MONTH
+    rows = []
+    for m in re.finditer(
+            r'<td class="center">([\d]+-[\d]+)(?:\s*\(([^)]+)\))?\s*</td>\s*'
+            r'<td class="number highlight">([\d.]+)%</td>\s*<td class="number">([\d.]+)%</td>\s*'
+            r'<td class="number">([\d.]+)%</td>\s*<td class="number">([\d.]+)%</td>', html):
+        rows.append({
+            "range": m.group(1) + (" (Current)" if m.group(2) else ""),
+            "is_current": bool(m.group(2)), "now_pct": float(m.group(3)), "day1_pct": float(m.group(4)),
+            "week1_pct": float(m.group(5)), "month1_pct": float(m.group(6)),
+        })
+    out["probabilities"] = rows
+    return out
+
+
+def _cme_to_result(d):
+    """提取下次会议日期、加息25bp概率、维持利率概率（对齐 fedwatch_api.to_result）。"""
+    cur = d["current_target"] or ""
+    cur_num = cur.split("-")[0].strip() if cur else ""
+    hike = hold = None
+    for r in d["probabilities"]:
+        if r["is_current"]:
+            hold = r["now_pct"]
+        else:
+            lo = r["range"].split("-")[0].strip()
+            try:
+                if int(lo) == int(cur_num) + 25:
+                    hike = r["now_pct"]
+            except ValueError:
+                pass
+    return {"next_meeting_date": d["meeting_date"], "hike_25bp_pct": hike,
+            "hold_pct": hold, "current_target": cur, "data_as_of": d["data_as_of"],
+            "contract": d.get("contract"), "summary": d.get("summary")}
+
+
+def _fetch_cme_fedwatch_raw():
+    """完整流程：会话 → 视图页 → 解析 → 三项真值。异常向上抛，由上层降级。"""
+    insid, qsid = _cme_get_session()
+    html = _cme_get("/User/QuikStrikeView.aspx?viewitemid=%s&userId=%s&insid=%s&qsid=%s"
+                    % (_CME_VIEWITEM, _CME_UID, insid, qsid),
+                    referer=_CME_BASE + "/User/QuikStrikeTools.aspx?viewitemid=%s&userId=%s"
+                    % (_CME_VIEWITEM, _CME_UID))
+    return _cme_to_result(_cme_parse(html))
+
+
+def _consensus_cache_get(key, ttl):
+    """SQLite 缓存读（未过期返回 dict，否则 None）。"""
+    try:
+        conn = get_conn()
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT, ts REAL)")
+            row = conn.execute("SELECT value, ts FROM cache WHERE key=?", (key,)).fetchone()
+        finally:
+            conn.close()
+        if row and row["ts"] is not None and (time.time() - float(row["ts"])) < ttl:
+            d = json.loads(row["value"])
+            d["_cache_ts"] = float(row["ts"])
+            return d
+    except Exception as e:
+        log.warning("[consensus] 缓存读失败: %s", e)
+    return None
+
+
+def _consensus_cache_set(key, value):
+    """SQLite 缓存写（INSERT OR REPLACE）。"""
+    try:
+        conn = get_conn()
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT, ts REAL)")
+            conn.execute("INSERT OR REPLACE INTO cache (key,value,ts) VALUES (?,?,?)",
+                         (key, json.dumps(value, ensure_ascii=False), time.time()))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        log.warning("[consensus] 缓存写失败: %s", e)
+
+
+def get_cme_fedwatch_consensus():
+    """CME FedWatch 加息概率真值（FOMC 专用）+ SQLite 缓存（3h）+ 多级降级（Fail-safe）。
+
+    成功 → 返回对齐 get_market_consensus 的结构（price_in_pct=hike_25bp_pct）；
+    403/429/超时/error_page → 降级：华尔街见闻宏观日历（expected+actual 判 gap，同口径）
+    + ForexFactory 预期值（备份）；仍失败 → blocked（fail-closed，绝不 LLM 填补）。
+    """
+    hit = _consensus_cache_get(_FEDWATCH_CACHE_KEY, _FEDWATCH_CACHE_TTL)
+    if hit:
+        log.info("[consensus] fedwatch cache hit age=%.0fs source=%s",
+                 time.time() - hit.get("_cache_ts", time.time()), hit.get("source"))
+        return json.dumps(hit, ensure_ascii=False)
+    raw = None
+    err = ""
+    for i, wait in enumerate(_CME_BACKOFFS):
+        try:
+            raw = _fetch_cme_fedwatch_raw()
+            break
+        except Exception as e:
+            err = str(e)
+            log.warning("[consensus] fedwatch 抓取失败(%d/3): %s", i + 1, e)
+            if i < len(_CME_BACKOFFS) - 1:
+                time.sleep(wait)
+    if raw and raw.get("hike_25bp_pct") is not None:
+        out = {"status": "ok", "event_type": "fomc", "source": "fedwatch",
+               "expected_value": "加息 25bp", "price_in_pct": raw["hike_25bp_pct"],
+               "hike_25bp_pct": raw["hike_25bp_pct"], "hold_pct": raw["hold_pct"],
+               "next_meeting_date": raw["next_meeting_date"],
+               "current_target": raw["current_target"], "data_as_of": raw.get("data_as_of"),
+               "summary": raw.get("summary"),
+               "as_of": time.strftime("%Y-%m-%d")}
+        _consensus_cache_set(_FEDWATCH_CACHE_KEY, out)
+        log.info("[consensus] fedwatch miss→fresh 加息25bp=%.1f%% hold=%.1f%%",
+                 raw["hike_25bp_pct"], raw["hold_pct"] or -1)
+        return json.dumps(out, ensure_ascii=False)
+    # 降级：华尔街见闻宏观日历（expected+actual 同口径判 gap）+ ForexFactory 预期值（备份）
+    log.warning("[consensus] fedwatch 抓取失败，降级宏观日历: %s", err or "无数据")
+    mac = {}
+    try:
+        mac = _consensus_from_macro(_CONSENSUS_EVENT_RULES["fomc"], "fomc")
+    except Exception as e:
+        log.warning("[consensus] 降级源华尔街见闻失败: %s", e)
+    ff_forecast = None
+    try:
+        import macro_data
+        cal = macro_data.get_macro_calendar(days=7, impact="high")
+        for ev in cal.get("events") or []:
+            if "Federal Funds Rate" in str(ev.get("title") or ""):
+                m2 = re.search(r"([\d.]+)\s*%", str(ev.get("forecast") or ""))
+                if m2:
+                    ff_forecast = float(m2.group(1))
+                break
+    except Exception as e:
+        log.warning("[consensus] 降级源 ForexFactory 失败: %s", e)
+    if mac.get("status") == "ok":
+        out = {"status": "ok", "event_type": "fomc", "source": "wscn_macro",
+               "expected_value": mac["expected_value"], "actual_value": mac["actual_value"],
+               "consensus_gap": mac["consensus_gap"], "ff_forecast": ff_forecast,
+               "fallback": "fedwatch_unavailable", "as_of": time.strftime("%Y-%m-%d")}
+        log.info("[consensus] fedwatch 降级 ok gap=%s expected=%s actual=%s",
+                 mac["consensus_gap"], mac["expected_value"], mac["actual_value"])
+        return json.dumps(out, ensure_ascii=False)
+    if ff_forecast is not None:
+        out = {"status": "ok", "event_type": "fomc", "source": "forexfactory",
+               "expected_value": ff_forecast, "consensus_gap": None,
+               "fallback": "fedwatch_unavailable", "as_of": time.strftime("%Y-%m-%d")}
+        log.info("[consensus] fedwatch 降级 ok（仅预期值）ff_forecast=%s", ff_forecast)
+        return json.dumps(out, ensure_ascii=False)
+    return json.dumps({"status": "blocked", "event_type": "fomc",
+                       "reason": "CME FedWatch 与降级源（宏观日历/ForexFactory）均不可得：%s" % err},
+                      ensure_ascii=False)
+
+
 def get_recent_history(tickers, days=30):
     """取若干标的近 days 个交易日收盘序列（yfinance），供技术指标/相关性计算。
 
@@ -1817,6 +2579,86 @@ def get_recent_history(tickers, days=30):
 
 
 # ================= CLI（手动重建底座用） =================
+
+# 宏观周期研究室支持的经济体 → (GDP 水平序列, 中文名)。
+# 到当前：us/eu/jp（FRED 统计局直供）、cn（东方财富）、de/uk（akshare 金十）。
+# 到当前（经 OECD SDMX 季度实际 GDP）：fr/kr/ca/it/es/nl/se/mx/id/au；in/br 非 OECD 或无季度源，当前相位 fail-closed。
+CYCLE_ECON_SOURCES = {
+    "us": ("US_GDP_REAL", "美国"), "eu": ("EU_GDP_REAL", "欧元区"), "jp": ("JP_GDP_REAL", "日本"),
+    "cn": ("CN_GDP_REAL", "中国"), "de": ("DE_GDP_REAL", "德国"), "uk": ("UK_GDP_REAL", "英国"),
+    "fr": ("FR_GDP_REAL", "法国"), "kr": ("KR_GDP_REAL", "韩国"), "ca": ("CA_GDP_REAL", "加拿大"),
+    "in": ("IN_GDP_REAL", "印度"), "it": ("IT_GDP_REAL", "意大利"), "es": ("ES_GDP_REAL", "西班牙"),
+    "nl": ("NL_GDP_REAL", "荷兰"), "se": ("SE_GDP_REAL", "瑞典"), "br": ("BR_GDP_REAL", "巴西"),
+    "mx": ("MX_GDP_REAL", "墨西哥"), "id": ("ID_GDP_REAL", "印尼"), "au": ("AU_GDP_REAL", "澳大利亚"),
+}
+# 默认出曲线对比图的经济体（核心 9 国，均到当前；WebUI 周期页可多选其余到当前的经济体）
+CYCLE_ECON_CURRENT = ["us", "eu", "jp", "cn", "de", "uk", "fr", "kr", "ca"]
+
+
+def quant_cycle_phase(economies=None):
+    """多周期共振相位（宏观周期研究室）：康波/基钦/朱格拉/库兹涅茨 + 达利欧债务周期 + 普林格阶段。
+
+    从真实序列（macro_series：FRED/东方财富/akshare）取数，委托 cycle_calc.compute_snapshot 纯函数计算；
+    历史节点（2000 互联网泡沫/2008 次贷/2020 疫情等）时间戳为硬编码事实库，节点状态按真实序列算。
+    数据不足一律 fail-closed（blocked），绝不估算。返回 JSON 字符串。
+    economies: 默认全部经济体；无当前季度源的（in/br）当前相位 fail-closed。
+    """
+    import macro_data
+    import cycle_calc
+    econ_src = CYCLE_ECON_SOURCES
+    if economies is None:
+        economies = list(CYCLE_ECON_SOURCES)
+    econ = {}
+    for eid in economies:
+        sid, zh = econ_src.get(eid, (None, None))
+        if not sid:
+            continue
+        r = macro_data.get_series_full(sid)
+        pts = r.get("points") or []
+        if pts:
+            econ[eid] = {"name": zh, "dates": [p[0] for p in pts],
+                         "values": [p[1] for p in pts], "freq": "quarterly"}
+    if not econ:
+        return json.dumps({"status": "blocked", "reason": "无可用经济体序列"},
+                          ensure_ascii=False)
+
+    def _ser(sid):
+        r = macro_data.get_series_full(sid)
+        pts = r.get("points") or []
+        return {"dates": [p[0] for p in pts], "values": [p[1] for p in pts]} if pts else None
+
+    aux = {"gdp_real": _ser("US_GDP_REAL"), "bus_loans": _ser("US_BUS_LOANS"),
+           "ffr": _ser("US_FFR"),
+           "cpi_by_econ": {"us": _ser("CPI_YOY_US"), "eu": _ser("CPI_YOY_EZ"),
+                           "cn": _ser("CN_CPI_YOY"), "de": _ser("DE_CPI_YOY"),
+                           "uk": _ser("GB_CPI_YOY"), "fr": _ser("FR_CPI_YOY")}}
+    res = cycle_calc.compute_snapshot(econ, aux=aux)
+    return json.dumps(res, ensure_ascii=False)
+
+
+def get_cycle_curves(series_id="US_GDP_REAL", economies=None):
+    """多周期绘图数据：取真实 GDP 序列 → 季度重采样 → 同比折年率 + 各周期滤波曲线。
+
+    委托 cycle_calc 纯函数（零 I/O）；无数据返回 blocked。供 WebUI 周期页与 MCP 用。
+    """
+    import cycle_calc
+    import macro_data
+    econ_map = CYCLE_ECON_SOURCES
+    if economies is None:
+        economies = [series_id] if series_id != "US_GDP_REAL" else list(CYCLE_ECON_CURRENT)
+    out = {}
+    for eid in economies:
+        sid = econ_map.get(eid, (series_id, series_id))[0]
+        pts = macro_data.get_series_full(sid).get("points") or []
+        if not pts:
+            out[eid] = {"status": "blocked", "reason": "无序列 %s" % sid}
+            continue
+        qd, qv = cycle_calc.resample_quarterly([p[0] for p in pts], [p[1] for p in pts])
+        out[eid] = cycle_calc.cycle_curves(qv, qd)
+        if out[eid].get("status") == "ok":
+            out[eid]["name"] = econ_map.get(eid, (sid, sid))[1]
+    return json.dumps(out, ensure_ascii=False)
+
 
 if __name__ == "__main__":
     import argparse

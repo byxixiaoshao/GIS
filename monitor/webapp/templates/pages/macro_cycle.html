@@ -1,0 +1,184 @@
+{% extends "base.html" %}
+{% block page_sub %}
+<p class="page-sub">康波 / 基钦 / 朱格拉 / 库兹涅茨 / 达利欧 / 普林格 多层周期共振 · 相位由真实 FRED 序列滤波推导（typed code 计算）· 历史节点为硬编码事实库 · 仅供研究参考，不构成投资建议</p>
+{% endblock %}
+{% block page_actions %}
+<span class="note">相位计算时间 {{ generated_at }}</span>
+{% endblock %}
+{% block content %}
+{% set CN = {'kondratieff': '康波', 'kuznets': '库兹涅茨', 'juglar': '朱格拉', 'kitch': '基钦'} %}
+{% set snap = snapshot or {} %}
+{% set vals = snap.value if snap.get('status') == 'ok' else {} %}
+
+<div class="sec">多周期相位快照</div>
+<div class="sec-note">全部数值来自 cycle_calc 确定性计算；数据不足的经济体或周期诚实显示「数据不足」，不估算、不造周期指数。</div>
+
+{% if vals %}
+<div class="cards">
+{% for eid, ev in vals.items() %}
+  {% set val = ev.value %}
+  <div class="card">
+    <div class="card-name">{{ val.name }}</div>
+    {% if val.resonance.get('status') == 'ok' %}
+      <div class="stat-val">{{ val.resonance.value.kind }}</div>
+      <div class="card-sub">共振强度 {{ val.resonance.value.strength }}</div>
+    {% else %}
+      <div class="stat-val">数据不足</div>
+    {% endif %}
+    <div class="stats stats--phase">
+      {% for cname, p in val.phases.items() %}
+      <div class="stat">
+        <div class="stat-label">{{ p.value.name if p.get('status') == 'ok' else CN.get(cname, cname) }}</div>
+        <div class="stat-val">{{ p.value.direction ~ ' ' ~ p.value.strength if p.get('status') == 'ok' else '数据不足' }}</div>
+      </div>
+      {% endfor %}
+    </div>
+    <div class="card-foot">
+      达利欧：{{ val.debt_cycle.value.stage if val.debt_cycle.get('status') == 'ok' else '数据不足' }}
+      · 普林格：{{ val.pringle.value.stage if val.pringle.get('status') == 'ok' else '数据不足' }}
+    </div>
+  </div>
+{% endfor %}
+</div>
+{% else %}
+<div class="empty">{{ snap.get('reason', '周期数据暂不可用') }}</div>
+{% endif %}
+
+<div class="sec">GDP 对比（实际 GDP 同比折年率）</div>
+<div class="gdp-toolbar">
+  <div class="gdp-picker">
+    <button type="button" class="gdp-picker-btn" id="gdp-picker-btn" aria-haspopup="true" aria-expanded="false">
+      <span id="gdp-picker-label">核心 9 国</span>
+      <span class="gdp-picker-chev">▾</span>
+    </button>
+    <div class="gdp-picker-panel" id="gdp-picker-panel" hidden></div>
+  </div>
+</div>
+<div id="gdp-chart" style="height:360px"></div>
+
+<div class="sec">多周期相位雷达（各经济体相位强度对比，0 表示该周期数据不足）</div>
+<div id="radar-chart" style="height:380px"></div>
+
+<div class="sec">高清周期推演大图（300 DPI，含历史节点与未来相位区间）</div>
+{% if chart_src %}
+<img src="{{ chart_src }}" alt="多周期共振大图" style="max-width:100%;border-radius:8px">
+{% else %}
+<div class="empty">大图生成失败或 GDP 序列不足</div>
+{% endif %}
+
+<div class="sec">历史关键节点（事实库，AI 只补充宏观状态解读）</div>
+<div class="cards">
+{% for nd in (nodes or []) %}
+  <div class="card">
+    <div class="card-name">{{ nd.name }}</div>
+    <div class="card-sub">{{ nd.event }}</div>
+    <div class="card-foot">节点 {{ nd.date }} · 宏观状态由 typed code 按真实序列计算</div>
+  </div>
+{% endfor %}
+</div>
+
+<script>window.__MC_SNAP__ = {{ (snap | tojson) if snap else 'null' }};
+window.__MC_CURVES__ = {{ (curves | tojson) if curves else 'null' }};</script>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+  if (!window.echarts) return;
+  var snap = window.__MC_SNAP__, curves = window.__MC_CURVES__;
+  var NAMES = { us: '美国', eu: '欧元区', jp: '日本', cn: '中国', de: '德国', uk: '英国',
+                fr: '法国', kr: '韩国', ca: '加拿大', in: '印度', it: '意大利', es: '西班牙',
+                nl: '荷兰', se: '瑞典', br: '巴西', mx: '墨西哥', id: '印尼', au: '澳大利亚' };
+  var gdpEl = document.getElementById('gdp-chart');
+  var gdpChart = null;
+  var CORE9 = ['us', 'eu', 'jp', 'cn', 'de', 'uk', 'fr', 'kr', 'ca'];
+  var selected = {};
+  function gdpAvailable() {
+    var out = [];
+    if (!curves) return out;
+    for (var eid in NAMES) { var c = curves[eid]; if (c && c.status === 'ok') out.push(eid); }
+    return out;
+  }
+  function drawGdp() {
+    if (!gdpEl || !curves) return;
+    if (!gdpChart) gdpChart = echarts.init(gdpEl);
+    var series = [];
+    for (var eid in selected) {
+      if (!selected[eid]) continue;
+      var c = curves[eid];
+      if (!c || c.status !== 'ok') continue;
+      var dates = c.dates || [], yoy = c.gdp_yoy || [], data = [];
+      for (var i = 0; i < dates.length; i++) {
+        if (yoy[i] !== null && yoy[i] !== undefined) data.push([dates[i], yoy[i]]);
+      }
+      series.push({ name: NAMES[eid], type: 'line', showSymbol: false, sampling: 'lttb', data: data });
+    }
+    gdpChart.setOption({
+      tooltip: { trigger: 'axis' }, legend: {}, grid: { left: 48, right: 16, bottom: 28 },
+      xAxis: { type: 'time' }, yAxis: { type: 'value', name: '同比折年率 %' },
+      series: series
+    }, true);
+  }
+  function updateGdpLabel() {
+    var n = 0; for (var k in selected) { if (selected[k]) n++; }
+    var label = document.getElementById('gdp-picker-label');
+    if (label) label.textContent = n ? ('已选 ' + n + ' 个经济体') : '未选择';
+  }
+  var gdpAvail = gdpAvailable();
+  for (var gi = 0; gi < gdpAvail.length; gi++) {
+    selected[gdpAvail[gi]] = CORE9.indexOf(gdpAvail[gi]) !== -1;
+  }
+  var gdpPanel = document.getElementById('gdp-picker-panel');
+  if (gdpPanel) {
+    var html = '';
+    for (var gj = 0; gj < gdpAvail.length; gj++) {
+      var ge = gdpAvail[gj];
+      html += '<label class="gdp-opt"><input type="checkbox" value="' + ge + '"' + (selected[ge] ? ' checked' : '') + '><span>' + NAMES[ge] + '</span></label>';
+    }
+    gdpPanel.innerHTML = html;
+    gdpPanel.addEventListener('change', function () {
+      gdpPanel.querySelectorAll('input[type=checkbox]').forEach(function (cb) { selected[cb.value] = cb.checked; });
+      updateGdpLabel(); drawGdp();
+    });
+  }
+  var gdpBtn = document.getElementById('gdp-picker-btn');
+  if (gdpBtn && gdpPanel) {
+    gdpBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var open = gdpPanel.hidden;
+      gdpPanel.hidden = !open;
+      gdpBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+    document.addEventListener('click', function (e) {
+      if (!gdpPanel.hidden && !gdpPanel.contains(e.target) && e.target !== gdpBtn) {
+        gdpPanel.hidden = true;
+        gdpBtn.setAttribute('aria-expanded', 'false');
+      }
+    });
+  }
+  updateGdpLabel();
+  drawGdp();
+  var radarEl = document.getElementById('radar-chart');
+  if (radarEl && snap && snap.status === 'ok') {
+    var CYC4 = ['kondratieff', 'kuznets', 'juglar', 'kitch'];
+    var CN4 = { kondratieff: '康波', kuznets: '库兹涅茨', juglar: '朱格拉', kitch: '基钦' };
+    var inds = CYC4.map(function (k) { return { name: CN4[k], max: 100 }; });
+    var rseries = [], legend = [];
+    for (var eid in snap.value) {
+      var s = snap.value[eid];
+      if (!s || s.status !== 'ok') continue;
+      var ph = (s.value || {}).phases || {};
+      var arr = CYC4.map(function (k) {
+        var p = ph[k]; return (p && p.status === 'ok') ? p.value.strength : 0;
+      });
+      var nm = NAMES[eid] || eid;
+      legend.push(nm); rseries.push({ value: arr, name: nm });
+    }
+    if (rseries.length) {
+      echarts.init(radarEl).setOption({
+        tooltip: {}, legend: { data: legend, type: 'scroll', top: 0 },
+        radar: { indicator: inds, radius: '60%', center: ['50%', '56%'] },
+        series: [{ type: 'radar', data: rseries }]
+      });
+    }
+  }
+});
+</script>
+{% endblock %}

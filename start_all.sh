@@ -37,9 +37,11 @@ start "stock_engine"  "stock_engine.log"  "$PY" -u monitor/stock_engine.py
 start "fund_engine"   "fund_engine.log"   "$PY" -u monitor/fund_engine.py
 
 # FastAPI + htmx 前端（默认 8000；Streamlit 已删除，不再并行保留）
-start "fastapi" "fastapi.log" "$UVICORN" webapp.main:app \
-    --host 0.0.0.0 --port "$PORT" --app-dir "$WEBAPP_DIR" \
-    --reload --reload-dir "$WEBAPP_DIR"
+# PRoot/ARM 下 uvicorn worker + OpenBLAS 多线程会 segfault（worker 变僵尸、服务 000），
+# 故禁用 --reload 并用 env 把 BLAS/OpenMP 锁单线程（仅作用于该 uvicorn 进程）。
+start "fastapi" "fastapi.log" env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+    "$UVICORN" webapp.main:app \
+    --host 0.0.0.0 --port "$PORT" --app-dir "$WEBAPP_DIR"
 
 sleep 6
 echo "--- 状态 ---"

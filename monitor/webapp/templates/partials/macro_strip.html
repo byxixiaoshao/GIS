@@ -2,36 +2,73 @@
    服务端渲染、随页面加载刷新（数据日频/小时频，无需 60s 轮询）。空库时整体隐藏。 #}
 {% set rr = macro.real_rate if macro.real_rate is mapping else {} %}
 {% set evs = macro.calendar_next.events if macro.calendar_next is mapping else [] %}
-{% if macro.series or rr.real_rate is not none or evs %}
+{% set emp = macro.employment if macro.employment is mapping else {} %}
+{% set groups = [('美国', ['US'], true), ('中国', ['CN'], false), ('欧洲', ['GB', 'DE', 'FR'], false)] %}
+{# 实际利率卡片与 DFII10 序列同源时只留后者，避免同一数值出现两次 #}
+{% set rr_dup = macro.series.get('DFII10') and 'DFII10' in (rr.method or '') %}
+{% if macro.series or emp or rr.real_rate is not none or evs %}
 
 <div class="sec"><h2>宏观仪表盘</h2><span class="sec-note">FRED / CBOE / 东财 / 乐咕 · 更新于 {{ macro.updated_at or '—' }}</span></div>
 
-<div class="stats">
-  <div class="stat">
-    <div class="stat-val">{{ rr.real_rate if rr.real_rate is not none else '—' }}<span class="note"> %</span></div>
-    <div class="stat-label">美国实际利率<span class="note"> · {{ rr.method or '缺失（不估算）' }}</span></div>
+{% macro stat(e) %}
+<div class="stat">
+  <div class="stat-val">{{ e.latest | macro_num }}</div>
+  <div class="stat-meta">
+    <span>{{ e.unit }}</span>
+    {%- if e.delta is defined and e.delta is not none and e.delta != 0 -%}
+      <span class="stat-delta {{ 'up' if e.delta > 0 else 'down' }}">{{ '▲' if e.delta > 0 else '▼' }} {{ '+' if e.delta > 0 else '' }}{{ e.delta | macro_num }}</span>
+    {%- endif -%}
+    <span>{{ e.date[:10] }}</span>
   </div>
-  {% for sid, e in macro.series.items() if e.region == 'US' %}
-  <div class="stat">
-    <div class="stat-val">{{ e.latest }}<span class="note"> {{ e.unit }}</span>
-      {%- if e.delta is defined and e.delta is not none and e.delta != 0 -%}
-        <span class="note">（{{ '+' if e.delta > 0 else '' }}{{ e.delta }}）</span>
-      {%- endif -%}
-    </div>
-    <div class="stat-label">{{ e.name }}<span class="note"> · {{ e.date[:10] }}</span></div>
-  </div>
-  {% endfor %}
-  {% for sid, e in macro.series.items() if e.region == 'CN' %}
-  <div class="stat">
-    <div class="stat-val">{{ e.latest }}<span class="note"> {{ e.unit }}</span>
-      {%- if e.delta is defined and e.delta is not none and e.delta != 0 -%}
-        <span class="note">（{{ '+' if e.delta > 0 else '' }}{{ e.delta }}）</span>
-      {%- endif -%}
-    </div>
-    <div class="stat-label">{{ e.name }}<span class="note"> · {{ e.date[:10] }}</span></div>
-  </div>
-  {% endfor %}
+  <div class="stat-label" title="{{ e.name }}">{{ e.name }}</div>
 </div>
+{% endmacro %}
+
+{% for label, codes, show_rr in groups %}
+  {% set rows = macro.series.values() | selectattr('region', 'in', codes) | list %}
+  {% if rows or (show_rr and (rr.real_rate is not none or rr.reason)) %}
+  <div class="sec"><h3>{{ label }}</h3></div>
+  <div class="stats stats--macro">
+    {% if show_rr and not rr_dup and (rr.real_rate is not none or rr.reason) %}
+    <div class="stat stat--hl">
+      <div class="stat-val">{{ rr.real_rate | macro_num }}</div>
+      <div class="stat-meta"><span>%</span><span>{{ rr.method or rr.reason or '—' }}</span></div>
+      <div class="stat-label" title="美国实际利率 · {{ rr.date or '' }}">美国实际利率 · {{ (rr.date or '—')[:10] }}</div>
+    </div>
+    {% endif %}
+    {% for e in rows %}{{ stat(e) }}{% endfor %}
+  </div>
+  {% endif %}
+{% endfor %}
+
+{% if emp %}
+<div class="sec"><h3>就业</h3><span class="sec-note">按国家切换 · 各国全部就业指标 · 迷你线为近期走势</span></div>
+<form class="toolbar"
+      hx-get="/partials/employment"
+      hx-target="#emp-panel"
+      hx-trigger="change from:select"
+      hx-include="closest form">
+  <select class="select" name="country" aria-label="选择国家/地区">
+    <option value="us" selected>美国</option>
+    <option value="cn">中国</option>
+    <option value="de">德国</option>
+    <option value="fr">法国</option>
+    <option value="eu">欧元区</option>
+    <option value="jp">日本</option>
+    <option value="gb">英国</option>
+    <option value="kr">韩国</option>
+    <option value="au">澳大利亚</option>
+    <option value="ca">加拿大</option>
+    <option value="hk">香港</option>
+  </select>
+</form>
+<div id="emp-panel"
+     hx-get="/partials/employment?country=us"
+     hx-trigger="load"
+     hx-swap="innerHTML">
+  <div class="loading">加载中…</div>
+</div>
+{% endif %}
 
 {% if evs %}
 <div class="sec"><h2>未来 7 日宏观事件</h2><span class="sec-note">ForexFactory 本周历（时间为本地时区）</span></div>

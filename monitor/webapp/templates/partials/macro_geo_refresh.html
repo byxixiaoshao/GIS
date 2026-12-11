@@ -1,4 +1,5 @@
-{# 宏观/地缘主块：大宗商品 + 全球指数 + 汇率 + 地缘风险指数 + 驱动新闻（每 60s 局部刷新） #}
+{# 宏观/地缘主块：全球指数/港股 + 地缘风险指数 + 驱动新闻（每 60s 局部刷新）。
+   大宗商品与汇率有独立分页 /commodities 与 /fx，不再在此展示。 #}
 
 {% macro quote(it, digits=2) %}
 <div class="card card--{{ 'up' if (it.chg or 0) > 0 else ('down' if (it.chg or 0) < 0 else 'flat') }}">
@@ -9,16 +10,6 @@
 </div>
 {% endmacro %}
 
-<div class="sec"><h2>大宗商品联动</h2></div>
-{% if m.comms_available %}
-<div class="cards">{% for it in m.comms %}{{ quote(it) }}{% endfor %}</div>
-{% else %}
-<div class="empty">
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
-  大宗商品行情暂不可用（yfinance 与新浪外盘均未返回）
-</div>
-{% endif %}
-
 <div class="sec"><h2>全球指数 / 港股</h2></div>
 {% if m.gidx_available %}
 <div class="cards">{% for it in m.gidx %}{{ quote(it) }}{% endfor %}</div>
@@ -26,16 +17,6 @@
 <div class="empty">
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
   全球指数 / 港股暂不可用（yfinance 与新浪外部源均未返回）
-</div>
-{% endif %}
-
-<div class="sec"><h2>外汇汇率</h2></div>
-{% if m.fx_available %}
-<div class="cards">{% for it in m.fx %}{{ quote(it, 4) }}{% endfor %}</div>
-{% else %}
-<div class="empty">
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
-  外汇汇率暂不可用（yfinance 与新浪外部源均未返回）
 </div>
 {% endif %}
 

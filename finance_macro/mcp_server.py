@@ -186,5 +186,98 @@ def relationship_matrix(hours: int = 24, watched: str = "") -> dict:
     return _envelope(d, ok, 1)
 
 
+@mcp.tool()
+def monte_carlo(asset: str = "GC=F", days: int = 7, simulations: int = 10000,
+                current_price: float = 0, prob: float = 0, drift_shift: float = 0,
+                vol_multiplier: float = 1, render_chart: int = 0, use_fedwatch: int = 0) -> dict:
+    """概率推演（Monte Carlo，确定性非 LLM）：未来价格区间 + 上涨概率。
+
+    给定标的（默认黄金 GC=F；也支持 sh510300、NVDA 等股票/基金），自动取当前价 +
+    标的自身日收益波动率（非 VIX、非估计），GBM 全向量化模拟未来 days 天价格，
+    输出 5%/50%/95% 分位区间 + 上涨概率。数值由 typed code 计算，不伪造。
+    事件冲击假设（由 LLM 提议）：prob=事件发生概率（0=无事件，仅纯随机波动）；
+    drift_shift=日漂移影响（负=利空，如 -0.02）；vol_multiplier=波动放大倍数（如 1.5）。
+    current_price: 显式当前价（0=自动取实时价）；render_chart: 1=生成概率路径区间图并返回路径。
+    use_fedwatch: 1=自动取 CME FedWatch 加息概率参与推演（prob 下限=计价概率、
+    drift 按“市场已部分计价”折减，确定性），结果含 fedwatch 字段；默认 0 不参与。
+    """
+    days = max(1, min(int(days or 7), 365))
+    simulations = max(1, min(int(simulations or 10000), 1000000))
+    shock = None
+    if float(prob or 0) or float(drift_shift or 0) or abs(float(vol_multiplier or 1) - 1) > 1e-9:
+        shock = {"prob": float(prob or 0), "drift_shift": float(drift_shift or 0),
+                 "vol_multiplier": float(vol_multiplier or 1)}
+    try:
+        d = ce.fetch_monte_carlo(str(asset or "GC=F"), days, simulations,
+                                float(current_price or 0) or None,
+                                shock, int(render_chart or 0), int(use_fedwatch or 0))
+    except Exception as e:
+        return _envelope({"error": str(e)[:160]}, 0, 1)
+    if isinstance(d, dict) and d.get("status") in ("error", "blocked"):
+        return _envelope({"error": d.get("reason")}, 0, 1)
+    ok = 1 if isinstance(d, dict) and d.get("median_50pct") else 0
+    return _envelope(d, ok, 1)
+
+
+@mcp.tool()
+def cme_fedwatch() -> dict:
+    """CME FedWatch 加息概率真值（FOMC 下次会议，确定性非 LLM）。
+
+    返回下次会议加息 25bp 概率 / 维持概率 / 当前目标区间 / 数据时间；成功时
+    price_in_pct = 加息 25bp 概率。CME QuikStrike 链路 + 3h SQLite 缓存；
+    403/超时降级宏观日历（判 gap=meet/over/under）+ ForexFactory 预期值；
+    全失败返回 blocked（不估算）。与 PolicyAgent、WebUI 同一来源。
+    """
+    try:
+        d = ce.fetch_cme_fedwatch()
+    except Exception as e:
+        return _envelope({"error": str(e)[:160]}, 0, 1)
+    if isinstance(d, dict) and d.get("status") in ("error", "blocked"):
+        return _envelope({"error": d.get("reason")}, 0, 1)
+    ok = 1 if isinstance(d, dict) and d.get("hike_25bp_pct") is not None else 0
+    return _envelope(d, ok, 1)
+
+
+@mcp.tool()
+def employment(country: str = "us", spark_points: int = 40) -> dict:
+    """就业指标快照（11 国/地区，客观抓取非 LLM）。
+
+    返回指定国家/地区全部就业指标最新值+前值变化+近期走势：
+    country 可选 us/cn/de/fr/eu/jp/gb/kr/au/ca/hk，非法值回退 us。
+    与 WebUI 就业面板、PolicyAgent 同一来源（monitor/macro_data），不新建抓取。
+    """
+    try:
+        d = ce.fetch_employment(country=country, spark_points=spark_points)
+    except Exception as e:
+        return _envelope({"error": str(e)[:160]}, 0, 1)
+    if isinstance(d, dict) and d.get("status") in ("error", "blocked"):
+        return _envelope({"error": d.get("reason")}, 0, 1)
+    entries = d.get("entries") if isinstance(d, dict) else None
+    ok = len(entries) if isinstance(entries, list) else 0
+    return _envelope(d, ok, 1)
+
+
+@mcp.tool()
+def macro_cycle(economies: str = "us,eu,jp", with_curves: bool = False, render_chart: bool = False) -> dict:
+    """多周期共振相位（宏观周期研究室，确定性计算非 LLM）。
+
+    康波/基钦/朱格拉/库兹涅茨/达利欧/普林格多层周期相位、共振强度与历史关键节点宏观状态。
+    相位由真实 FRED 序列（GDP/利率/信贷）经 monitor/cycle_calc 滤波推导，绝不估算、绝不造周期指数。
+    economies: 逗号分隔 us/eu/jp（默认 us,eu,jp；中国 GDP 数据源实测不可达不纳入）。
+    with_curves: 附绘图曲线（GDP 同比+各周期滤波）；render_chart: 生成 300 DPI 大图并返回本地路径。
+    返回 {status, economies, count, phases[, curves][, chart_path]}；
+    数据不足 status=blocked（fail-closed），绝不估算。
+    """
+    try:
+        el = [x.strip() for x in (economies or "").split(",") if x.strip()] or None
+        d = ce.fetch_macro_cycle(economies=el, with_curves=with_curves, render_chart=render_chart)
+    except Exception as e:
+        return _envelope({"error": str(e)[:160]}, 0, 1)
+    if isinstance(d, dict) and d.get("status") in ("error", "blocked"):
+        return _envelope({"error": d.get("reason")}, 0, 1)
+    ok = d.get("count", 0) if isinstance(d, dict) else 0
+    return _envelope(d, ok, 1)
+
+
 if __name__ == "__main__":
     mcp.run()

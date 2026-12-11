@@ -114,6 +114,12 @@ def dated_history():
     return cached_slow("dated", get_dated_history)
 
 
+def gold_intraday(klt=5):
+    """伦敦金分时（分钟级，东财源自带 60s 缓存）。金价走势页分时视图。"""
+    from market_data import gold_intraday as _fetch
+    return cached("gold_intraday", _fetch, klt)
+
+
 def source_warnings():
     """当前不可达的数据源列表（供顶部黄牌告警）。短 TTL 缓存。"""
     from source_health import snapshot
@@ -288,31 +294,23 @@ def fx_currency_list():
 # ---- 宏观 / 地缘政治（大宗商品 + 地缘风险指数 + 近期驱动新闻）----
 
 def macro_geo(hours=24):
-    """返回 {'commodities', 'geo_risk', 'hours'}。
+    """返回 {'global_markets', 'geo_risk', 'hours'}。
 
-    走慢源长 TTL 缓存：原油/铜现打网络（yfinance 限流时回退新浪，数秒），
-    地缘风险指数扫 news.db。geo_risk['hits_detail'] 已由 core_engine 脱敏。
+    大宗商品/汇率已从宏观页移除（有独立的 /commodities 与 /fx 分页），这里只取
+    全球指数/港股（网络慢源，cached_slow TTL 缓存）与地缘风险指数（扫 news.db）。
+    geo_risk['hits_detail'] 已由 core_engine 脱敏。
     """
     from core_engine import calculate_geopolitical_risk
-    from tools_api import get_commodities, get_global_markets, get_forex_data
-    # get_commodities/get_global_markets/get_forex_data 均按工具约定返回 JSON 字符串，
-    # WebUI 这里需要 dict。全球指数与汇率均为网络慢源，复用 cached_slow TTL 缓存。
+    from tools_api import get_global_markets
     import json
 
-    def _load(key, fn):
-        raw = cached_slow(key, fn)
-        try:
-            return json.loads(raw) if raw else {}
-        except (ValueError, TypeError):
-            return {}
-
-    comms = _load("commodities", get_commodities)
-    gmk = _load("global_markets", get_global_markets)
-    forex = _load("forex", get_forex_data)
+    raw = cached_slow("global_markets", get_global_markets)
+    try:
+        gmk = json.loads(raw) if raw else {}
+    except (ValueError, TypeError):
+        gmk = {}
     return {
-        "commodities": comms if isinstance(comms, dict) else {},
         "global_markets": gmk if isinstance(gmk, dict) else {},
-        "forex": forex if isinstance(forex, dict) else {},
         # 地缘风险指数扫 news.db（快），但 macro-geo-refresh 每 60s 自动请求一次，
         # 不缓存的话每次都全表扫关键词；按 hours 分键进慢源 TTL。
         "geo_risk": cached_slow("geo_risk", calculate_geopolitical_risk, hours=hours) or {},

@@ -10,14 +10,20 @@
 # 本文件含密钥，属敏感配置，请勿提交到公共仓库。
 # ============================================================================
 
-# ---- 黄金（gold-api.com）-------------------------------------------------
-# 现货实时价：免 key，始终可用。
-# OHLC 日线历史：需 key（免费注册 https://gold-api.com）。key 留空则不发认证请求，
-#   退回到现货逐日累积到 data/gold_daily.csv。
+# ---- LLM（新闻多空标注；可选）-------------------------------------------
+# 未配置时 analyzer 自动禁用，新闻仍正常抓取展示，只是没有多空标注。
+llm:
+  enabled: true
+  base_url: "https://token.sensenova.cn/v1"
+  api_key: ""
+  model: "sensenova-6.8-flash-lite"
+
+# ---- 黄金回退源（gold-api.com）-------------------------------------------
+# 黄金主源是新浪伦敦金现货（hf_XAU 实时 + XAU 全量日线，见 monitor/market_data.py，
+# 免 key、境内可达）。本段仅在新浪整体不可用时提供现货价回退，无需 api_key。
 gold:
   enabled: true
   base_url: "https://api.gold-api.com"
-  api_key: ""           # gold-api.com 免费注册后填入；留空仅影响 OHLC 历史
 
 # ---- 标普 500（FRED，免 key）--------------------------------------------
 # 日线 CSV，无需认证。
@@ -55,8 +61,8 @@ news:
   enabled: true
   base_url: "https://zhibo.sina.com.cn/api/zhibo/feed"   # 新浪 7x24
   referer: "https://finance.sina.com.cn/"
-  keyword: "gold OR Fed OR inflation OR Nvidia OR Powell OR tariff OR war OR China"
-  gdelt_keyword: "(gold OR Fed OR inflation OR Nvidia OR Powell OR tariff OR war OR China)"
+  keyword: "gold OR Fed OR inflation OR Nvidia OR Powell OR tariff OR war OR China OR jobs report OR nonfarm payrolls"
+  gdelt_keyword: "(gold OR Fed OR inflation OR Nvidia OR Powell OR tariff OR war OR China OR jobs report OR nonfarm payrolls)"
   feeds: []                  # 留空用内置默认源；覆盖时逐个写 name/url/kind/max
   # policy_feeds: []         # 覆盖 core_engine 政策源 url（按 name 匹配）
   # global_feeds: []         # 覆盖 core_engine 海外新闻源 url（按 name 匹配）

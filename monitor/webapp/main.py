@@ -2,10 +2,12 @@
 
 复用 monitor 根目录引擎的只读函数；数据层零改动。与 Streamlit 并行跑在不同端口。
 """
+import asyncio
 import html
 import json
 import logging
 import os
+import signal
 import sys
 import threading
 from contextlib import asynccontextmanager
@@ -62,9 +64,19 @@ def _run_bg_cycle(full):
     try:
         import macro_data  # noqa: E402
         lg.info("宏观轻量 %s", macro_data.ingest_macro_light())
+        # OECD 季度GDP：自带限流感知节流（补齐期 30min / 维护期 24h，失败也记尝试→等待重试），
+        # 每轮检查、到期才真抓，单次限 3 国（缺失优先，其次落后当前季的国）。
+        lg.info("OECD 季度GDP %s", macro_data.ingest_oecd_gdp())
         lg.info("宏观全量 %s", macro_data.ingest_macro_heavy(force=full))
     except Exception as e:
         lg.error("宏观入库失败: %s", e)
+    # 官方政策原件（政府网公文/海外央行RSS）：低频 12h 节流，与每轮 ingest_policies
+    # （官方快讯）互补写同一 policies 表。启动即抓不靠手动 CLI，源不可达时安全跳过。
+    try:
+        import fetch_policies  # noqa: E402
+        lg.info("官方政策原件 %s", fetch_policies.ingest_policy_docs())
+    except Exception as e:
+        lg.error("官方政策抓取失败: %s", e)
 
 
 def _background_refresh_loop():
@@ -138,7 +150,7 @@ async def lifespan(_app):
             def _web_warmup():
                 try:
                     import deps
-                    deps.macro_geo(24)  # commodities/global_markets/forex/geo_risk
+                    deps.macro_geo(24)  # global_markets/geo_risk 预热填充 deps 缓存
                     import macro_data
                     macro_data.get_macro_snapshot()
                     logging.getLogger("universe").info("宏观/地缘预热完成")
@@ -320,6 +332,18 @@ def assets_text(raw):
     return s
 
 
+def macro_num(v):
+    """宏观卡片数值：千分位 + 去掉浮点长尾（45893.123456 → 45,893.12，2.88 → 2.88）。"""
+    if v is None:
+        return "—"
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    s = format(x, ",.4f") if abs(x) < 1000 else format(x, ",.2f")
+    return s.rstrip("0").rstrip(".") if "." in s else s
+
+
 templates.env.globals["chg_html"] = chg_html
 templates.env.globals["chg_pill"] = chg_pill
 templates.env.globals["state_pill"] = state_pill
@@ -328,6 +352,7 @@ templates.env.globals["sparkline"] = chart.sparkline
 templates.env.globals["assets_text"] = assets_text
 # 模板里写 href="{{ url | safe_url }}"（过滤 javascript:/data: 等 scheme）
 templates.env.filters["safe_url"] = safe_url
+templates.env.filters["macro_num"] = macro_num
 
 
 def _risk_tier(score):
@@ -347,18 +372,10 @@ templates.env.globals["risk_tier"] = _risk_tier
 
 
 def _macro_ctx(hours=24):
-    """汇总宏观/地缘展示所需的派生量（商品卡片 + 风险条 + 驱动新闻）。"""
+    """汇总宏观/地缘展示所需的派生量（全球指数/港股 + 风险条 + 驱动新闻）。
+
+    大宗商品/汇率已移除：两个板块有独立分页 /commodities 与 /fx。"""
     m = deps.macro_geo(hours=hours)
-    c = m["commodities"] or {}
-    comms = []
-    for key, cn in (("crude_oil", "纽约原油"), ("copper", "COMEX 铜")):
-        it = c.get(key) or {}
-        comms.append({
-            "name": "%s · %s" % (cn, it.get("symbol", "")),
-            "price": it.get("price"),
-            "chg": it.get("change_pct"),
-            "sub": "来源：" + (it.get("source") or "—"),
-        })
     risk = m["geo_risk"] or {}
     score = risk.get("score")
     label, cls = _risk_tier(score)
@@ -374,23 +391,9 @@ def _macro_ctx(hours=24):
                     "chg": it.get("change_pct"),
                     "sub": "来源：" + (it.get("source") or "—"),
                 })
-    # 外汇汇率（含强制影响备注）
-    fxd = m.get("forex") or {}
-    fx = []
-    for it in fxd.get("pairs") or []:
-        if it.get("rate") is not None:
-            fx.append({
-                "name": it.get("name", ""),
-                "price": it.get("rate"),
-                "chg": it.get("change_pct"),
-                "sub": str(it.get("impact_note") or ""),
-            })
     return {
-        "comms": comms,
         "gidx": gidx,
         "gidx_available": any(x["price"] is not None for x in gidx),
-        "fx": fx,
-        "fx_available": any(x["price"] is not None for x in fx),
         "risk": risk,
         "risk_score": score,
         "risk_hits": risk.get("hits", 0),
@@ -398,7 +401,6 @@ def _macro_ctx(hours=24):
         "risk_label": label,
         "risk_cls": cls,
         "hours": hours,
-        "comms_available": any(x["price"] is not None for x in comms),
     }
 
 
@@ -561,12 +563,23 @@ def trends_page(request: Request):
 
 @app.get("/partials/trends-chart", response_class=HTMLResponse)
 def trends_chart(request: Request):
+    gran = request.query_params.get("gran") or "daily"
+    if gran in ("min1", "min5", "min60"):  # 分时只对黄金可用，忽略标的勾选
+        klt = {"min1": 1, "min5": 5, "min60": 60}[gran]
+        pts = deps.gold_intraday(klt) or []
+        label = {"min1": "黄金 · 当日分时", "min5": "黄金 · 近5日分时",
+                 "min60": "黄金 · 近1月小时线"}[gran]
+        chart_json = (chart.dated_chart([(label, [p[0] for p in pts],
+                                          [p[1] for p in pts])]) if pts else None)
+        return _render(request, "partials/trends_chart.html", title="金价走势",
+                       chart_json=chart_json,
+                       empty_note="分时数据获取失败（东财分钟源未返回），稍后重试" if not pts else None)
     dated = deps.dated_history()  # [{name, dates, closes, source}]
     selected = request.query_params.getlist("sel")
     series = [(m["name"], m["dates"], m["closes"])
               for m in dated if m["name"] in selected and m["closes"]]
     return _render(request, "partials/trends_chart.html", title="金价走势",
-                   chart_json=chart.dated_chart(series))
+                   chart_json=chart.dated_chart(series, dual_days=365))
 
 
 @app.get("/events", response_class=HTMLResponse)
@@ -617,7 +630,7 @@ def commodities_chart(request: Request):
     if gold:
         series.append((gold["name"], gold["dates"], gold["closes"]))
     return _render(request, "partials/commodities_chart.html", title="大宗商品联动",
-                   chart_json=chart.dated_chart(series))
+                   chart_json=chart.dated_chart(series, dual_days=31))
 
 
 @app.get("/partials/events-list", response_class=HTMLResponse)
@@ -745,6 +758,51 @@ def policies_table(request: Request,
     return _render(request, "partials/policies_table.html", title="宏观政策",
                    rows=page_rows, page=page, pages=pages, total=total,
                    kw=kw, source=source, region=region, sources=sources)
+
+
+def _fedwatch_mc(tools_api):
+    """黄金 7 日概率推演（fedwatch 加息概率作事件概率，确定性非 LLM）。"""
+    try:
+        comm = json.loads(tools_api.get_commodities())
+        price = (comm.get("gold") or {}).get("price")
+    except Exception:
+        price = None
+    if not price:
+        return {"status": "blocked", "reason": "黄金现价取不到"}
+    try:
+        vol = json.loads(tools_api.quant_asset_volatility("GC=F", window=120))
+    except Exception as e:
+        return {"status": "blocked", "reason": str(e)}
+    if vol.get("status") != "ok":
+        return {"status": "blocked", "reason": vol.get("reason", "波动率不可算")}
+    prob = 0.0
+    try:
+        f = json.loads(tools_api.get_cme_fedwatch_consensus())
+        prob = (f.get("hike_25bp_pct") or 0) / 100.0
+    except Exception:
+        pass
+    shock = {"prob": prob, "drift_shift": 0.0, "vol_multiplier": 1.0} if prob > 0 else None
+    try:
+        mc = json.loads(tools_api.quant_monte_carlo(
+            price, vol["volatility"], days=7, simulations=10000, event_shock=shock))
+    except Exception as e:
+        return {"status": "blocked", "reason": str(e)}
+    mc["fedwatch_prob"] = prob
+    return mc
+
+
+@app.get("/partials/employment", response_class=HTMLResponse)
+def employment_panel(request: Request, country: str = Query("us")):
+    """就业面板（htmx 国家切换 + 页面加载时首次请求）。"""
+    import macro_data  # noqa: E402
+    try:
+        entries = macro_data.get_employment_snapshot(country)
+    except Exception as e:
+        logging.getLogger("web").warning("就业面板失败: %s", e)
+        entries = []
+    return _render(request, "partials/employment_panel.html",
+                   title="宏观 · 地缘政治", entries=entries,
+                   country=country.lower())
 
 
 @app.get("/macro-geo", response_class=HTMLResponse)
@@ -1069,9 +1127,18 @@ def _sentiment_ctx():
 
 
 def _relationship_ctx(hours=24):
-    """Tab 3【关系与传导】：确定性关系矩阵 + 规则 A/B/C 触发 + 流动性状态。"""
+    """Tab 3【关系与传导】：确定性关系矩阵 + 规则 A/B/C 触发 + 流动性状态 + CME FedWatch。"""
     import relationship
-    return relationship.relationship_matrix(hours)
+    ctx = relationship.relationship_matrix(hours)
+    # CME FedWatch（合并到 Tab3，2026-12-10）：数据卡 + 内嵌 MC 推演（复用 _fedwatch_mc）
+    try:
+        import tools_api
+        ctx["fw"] = json.loads(tools_api.get_cme_fedwatch_consensus())
+        ctx["mc"] = _fedwatch_mc(tools_api)
+    except Exception as e:
+        ctx["fw"] = {"status": "blocked", "reason": str(e)}
+        ctx["mc"] = {"status": "blocked", "reason": str(e)}
+    return ctx
 
 
 @app.get("/factors", response_class=HTMLResponse)
@@ -1100,6 +1167,13 @@ def factors_relationship(request: Request, hours: int = Query(24)):
     """Tab 3 局部：关系与传导（网络图 + 规则 A/B/C 触发 + 流动性状态）。"""
     return _render(request, "partials/factors_relationship.html",
                    title="关系与传导", **_relationship_ctx(hours))
+
+
+@app.get("/partials/factors-macro", response_class=HTMLResponse)
+def factors_macro(request: Request, hours: int = Query(24)):
+    """Tab 3 局部：宏观传导（FedWatch 加息概率 + 关系与传导，两独立区块并列）。"""
+    return _render(request, "partials/factors_macro.html",
+                   title="宏观传导", **_relationship_ctx(hours))
 
 
 @app.get("/api/relationship_matrix")
@@ -1157,6 +1231,20 @@ async def api_alerts_ack(request: Request):
     return {"ok": True, "acked": alerts.ack_alerts(ids)}
 
 
+@app.post("/api/shutdown")
+async def api_shutdown():
+    """优雅关闭 Web 服务（侧边栏「关机」经确认后调用）。
+
+    延迟向本进程发 SIGTERM，交由 uvicorn 正常收尾退出（lifespan 清理后退出）。
+    只停 Web 服务进程，不触碰任何数据 / 数据库文件；后台 daemon（news / stock /
+    fund / analyzer）由 start_all.sh 独立拉起，不随 Web 退出而停止。
+    延迟 0.6s 是为了让本响应先回到前端，前端再轮询掉线确认已停。
+    """
+    loop = asyncio.get_running_loop()
+    loop.call_later(0.6, lambda: os.kill(os.getpid(), signal.SIGTERM))
+    return {"ok": True, "msg": "服务正在关闭"}
+
+
 @app.get("/api/dashboard_data")
 def api_dashboard_data(hours: int = Query(24)):
     """多因子仪表盘聚合 JSON：流动性 + 事件雷达 + 广度 + 情绪。"""
@@ -1205,3 +1293,59 @@ def api_event_radar(hours: int = Query(24)):
             "detail": risk.get("hits_detail") or [],
         },
     }
+
+
+# ---- 宏观周期研究室（/macro-cycle）：长周期共振 + 历史节点 + 300 DPI 大图 ----
+# /static 只挂 static/，data/ 下的大图前端不可达：补挂 /data-img 使图片 HTTP 可达
+app.mount("/data-img", StaticFiles(directory=os.path.join(os.path.dirname(_ROOT), "data")), name="data-img")
+
+_MC_CACHE = {"ts": 0.0, "ctx": None}
+
+
+def _render_cycle_chart(curves):
+    """生成 300 DPI 大图，返回 HTTP 可访问路径（/data-img/...）；失败返回空串。"""
+    try:
+        import cycle_calc
+        import monte_carlo
+        us = (curves or {}).get("us") or {}
+        if us.get("status") != "ok":
+            return ""
+        p = monte_carlo.render_macro_cycle_chart(us, nodes=cycle_calc.NODE_LIBRARY)
+        if p and os.path.basename(p):
+            return "/data-img/" + os.path.basename(p)
+    except Exception as e:
+        logging.getLogger("cycle").warning("周期大图生成失败: %s", e)
+    return ""
+
+
+def _macro_cycle_ctx():
+    """周期页数据（缓存 5 分钟）：相位快照 + 曲线 + 大图路径。"""
+    import time
+    import tools_api
+    import cycle_calc
+    now = time.time()
+    if _MC_CACHE["ctx"] and now - _MC_CACHE["ts"] < 300:
+        return _MC_CACHE["ctx"]
+    ctx = {}
+    try:
+        ctx["snapshot"] = json.loads(tools_api.quant_cycle_phase())
+    except Exception as e:
+        ctx["snapshot"] = {"status": "blocked", "reason": str(e)}
+    try:
+        ctx["curves"] = json.loads(
+            tools_api.get_cycle_curves(economies=list(tools_api.CYCLE_ECON_SOURCES)))
+    except Exception as e:
+        ctx["curves"] = {"status": "blocked", "reason": str(e)}
+    ctx["chart_src"] = _render_cycle_chart(ctx.get("curves"))
+    ctx["nodes"] = cycle_calc.NODE_LIBRARY
+    ctx["generated_at"] = time.strftime("%Y-%m-%d %H:%M")
+    _MC_CACHE["ts"] = now
+    _MC_CACHE["ctx"] = ctx
+    return ctx
+
+
+@app.get("/macro-cycle", response_class=HTMLResponse)
+def macro_cycle_page(request: Request):
+    """宏观周期研究室：康波/基钦/朱格拉/库兹涅茨/达利欧/普林格长周期共振 + 历史节点。"""
+    return _render(request, "pages/macro_cycle.html", title="宏观周期",
+                   active="macro-cycle", **_macro_cycle_ctx())

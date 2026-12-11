@@ -15,6 +15,7 @@
 <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
   <defs>
     <g id="i-home"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></g>
+    <g id="i-fed"><circle cx="7" cy="7" r="2.5"/><circle cx="17" cy="17" r="2.5"/><path d="M17 5 7 19"/></g>
     <g id="i-stock"><path d="M3 20h18"/><path d="M6 20v-7M11 20V5M16 20v-10M21 20v-5"/></g>
     <g id="i-fund"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/></g>
     <g id="i-trend"><path d="m3 17 6-6 4 4 7-8"/><path d="M15 7h5v5"/></g>
@@ -36,6 +37,9 @@
     <g id="i-empty"><path d="M3 13h5l2 3h4l2-3h5"/><path d="M5 5h14l2 8v6H3v-6l2-8Z"/></g>
     <g id="i-github"><path fill="currentColor" d="M12 .5C5.6.5.5 5.6.5 12c0 5.1 3.3 9.4 7.9 10.9.6.1.8-.3.8-.6v-2c-3.2.7-3.9-1.5-3.9-1.5-.5-1.3-1.3-1.7-1.3-1.7-1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.7 1.3 3.4 1 .1-.8.4-1.3.7-1.6-2.6-.3-5.3-1.3-5.3-5.7 0-1.3.5-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.1 0 0 1-.3 3.2 1.2a11 11 0 0 1 5.8 0c2.2-1.5 3.2-1.2 3.2-1.2.6 1.6.2 2.8.1 3.1.8.8 1.2 1.8 1.2 3.1 0 4.4-2.7 5.4-5.3 5.7.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6 4.6-1.5 7.9-5.8 7.9-10.9C23.5 5.6 18.4.5 12 .5Z"/></g>
     <g id="i-pulse"><path d="M3 12h4l2.5-6 5 12 2.5-6H21"/></g>
+    <g id="i-cycle"><path d="M2.5 13c2.5-5 5-5 7.5 0s5 5 7.5 0 3.5-3.5 4-1"/><path d="M19 9.5 21 12l-2.5 2.5"/></g>
+    <g id="i-power"><path d="M12 3v9"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/></g>
+    <g id="i-chev"><path d="m6 9 6 6 6-6"/></g>
   </defs>
 </svg>
 
@@ -62,38 +66,54 @@
       </a>
     {% endmacro %}
 
-    <div class="nav-group">
-      <div class="nav-label">行情</div>
-      <nav class="nav">
-        {{ item('/', 'home', 'i-home', '首页概览') }}
-        {{ item('/stocks', 'stocks', 'i-stock', '股票 / ETF') }}
-        {{ item('/fx', 'fx', 'i-fx', '汇率') }}
-        {{ item('/funds', 'funds', 'i-fund', '基金') }}
-        {{ item('/trends', 'trends', 'i-trend', '金价走势') }}
-        {{ item('/commodities', 'commodities', 'i-commodity', '大宗商品') }}
-      </nav>
-    </div>
-    <div class="nav-group">
-      <div class="nav-label">资讯</div>
-      <nav class="nav">
-        {{ item('/events', 'events', 'i-event', '高影响事件') }}
-        {{ item('/news', 'news', 'i-news', '新闻') }}
-        {{ item('/policies', 'policies', 'i-policy', '政策') }}
-      </nav>
-    </div>
-    <div class="nav-group">
-      <div class="nav-label">宏观与工具</div>
-      <nav class="nav">
-        {{ item('/macro-geo', 'macro-geo', 'i-globe', '宏观地缘') }}
-        {{ item('/factors', 'factors', 'i-radar', '多因子雷达') }}
-        {{ item('/detail', 'detail', 'i-detail', '标的详情') }}
-        {{ item('/perf', 'perf', 'i-gauge', '性能监控') }}
-        {{ item('/sources', 'sources', 'i-warn', '数据源健康') }}
-        {{ item('/settings', 'settings', 'i-config', '服务端设置') }}
-      </nav>
+    <div class="nav-scroll">
+      <div class="nav-group is-open">
+        <button class="nav-toggle" type="button" data-action="nav-toggle" aria-expanded="true">
+          <span class="nav-label">行情</span>
+          <svg class="nav-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#i-chev"/></svg>
+        </button>
+        <nav class="nav">
+          {{ item('/', 'home', 'i-home', '首页概览') }}
+          {{ item('/stocks', 'stocks', 'i-stock', '股票 / ETF') }}
+          {{ item('/fx', 'fx', 'i-fx', '汇率') }}
+          {{ item('/funds', 'funds', 'i-fund', '基金') }}
+          {{ item('/trends', 'trends', 'i-trend', '金价走势') }}
+          {{ item('/commodities', 'commodities', 'i-commodity', '大宗商品') }}
+        </nav>
+      </div>
+      <div class="nav-group is-open">
+        <button class="nav-toggle" type="button" data-action="nav-toggle" aria-expanded="true">
+          <span class="nav-label">资讯</span>
+          <svg class="nav-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#i-chev"/></svg>
+        </button>
+        <nav class="nav">
+          {{ item('/events', 'events', 'i-event', '高影响事件') }}
+          {{ item('/news', 'news', 'i-news', '新闻') }}
+          {{ item('/policies', 'policies', 'i-policy', '政策') }}
+        </nav>
+      </div>
+      <div class="nav-group is-open">
+        <button class="nav-toggle" type="button" data-action="nav-toggle" aria-expanded="true">
+          <span class="nav-label">宏观与工具</span>
+          <svg class="nav-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#i-chev"/></svg>
+        </button>
+        <nav class="nav">
+          {{ item('/macro-geo', 'macro-geo', 'i-globe', '宏观地缘') }}
+          {{ item('/factors', 'factors', 'i-radar', '多因子雷达') }}
+          {{ item('/macro-cycle', 'macro-cycle', 'i-cycle', '宏观周期') }}
+          {{ item('/detail', 'detail', 'i-detail', '标的详情') }}
+          {{ item('/perf', 'perf', 'i-gauge', '性能监控') }}
+          {{ item('/sources', 'sources', 'i-warn', '数据源健康') }}
+          {{ item('/settings', 'settings', 'i-config', '服务端设置') }}
+        </nav>
+      </div>
     </div>
 
     <div class="side-foot">
+      <button class="shutdown-btn" type="button" data-action="shutdown-open" aria-label="关闭服务">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><use href="#i-power"/></svg>
+        <span>关闭服务</span>
+      </button>
       <div class="live"><span class="live-dot"></span>数据自动刷新中</div>
       <div>仅作研究参考，不构成投资建议</div>
       <a class="repo-link" href="https://github.com/byxixiaoshao/GIS" target="_blank" rel="noopener noreferrer">
@@ -130,7 +150,7 @@
       <details class="alert">
         <summary>
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-warn"/></svg>
-          {{ _warns|length }} 个数据源暂时不可达 · {{ _warns[0].source }}：{{ _warns[0].reason }}
+          <span class="alert-text" title="{{ _warns[0].source }}：{{ _warns[0].reason }}">{{ _warns|length }} 个数据源暂时不可达 · {{ _warns[0].source }}：{{ _warns[0].reason }}</span>
         </summary>
         <ul>
           {% for w in _warns %}<li>{{ w.source }}：{{ w.reason }}</li>{% endfor %}
@@ -155,7 +175,7 @@
     <a href="/macro-geo" class="{{ 'active' if active == 'macro-geo' else '' }}">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-globe"/></svg>宏观
     </a>
-    <button type="button" data-action="nav-open" class="{{ 'active' if active in ('funds','trends','commodities','events','policies','factors','detail','sources','settings') else '' }}">
+    <button type="button" data-action="nav-open" class="{{ 'active' if active in ('funds','trends','commodities','events','policies','factors','macro-cycle','detail','sources','settings') else '' }}">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><use href="#i-more"/></svg>更多
     </button>
   </nav>
@@ -172,6 +192,21 @@
     <footer class="alert-modal__foot">
       <button class="btn btn--ghost" type="button" data-action="alert-ack-all">全部确认</button>
     </footer>
+  </div>
+</div>
+
+<div class="shutdown-modal" id="shutdown-modal" aria-hidden="true">
+  <div class="shutdown-modal__panel" role="dialog" aria-modal="true" aria-label="确认关闭服务">
+    <div class="shutdown-modal__icon">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><use href="#i-power"/></svg>
+    </div>
+    <h2 class="shutdown-modal__title">确认关闭服务？</h2>
+    <p class="shutdown-modal__desc">将优雅停止 Web 服务，页面随后无法访问，需重新运行 <code>start_all.sh</code>（或 uvicorn）才能再次打开。数据与数据库<strong>不受影响、不会清空</strong>；后台采集进程由 start_all.sh 独立管理，不随本操作停止。</p>
+    <div class="shutdown-modal__actions">
+      <button class="btn btn--ghost" type="button" data-action="shutdown-cancel">取消</button>
+      <button class="btn btn--danger" type="button" data-action="shutdown-confirm">确认关闭</button>
+    </div>
+    <p class="shutdown-modal__status" id="shutdown-status" hidden></p>
   </div>
 </div>
 

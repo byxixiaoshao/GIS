@@ -2,10 +2,10 @@
 """市场数据获取与指标计算（封装自 monitor.py）
 
 数据源策略：
-  - 主源：yfinance（黄金 GC=F，标普500 ^GSPC）。
-  - 回退源：Yahoo Finance 限流/封锁时自动切换——
-      标普500 用 FRED 日线 CSV；黄金用 gold-api 实时现货，并写入本地
-      每日历史缓存（data/gold_daily.csv）以计算 5 日均线与前高。
+  - 黄金：新浪伦敦金现货（hf_XAU 实时 + GlobalFuturesService XAU 全量日线，2006 年起），
+    落本地 data/gold_daily.csv；gold-api 现货仅在新浪不可用时回退。
+    不再用 yfinance GC=F——期货与现货两个口径混用会让首页金价在切源时跳变。
+  - 标普500：yfinance 主源，被限流/封锁时回退 FRED 日线 CSV。
 """
 import csv
 import datetime
@@ -19,6 +19,7 @@ import yfinance as yf
 from curl_cffi import requests as creq
 
 import apiconfig
+import source_health
 
 # 代码位于工作区根下一级子目录，data/logs/api.yml/md 仍在工作区根
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -26,12 +27,25 @@ DATA_DIR = os.path.join(ROOT, "data")
 GOLD_CACHE = os.path.join(DATA_DIR, "gold_daily.csv")
 YF_RETRY_AFTER = 600  # yfinance 失败后重试间隔（秒）
 
-# 黄金源（gold-api）配置集中在 api.yml [gold]；base_url 免key，OHLC 历史需 api_key。
-# api_key 留空则不发认证请求，退回现货逐日累积（见 _gold_ohlc_backfill）。
+# 黄金主源：新浪伦敦金现货（免 key，境内可达）。实时走 hq.sinajs.cn，
+# 日线走 GlobalFuturesService（XAU 全量历史，单次 ~5000 根）。
+SINA_HEADERS = {"Referer": apiconfig.get("sina", "referer", "https://finance.sina.com.cn/")}
+SINA_GOLD_QUOTE_URL = "%shf_XAU" % apiconfig.get("sina", "realtime_url", "https://hq.sinajs.cn/list=")
+SINA_GOLD_HIST_URL = ("https://stock.finance.sina.com.cn/futures/api/jsonp.php/"
+                      "var%20_=/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=XAU")
+GOLD_HIST_TTL = 6 * 3600  # 全量日线重拉间隔；实时价每次都取
+_gold_hist_ts = 0.0
+
+# 黄金回退源（gold-api 现货，免 key）；配置在 api.yml [gold]
 GOLD_BASE_URL = str(apiconfig.get("gold", "base_url", "https://api.gold-api.com")).rstrip("/")
-GOLD_API_KEY = str(apiconfig.get("gold", "api_key", ""))
-GOLD_OHLC_URL = GOLD_BASE_URL + "/ohlc/XAU"
 GOLD_SPOT_URL = GOLD_BASE_URL + "/price/XAU"
+
+# 分时源：东财伦敦金（122.XAU）分钟 K 线，免 key；push2his 偶发断连，多域名重试。
+# 新浪 GlobalFuturesService.getGlobalFuturesMinKLine 实测返回空数组，不可用。
+EM_XAU_SECID = "122.XAU"
+_EM_XAU_HOSTS = ("https://push2his.eastmoney.com", "https://98.push2his.eastmoney.com")
+GOLD_INTRADAY_TTL = 60  # 分时缓存秒数
+_gold_intraday_cache = {}  # klt -> (ts, points)
 
 # 标普500源（FRED）配置在 api.yml [sp500]；免 key。
 SP500_URL = "%s?id=%s" % (
@@ -39,7 +53,7 @@ SP500_URL = "%s?id=%s" % (
     apiconfig.get("sp500", "series_id", "SP500"))
 
 ASSETS = [
-    {"name": "黄金",   "yf": "GC=F",  "kind": "gold"},
+    {"name": "黄金",   "kind": "gold"},
     {"name": "标普500", "yf": "^GSPC", "kind": "sp500"},
 ]
 
@@ -82,16 +96,17 @@ def _fred_sp500_days():
 
 
 def _load_gold_days():
-    days = []
+    """读本地日线缓存，按日期去重（后写的覆盖先写的）并按日期升序返回。"""
+    by_date = {}
     if os.path.exists(GOLD_CACHE):
         with open(GOLD_CACHE) as f:
             for row in csv.reader(f):
                 if len(row) >= 2 and row[1].strip():
                     try:
-                        days.append([row[0], float(row[1])])
+                        by_date[row[0]] = float(row[1])
                     except ValueError:
                         pass
-    return days
+    return [[d, v] for d, v in sorted(by_date.items())]
 
 
 def _save_gold_days(days):
@@ -105,51 +120,75 @@ def _save_gold_days(days):
     os.replace(tmp, GOLD_CACHE)
 
 
-def _gold_ohlc_backfill(days):
-    """用 gold-api OHLC 日线回填历史到 days（就地修改，返回是否成功）。
-    未配置 GOLD_API_KEY 时直接跳过（不发请求），保持现货逐日累积。
-    """
-    if not GOLD_API_KEY:
-        return False
+def _sina_gold_hist():
+    """新浪伦敦金现货全量日线 [[date, close], ...]；失败返回 None。"""
     try:
-        r = creq.get(GOLD_OHLC_URL,
-                     headers={"x-api-key": GOLD_API_KEY,
-                              "Accept": "application/json"},
-                     impersonate="chrome", timeout=25)
-        if r.status_code != 200:
-            return False
-        data = json.loads(r.text)
+        r = creq.get(SINA_GOLD_HIST_URL, impersonate="chrome", timeout=25)
+        t = r.text
+        i, j = t.find("(["), t.rfind("])")
+        if i < 0 or j <= i:
+            return None
+        arr = json.loads(t[i + 1:j + 1])
     except Exception:
-        return False
-    # 响应兼容 list 或 {data: list}；每项取日期 + 收盘价（close/price/c）
-    rows = data if isinstance(data, list) else (data.get("data") or data.get("prices") or [])
-    have = {d[0] for d in days}
-    added = 0
-    for it in rows:
+        return None
+    days = []
+    for it in arr:
         try:
-            d = (it.get("date") or it.get("datetime") or it.get("t") or "")[:10]
-            c = it.get("close", it.get("price", it.get("c")))
-            if d and c is not None and d not in have:
-                days.append([d, float(c)])
-                have.add(d)
-                added += 1
-        except (AttributeError, TypeError, ValueError):
+            days.append([it["date"], float(it["close"])])
+        except (KeyError, TypeError, ValueError):
             continue
-    if added:
-        days.sort(key=lambda x: x[0])
-    return added > 0
+    return days or None
+
+
+def _sina_gold_spot():
+    """新浪 hf_XAU 实时现货价（美元/盎司）；失败返回 None。"""
+    try:
+        r = creq.get(SINA_GOLD_QUOTE_URL, headers=SINA_HEADERS,
+                     impersonate="chrome", timeout=15)
+        r.encoding = "gbk"
+        return float(r.text.split('"')[1].split(",")[0])
+    except Exception:
+        return None
+
+
+def _gold_days_sina():
+    """伦敦金现货日线 [[date, close], ...]：新浪全量历史（6h 缓存，失败回落本地 CSV）
+    叠加今日实时价。仅在历史刷新或新增今日行时落盘，避免每次轮询重写全量 CSV。"""
+    global _gold_hist_ts
+    now = time.time()
+    days = _load_gold_days()
+    dirty = False
+    if not days or now - _gold_hist_ts > GOLD_HIST_TTL:
+        hist = _sina_gold_hist()
+        if hist:
+            days, dirty = hist, True
+            _gold_hist_ts = now
+    if not days:
+        source_health.record("SINA:伦敦金现货", False, "日线与本地缓存均不可用")
+        return None
+    spot = _sina_gold_spot()
+    if spot:
+        today = datetime.date.today().isoformat()
+        if days[-1][0] == today:
+            days[-1][1] = spot
+        elif today > days[-1][0]:
+            days.append([today, spot])
+            dirty = True
+    if dirty:
+        _save_gold_days(days)
+    source_health.record("SINA:伦敦金现货", bool(spot),
+                         "" if spot else "实时价取不到，仅用日线收盘")
+    return days
 
 
 def _gold_spot_closes():
-    r = creq.get(GOLD_SPOT_URL,
-                 impersonate="chrome", timeout=25)
+    """gold-api 现货回退：逐日累积到本地缓存（无历史，仅新浪整体不可用时用）。"""
+    r = creq.get(GOLD_SPOT_URL, impersonate="chrome", timeout=25)
     if r.status_code != 200:
         return None
     spot = json.loads(r.text)["price"]
     today = datetime.date.today().isoformat()
     days = _load_gold_days()
-    # 优先用 OHLC 历史补齐过去日期（需 key；未配置则跳过）
-    _gold_ohlc_backfill(days)
     for d in days:
         if d[0] == today:
             d[1] = spot
@@ -169,13 +208,18 @@ def _fallback_closes(kind):
 # ---------- 取数（yfinance 优先，失败回退） ----------
 
 def fetch_closes(asset):
-    name, yf_sym, kind = asset["name"], asset["yf"], asset["kind"]
+    name, kind = asset["name"], asset["kind"]
+    if kind == "gold":
+        days = _gold_days_sina()
+        if days:
+            return [c for _, c in days], "新浪·伦敦金现货"
+        return _fallback_closes(kind)
     now = time.time()
     try_yf = (now - _yf_last_attempt.get(kind, 0)) > YF_RETRY_AFTER
     if try_yf:
         _yf_last_attempt[kind] = now
         try:
-            df = yf.Ticker(yf_sym).history(period="1mo", interval="1d")
+            df = yf.Ticker(asset["yf"]).history(period="1mo", interval="1d")
             if df is not None and not df.empty:
                 closes = df["Close"].dropna().astype(float).tolist()
                 if closes:
@@ -236,11 +280,46 @@ def get_snapshot(chart_points=60):
     return results
 
 
+def gold_intraday(klt=5, limit=1500):
+    """伦敦金分钟级 [[dt, price], ...]（dt 'YYYY-MM-DD HH:MM'，升序，最新在末尾）。
+
+    klt: 1=当日 1 分钟 / 5=近数日 5 分钟 / 60=近一月小时线。60s 进程内缓存，
+    拉取失败回落旧值，都没有返回 None。"""
+    ent = _gold_intraday_cache.get(klt)
+    now = time.time()
+    if ent and now - ent[0] < GOLD_INTRADAY_TTL:
+        return ent[1]
+    for host in _EM_XAU_HOSTS:
+        try:
+            r = creq.get(host + "/api/qt/stock/kline/get",
+                         params={"secid": EM_XAU_SECID, "fields1": "f1,f2,f3,f4,f5,f6",
+                                 "fields2": "f51,f53", "klt": klt, "fqt": "1",
+                                 "lmt": limit, "end": "20500101",
+                                 "ut": "fa5fd1943c7b386f172d6893dbfba10b"},
+                         headers={"Referer": "https://quote.eastmoney.com/"},
+                         impersonate="chrome", timeout=20)
+            ks = (r.json().get("data") or {}).get("klines") or []
+            pts = []
+            for s in ks:
+                f = s.split(",")
+                if len(f) >= 2 and f[0] and f[1]:
+                    try:
+                        pts.append([f[0], float(f[1])])
+                    except ValueError:
+                        pass
+            if pts:
+                _gold_intraday_cache[klt] = (now, pts)
+                return pts
+        except Exception:
+            continue  # 换域名重试
+    return ent[1] if ent else None
+
+
 def get_dated_history():
     """带日期的历史序列，供金价走势页渲染真实日期轴。
 
     返回 list[dict]：{name, dates, closes, source}。
-    标普500 走 FRED 全量（带日期）；黄金走 gold_daily.csv（逐日累积，初期点数少）。
+    标普500 走 FRED 全量（带日期）；黄金走新浪伦敦金现货全量日线（2006 年起）。
     与 get_snapshot 一样只读，不改采集逻辑。
     """
     out = []
@@ -250,10 +329,10 @@ def get_dated_history():
                     "dates": [d[0] for d in sd],
                     "closes": [d[1] for d in sd],
                     "source": "FRED"})
-    gd = _load_gold_days()
+    gd = _gold_days_sina()
     if gd:
         out.append({"name": "黄金",
                     "dates": [d[0] for d in gd],
                     "closes": [d[1] for d in gd],
-                    "source": "gold-api"})
+                    "source": "新浪·伦敦金现货"})
     return out

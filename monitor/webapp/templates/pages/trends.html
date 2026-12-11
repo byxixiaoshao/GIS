@@ -1,12 +1,12 @@
 {% extends "base.html" %}
 {% block page_sub %}
-<p class="page-sub">黄金 / 标普500 真实日期轴走势 · 勾选标的即时切换 · 支持区间快选与缩放</p>
+<p class="page-sub">黄金 / 标普500 真实日期轴走势 · 日线起 2006 年；分时视图仅黄金（东财分钟源）</p>
 {% endblock %}
 {% block content %}
 <form class="toolbar"
       hx-get="/partials/trends-chart"
       hx-target="#trends-chart"
-      hx-trigger="change from:input[type=checkbox]"
+      hx-trigger="change from:input[type=checkbox], change from:select"
       hx-include="closest form">
   {% for n in names %}
   <label class="chip">
@@ -15,6 +15,12 @@
     <span class="chip-text">{{ n }}</span>
   </label>
   {% endfor %}
+  <select class="select" name="gran" aria-label="数据粒度">
+    <option value="daily">日线 · 全历史</option>
+    <option value="min1">分时 · 当日（1分钟）</option>
+    <option value="min5">分时 · 近5日（5分钟）</option>
+    <option value="min60">分时 · 近1月（小时线）</option>
+  </select>
 </form>
 
 <div id="trends-chart"

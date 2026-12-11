@@ -16,6 +16,6 @@
 {% else %}
 <div class="empty">
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
-  请至少勾选一个标的
+  {{ empty_note or '请至少勾选一个标的' }}
 </div>
 {% endif %}

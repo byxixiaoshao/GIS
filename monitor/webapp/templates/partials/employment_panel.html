@@ -1,0 +1,29 @@
+{# 就业面板：国家切换（美国/中国/德/法/欧/日/英/韩/澳/加/港），每国展示全部就业指标 + 近期走势迷你图。
+   由 /partials/employment?country=xx 渲染；数据源 macro_data.EMPLOYMENT_IDS。 #}
+{% set emp_names = {'us':'美国','cn':'中国','de':'德国','fr':'法国','eu':'欧元区',
+                    'jp':'日本','gb':'英国','kr':'韩国','au':'澳大利亚','ca':'加拿大','hk':'香港'} %}
+{% if entries %}
+<div class="stats stats--macro">
+  {% for e in entries %}
+  <div class="stat">
+    <div class="stat-val">{{ e.latest | macro_num }}</div>
+    <div class="stat-meta">
+      <span>{{ e.unit }}</span>
+      {%- if e.delta is defined and e.delta is not none and e.delta != 0 -%}
+        <span class="stat-delta {{ 'up' if e.delta > 0 else 'down' }}">{{ '▲' if e.delta > 0 else '▼' }} {{ '+' if e.delta > 0 else '' }}{{ e.delta | macro_num }}</span>
+      {%- endif -%}
+      <span>{{ e.date[:10] }}</span>
+    </div>
+    {% if e.spark and e.spark | length >= 2 %}
+    <div class="stat-spark">{{ sparkline(e.spark) | safe }}</div>
+    {% endif %}
+    <div class="stat-label" title="{{ e.name }}">{{ e.name }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  {{ emp_names.get(country, country) }}就业数据尚未入库（后台入库后会自动出现）
+</div>
+{% endif %}

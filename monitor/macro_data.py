@@ -51,16 +51,61 @@ FRED_IDS = {
     "DGS2": ("DGS2", "美国2年期国债收益率", "%"),
     "DGS10": ("DGS10", "美国10年期国债收益率", "%"),
     "CPIAUCSL": ("CPI_IDX_US", "美国CPI指数(季调)", "index"),
+    # 核心 CPI 指数（FRED CPILFESL；spec 原写 CPILNS 为不存在序列(404)，实测纠正）
+    "CPILFESL": ("CORE_CPI_IDX_US", "美国核心CPI指数(季调)", "index"),
     "PCEPILFE": ("PCE_IDX_US", "美国核心PCE指数(季调)", "index"),
     # 多国 CPI 同比（OECD 口径，FRED 提供，无需 key；境内可达）
     "CPALTT01GBM659N": ("GB_CPI_YOY", "英国CPI同比(FRED)", "%"),
     "CPALTT01DEM659N": ("DE_CPI_YOY", "德国CPI同比(FRED)", "%"),
     "CPALTT01FRM659N": ("FR_CPI_YOY", "法国CPI同比(FRED)", "%"),
+    # 就业：美联储反应函数的直接输入，ICSA 周频是最快的领先指标
+    "UNRATE": ("US_UNRATE", "美国失业率", "%"),
+    "U6RATE": ("US_U6RATE", "美国U6广义失业率", "%"),
+    "PAYEMS": ("US_PAYEMS", "美国非农就业", "千人"),
+    "ICSA": ("US_ICSA", "美国初请失业金", "人"),
+    "CCSA": ("US_CCSA", "美国持续申请失业金", "人"),
+    "JTSJOL": ("US_JTSJOL", "美国职位空缺", "千人"),
+    "CIVPART": ("US_CIVPART", "美国劳动参与率", "%"),
+    "AHETPI": ("US_AHETPI", "美国非农平均时薪", "美元/小时"),
+    # 国际就业（OECD 口径，FRED 实测可达）：主要经济体失业率 + 日本就业规模
+    "LRHUTTTTDEM156S": ("DE_UNRATE", "德国失业率", "%"),
+    "LRHUTTTTFRM156S": ("FR_UNRATE", "法国失业率", "%"),
+    "LRHUTTTTJPM156S": ("JP_UNRATE", "日本失业率", "%"),
+    "LRHUTTTTGBM156S": ("GB_UNRATE", "英国失业率", "%"),
+    "LRHUTTTTKRM156S": ("KR_UNRATE", "韩国失业率", "%"),
+    "LFACTTTTJPM647S": ("JP_EMPLOY", "日本就业人数", "人"),
+    # 长周期宏观（宏观周期研究室，2026-12-10 增）：多国实际 GDP + 利率/信贷/M2 代理
+    # 康波/基钦/朱格拉/库兹涅茨/达利欧/普林格相位由 cycle_calc 滤波从本组真实序列推导，本处只存原始真值
+    "GDPC1": ("US_GDP_REAL", "美国实际GDP", "十亿美元(2017价)"),
+    "CLVMNACSCAB1GQEA19": ("EU_GDP_REAL", "欧元区实际GDP", "百万欧元(2015价)"),
+    "JPNRGDPEXP": ("JP_GDP_REAL", "日本实际GDP", "百万日元(2017价)"),
+    # OECD MEI 单国季度实际GDP（本币水平 volume，非同比%/非 index；
+    # OECD 已断供 FRED，全部停在 2023Q3 → 仅历史相位，当前相位不可算；
+    # 各国后缀不一（189S/652S 为同族不同 vintage，非水平 vs 增长），只发其中一个）
+    "NAEXKP01FRQ189S": ("FR_GDP_REAL", "法国实际GDP", "本币(不变价)"),
+    "NAEXKP01KRQ189S": ("KR_GDP_REAL", "韩国实际GDP", "本币(不变价)"),
+    "NAEXKP01CAQ189S": ("CA_GDP_REAL", "加拿大实际GDP", "本币(不变价)"),
+    "NAEXKP01INQ652S": ("IN_GDP_REAL", "印度实际GDP", "本币(不变价)"),
+    "NAEXKP01ITQ189S": ("IT_GDP_REAL", "意大利实际GDP", "本币(不变价)"),
+    "NAEXKP01ESQ652S": ("ES_GDP_REAL", "西班牙实际GDP", "本币(不变价)"),
+    "NAEXKP01NLQ189S": ("NL_GDP_REAL", "荷兰实际GDP", "本币(不变价)"),
+    "NAEXKP01SEQ652S": ("SE_GDP_REAL", "瑞典实际GDP", "本币(不变价)"),
+    "NAEXKP01BRQ652S": ("BR_GDP_REAL", "巴西实际GDP", "本币(不变价)"),
+    "NAEXKP01MXQ189S": ("MX_GDP_REAL", "墨西哥实际GDP", "本币(不变价)"),
+    "NAEXKP01IDQ652S": ("ID_GDP_REAL", "印尼实际GDP", "本币(不变价)"),
+    "DFF": ("US_FFR", "美国联邦基金有效利率", "%"),
+    "M2SL": ("US_M2", "美国M2货币供应", "十亿美元"),
+    "BUSLOANS": ("US_BUS_LOANS", "美国工商业贷款(H.8)", "十亿美元"),
+    "TOTLL": ("US_TOTAL_CREDIT", "美国总信贷", "百万美元"),
+    # 欧元区 HICP 指数（未季调，1996 起；FRED 欧元区 CPI 同比 OECD 已 404，用指数算同比）
+    "CP0000EZ19M086NEST": ("EZ_HICP_IDX", "欧元区HICP指数(未季调)", "index"),
 }
 # 月度指数序列额外计算同比：index series_id -> (yoy series_id, 名称)
 FRED_YOY = {
     "CPI_IDX_US": ("CPI_YOY_US", "美国CPI同比"),
+    "CORE_CPI_IDX_US": ("CORE_CPI_YOY_US", "美国核心CPI同比"),
     "PCE_IDX_US": ("PCE_YOY_US", "美国核心PCE同比"),
+    "EZ_HICP_IDX": ("CPI_YOY_EZ", "欧元区HICP同比"),
 }
 
 # 宏观数据源地址（统一由 api.yml [macro] 管理；留空回落内置默认）
@@ -68,6 +113,8 @@ FRED_CSV = apiconfig.get("macro", "fred_csv", "https://fred.stlouisfed.org/graph
 VIX_CSV = apiconfig.get("macro", "vix_csv", "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv")
 FF_CALENDAR = apiconfig.get("macro", "ff_calendar", "https://nfs.faireconomy.media/ff_calendar_thisweek.json")
 WSCN_LIVES = apiconfig.get("macro", "wscn_lives", "https://api-one-wscn.awtmt.com/apiv1/content/lives")
+# Eurostat 欧元区月度失业率（EA21 季调、占经济活动人口 %）；FRED 的 OECD 欧元区序列已停更，改此官方源
+EUROSTAT_UNE = apiconfig.get("macro", "eurostat_une", "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/une_rt_m")
 
 # 宏观快照展示的序列（get_macro_snapshot 用）：series_id -> (中文名, 单位, 地区)
 SNAPSHOT_IDS = {
@@ -95,7 +142,38 @@ SNAPSHOT_IDS = {
     "PE_HS300_PCT": ("沪深300静态PE分位", "%", "CN"),
     "AU_CNY_G": ("沪金主力(收盘)", "元/克", "CN"),
     "AG_CNY_KG": ("沪银主力(收盘)", "元/千克", "CN"),
-    "SI_SPOT_USD": ("伦敦银现", "美元/盎司", "US"),
+    "XAU_SPOT_USD": ("伦敦金现", "美元/盎司", "US"),
+    "XAG_SPOT_USD": ("伦敦银现", "美元/盎司", "US"),
+    "GLD_HOLDING_T": ("SPDR黄金ETF持仓", "吨", "US"),
+    "SGE_AU_BENCH": ("上海金基准价", "元/克", "CN"),
+}
+
+# 就业分组（get_macro_snapshot / get_employment_snapshot 用）：series_id -> (中文名, 单位, 地区)
+# 顺序即展示顺序；地区码 US/CN/DE/FR/EU/JP/GB/KR/AU/CA/HK 对应就业面板的国家切换。
+EMPLOYMENT_IDS = {
+    "US_UNRATE": ("美国失业率", "%", "US"),
+    "US_U6RATE": ("美国U6广义失业率", "%", "US"),
+    "US_PAYEMS": ("美国非农就业", "千人", "US"),
+    "US_ICSA": ("美国初请失业金", "人", "US"),
+    "US_CCSA": ("美国持续申请失业金", "人", "US"),
+    "US_JTSJOL": ("美国职位空缺", "千人", "US"),
+    "US_CIVPART": ("美国劳动参与率", "%", "US"),
+    "US_AHETPI": ("美国非农平均时薪", "美元/小时", "US"),
+    "CN_UNEMP": ("中国城镇调查失业率", "%", "CN"),
+    "CN_UNEMP_2559": ("中国25-59岁失业率", "%", "CN"),
+    "CN_UNEMP_LOCAL": ("中国本地户籍失业率", "%", "CN"),
+    "CN_UNEMP_NONLOCAL": ("中国外来户籍失业率", "%", "CN"),
+    # 国际主要经济体（2026-12 拓展）：德/法/欧/日/英/韩/澳/加/港
+    "DE_UNRATE": ("德国失业率", "%", "DE"),
+    "FR_UNRATE": ("法国失业率", "%", "FR"),
+    "EU_UNRATE": ("欧元区失业率", "%", "EU"),
+    "JP_UNRATE": ("日本失业率", "%", "JP"),
+    "JP_EMPLOY": ("日本就业人数", "人", "JP"),
+    "GB_UNRATE": ("英国失业率", "%", "GB"),
+    "KR_UNRATE": ("韩国失业率", "%", "KR"),
+    "AU_UNRATE": ("澳大利亚失业率", "%", "AU"),
+    "CA_UNRATE": ("加拿大失业率", "%", "CA"),
+    "HK_UNRATE": ("香港失业率", "%", "HK"),
 }
 
 
@@ -343,6 +421,126 @@ def ingest_cn_macro():
         raise
 
 
+# 季度末日期后缀（宏观周期研究室多国 GDP 指数重建用）
+_QUARTER_END = {1: "-03-31", 2: "-06-30", 3: "-09-30", 4: "-12-31"}
+
+
+def _cn_quarter_num(s):
+    """'2026年第1-3季度'→3，'2026年第1季度'→1（取累计到的最后一个季度序号）。"""
+    m = re.search(r"第(\d+)(?:-(\d+))?季度", str(s or ""))
+    return int(m.group(2) or m.group(1)) if m else None
+
+
+def _ak_quarter_to_date(s):
+    """'2008第1季度'/'2026第3季度' → 季度末日期 'YYYY-MM-DD'。"""
+    m = re.match(r"(\d{4})第([1-4])季度", str(s or "").strip())
+    return "%s%s" % (m.group(1), _QUARTER_END[int(m.group(2))]) if m else None
+
+
+def _rebuild_index_from_yoy(yoy):
+    """季度同比%序列 → 链式重建指数（前4季基期=100）。
+    同比已消季节，重建指数无季节；指数整体缩放不影响带通相位（FFT 去均值）。
+    链式确定性计算，非估算；基期缺口传播为 None。"""
+    n = len(yoy)
+    idx = [None] * n
+    for i in range(min(4, n)):
+        idx[i] = 100.0
+    for i in range(4, n):
+        if yoy[i] is not None and idx[i - 4] is not None:
+            idx[i] = idx[i - 4] * (1.0 + yoy[i] / 100.0)
+    return idx
+
+
+def _rebuild_index_from_qoq(qoq):
+    """季度环比%序列 → 链式重建指数（首季=100）。季调环比无季节。"""
+    idx = [None] * len(qoq)
+    if idx:
+        idx[0] = 100.0
+    for i in range(1, len(qoq)):
+        if qoq[i] is not None and idx[i - 1] is not None:
+            idx[i] = idx[i - 1] * (1.0 + qoq[i] / 100.0)
+    return idx
+
+
+def ingest_cn_gdp_eastmoney():
+    """中国季度GDP（东方财富 RPT_ECONOMY_GDP，境内可达、到当前、免 key）。
+    累计绝对值差分成单季名义 → 单季同比 → 链式重建季度指数（去年内累计锯齿与季节）。
+    供 quant_cycle_phase('cn') 用。名义单季（含价格因素），带通频段外季节自动滤除。
+    返回入库点数。"""
+    url = ("https://datacenter-web.eastmoney.com/api/data/v1/get"
+           "?reportName=RPT_ECONOMY_GDP&columns=REPORT_DATE,TIME,DOMESTICL_PRODUCT_BASE,SUM_SAME"
+           "&pageSize=200&pageNumber=1&sortColumns=REPORT_DATE&sortTypes=1&source=WEB&client=WEB")
+    data = _http_get(url).json()
+    rows = (data.get("result") or {}).get("data") or []
+    cum = []  # [(date, 季度序号, 累计绝对值)]
+    for r in rows:
+        d = str(r.get("REPORT_DATE") or "")[:10]
+        q = _cn_quarter_num(r.get("TIME"))
+        v = r.get("DOMESTICL_PRODUCT_BASE")
+        if d and q and v is not None and v == v:
+            cum.append((d, q, float(v)))
+    single = {}  # date -> 单季名义（Q1=累计Q1；Qn=累计Qn-累计Qn-1）
+    year_cum = {}  # year -> {季度序号: 累计值}
+    for d, q, v in sorted(cum, key=lambda x: x[0]):
+        y = d[:4]
+        base = year_cum.get(y, {}).get(q - 1, 0.0) if q > 1 else 0.0
+        if base is not None:
+            single[d] = v - base
+        year_cum.setdefault(y, {})[q] = v
+    dates = sorted(single)
+    vals = [single[d] for d in dates]
+    yoy = [None] * len(vals)
+    for i in range(4, len(vals)):
+        base = vals[i - 4]
+        if base not in (0, None):
+            yoy[i] = (vals[i] / base - 1.0) * 100.0
+    idx = _rebuild_index_from_yoy(yoy)
+    pts = [("CN_GDP_REAL", d, v, "中国实际GDP指数(重建)", "index")
+           for d, v in zip(dates, idx) if v is not None]
+    conn = get_conn()
+    try:
+        n = _upsert_series(conn, pts, "EM:RPT_ECONOMY_GDP")
+        source_health.record("EM:cn_gdp", True)
+        return n
+    except Exception as e:
+        source_health.record("EM:cn_gdp", False, str(e))
+        raise
+
+
+def ingest_ak_gdp():
+    """德国/英国季度GDP（akshare 金十，到当前）。
+    德国=单季同比% → 同比重建指数；英国=单季环比%(季调) → 环比重建指数。
+    均为无季节季度指数 level，供 quant_cycle_phase('de'/'uk') 用。返回 {de, uk} 入库点数。"""
+    if ak is None:
+        return {"error": "akshare 未安装"}
+    out = {}
+    conn = get_conn()
+
+    def _run(key, fn, col, sid, name, rebuild):
+        df = fn()
+        pairs = set()
+        for _, r in df.iterrows():
+            d = _ak_quarter_to_date(r.get("时间"))
+            v = r.get(col)
+            if d and v is not None and v == v:
+                pairs.add((d, float(v)))
+        pairs = sorted(pairs)
+        dates = [p[0] for p in pairs]
+        vals = [p[1] for p in pairs]
+        idx = rebuild(vals)
+        pts = [(sid, d, v, name, "index")
+               for d, v in zip(dates, idx) if v is not None]
+        out[key] = _upsert_series(conn, pts, "AK:%s" % key)
+        source_health.record("AK:%s" % key, True)
+
+    _run("de_gdp", ak.macro_germany_gdp, "现值", "DE_GDP_REAL",
+         "德国实际GDP指数(重建)", _rebuild_index_from_yoy)
+    _run("uk_gdp", ak.macro_uk_gdp_qoq, "现值", "UK_GDP_REAL",
+         "英国实际GDP指数(重建)", _rebuild_index_from_qoq)
+    source_health.record("AK:ak_gdp", True)
+    return out
+
+
 def ingest_bond_yields(tail=400):
     """中美国债收益率 2/5/10/30Y（东财聚合源，9400+ 行历史）。
     同时充当 yfinance 美债限流时的回退真值。"""
@@ -516,9 +714,92 @@ def ingest_valuation(tail=120):
     return out
 
 
+# 国际失业率（akshare，实测可达）：ak函数名 -> (sid, 中文名, 源名)。现值列日期升/降序不定，按日期归一。
+_AK_UNEMPLOYMENT_SOURCES = [
+    ("macro_australia_unemployment_rate", "AU_UNRATE", "澳大利亚失业率", "AK:unemployment_au"),
+    ("macro_canada_unemployment_rate", "CA_UNRATE", "加拿大失业率", "AK:unemployment_ca"),
+    ("macro_china_hk_unemployment_rate", "HK_UNRATE", "香港失业率", "AK:unemployment_hk"),
+]
+
+
+def _ingest_ak_unemployment(fn_name, sid, name, source):
+    """akshare 失业率接口（时间/前值/现值/发布日期）→ 按日期归一入库；现值 NaN 跳过。"""
+    df = getattr(ak, fn_name)()
+    conn = get_conn()
+    pts = []
+    for _, r in df.iterrows():
+        d = _month_to_date(r.get("时间"))
+        v = r.get("现值")
+        if d and v is not None and v == v:
+            pts.append((sid, d, float(v), name, "%"))
+    n = _upsert_series(conn, pts, source)
+    source_health.record(source, True)
+    return n
+
+
+def ingest_eurostat_unemployment():
+    """欧元区失业率（Eurostat une_rt_m：EA21 季调、占经济活动人口 %，官方源）。
+    value 为稀疏 dict（key=time 位置字符串），经 time 维度 index 反查日期；失败 fail-closed。"""
+    r = _http_get(EUROSTAT_UNE + "?geo=EA21&sex=T&age=TOTAL&unit=PC_ACT&s_adj=SA&format=json&lang=EN")
+    d = r.json()
+    ti = d["dimension"]["time"]["category"]["index"]
+    pos2date = {pos: ym for ym, pos in ti.items()}
+    pts = []
+    for k, v in (d.get("value") or {}).items():
+        pos = int(k)
+        ym = pos2date.get(pos)
+        if ym and v not in (None, "", " "):
+            pts.append(("EU_UNRATE", "%s-01" % ym, float(v), "欧元区失业率", "%"))
+    conn = get_conn()
+    n = _upsert_series(conn, pts, "EUROSTAT:une_rt_m")
+    source_health.record("EUROSTAT:une_rt_m", True)
+    return n
+
+
+def ingest_employment():
+    """就业采集（重源，随 ingest_macro_heavy 24h 节流）：中国 4 口径 + 澳/加/港。
+    中国 item 列取值带尾随空格、破折号不统一，strip + 归一化长破折号后匹配。"""
+    if ak is None:
+        return {"error": "akshare 未安装"}
+    item_map = {
+        "全国城镇调查失业率": ("CN_UNEMP", "中国城镇调查失业率"),
+        "全国城镇25-59岁劳动力失业率": ("CN_UNEMP_2559", "中国25-59岁失业率"),
+        "全国城镇本地户籍劳动力失业率": ("CN_UNEMP_LOCAL", "中国本地户籍失业率"),
+        "全国城镇外来户籍劳动力失业率": ("CN_UNEMP_NONLOCAL", "中国外来户籍失业率"),
+    }
+    df = ak.macro_china_urban_unemployment()
+    conn = get_conn()
+    try:
+        pts = []
+        for _, r in df.iterrows():
+            item = str(r.get("item") or "").strip().replace("—", "-")
+            sid, name = item_map.get(item, (None, None))
+            if not sid:
+                continue
+            d = _month_to_date(r.get("date"))
+            v = r.get("value")
+            if d and v is not None and v == v:
+                pts.append((sid, d, float(v), name, "%"))
+        n = _upsert_series(conn, pts, "AK:urban_unemployment")
+        source_health.record("AK:urban_unemployment", True)
+        for fn_name, sid, name, src in _AK_UNEMPLOYMENT_SOURCES:
+            try:
+                n += _ingest_ak_unemployment(fn_name, sid, name, src)
+            except Exception as e:
+                source_health.record(src, False, str(e))
+        return n
+    except Exception as e:
+        source_health.record("AK:urban_unemployment", False, str(e))
+        raise
+
+
 def ingest_metals(days=90):
     """贵金属：内盘沪金/沪银主力合约收盘（hf_AU 对新浪为空，必须走
-    futures_main_sina）+ 伦敦银现/伦敦金现 hf_ 快照。"""
+    futures_main_sina）+ 伦敦金现/伦敦银现 hf_XAU/hf_XAG 快照
+    + SPDR 黄金 ETF 持仓（投资需求高频代理）+ 上海金基准价（上金所权威定价）。
+
+    注意口径：新浪 hf_GC/hf_SI 是纽约（COMEX）期货，hf_XAU/hf_XAG 才是伦敦现货，
+    早前把前者当现货入库是错的，已改为后者并换用新序列 id（旧错数据不再展示）。"""
     if ak is None:
         return {"error": "akshare 未安装"}
     out = {}
@@ -543,9 +824,9 @@ def ingest_metals(days=90):
             out[symbol] = "error: %s" % e
             source_health.record("AK:futures_main_sina", False, str(e))
 
-    # 伦敦银/金现：新浪 hf_ 快照（"最新,,买,卖,高,低,时间,昨结算,..."）
+    # 伦敦金/银现：新浪 hf_ 快照（"最新,,买,卖,高,低,时间,昨结算,..."）
     try:
-        r = creq.get("https://hq.sinajs.cn/list=hf_SI,hf_GC",
+        r = creq.get("https://hq.sinajs.cn/list=hf_XAG,hf_XAU",
                      headers={"User-Agent": UA,
                               "Referer": "https://finance.sina.com.cn/"},
                      impersonate="chrome", timeout=HTTP_TIMEOUT)
@@ -560,14 +841,46 @@ def ingest_metals(days=90):
                 continue
             v = float(f[0])
             sid, name, unit = (
-                ("SI_SPOT_USD", "伦敦银现", "美元/盎司") if m.group(1) == "hf_SI"
-                else ("GC_SPOT_USD", "伦敦金现", "美元/盎司"))
+                ("XAG_SPOT_USD", "伦敦银现", "美元/盎司") if m.group(1) == "hf_XAG"
+                else ("XAU_SPOT_USD", "伦敦金现", "美元/盎司"))
             pts.append((sid, today, v, name, unit))
         out["spot"] = _upsert_series(conn, pts, "SINA:hf_spot")
         source_health.record("SINA:hf_spot", True)
     except Exception as e:
         out["spot_error"] = str(e)
         source_health.record("SINA:hf_spot", False, str(e))
+
+    # SPDR 黄金 ETF 持仓（jin10 全量日频，2004 年起；只入库近期）
+    try:
+        df = ak.fund_gold_etf_holding_js()
+        pts = []
+        for _, r in df.tail(120).iterrows():
+            d = r.get("日期")
+            d = d.isoformat() if hasattr(d, "isoformat") else str(d or "")
+            v = r.get("总库存")
+            if d and v is not None and v == v:
+                pts.append(("GLD_HOLDING_T", d, float(v), "SPDR黄金ETF持仓", "吨"))
+        out["gld"] = _upsert_series(conn, pts, "AK:fund_gold_etf_holding_js")
+        source_health.record("AK:fund_gold_etf_holding_js", True)
+    except Exception as e:
+        out["gld_error"] = str(e)
+        source_health.record("AK:fund_gold_etf_holding_js", False, str(e))
+
+    # 上海金基准价（上金所，2016 年起；取晚盘价为主定价口径）
+    try:
+        df = ak.spot_golden_benchmark_sge()
+        pts = []
+        for _, r in df.tail(120).iterrows():
+            d = r.get("交易时间")
+            d = d.isoformat() if hasattr(d, "isoformat") else str(d or "")
+            v = r.get("晚盘价")
+            if d and v is not None and v == v:
+                pts.append(("SGE_AU_BENCH", d, float(v), "上海金基准价", "元/克"))
+        out["sge"] = _upsert_series(conn, pts, "AK:spot_golden_benchmark_sge")
+        source_health.record("AK:spot_golden_benchmark_sge", True)
+    except Exception as e:
+        out["sge_error"] = str(e)
+        source_health.record("AK:spot_golden_benchmark_sge", False, str(e))
     return out
 
 
@@ -583,6 +896,126 @@ def ingest_macro_light():
         except Exception as e:
             out[key] = "error: %s" % e
     return out
+
+
+# OECD SDMX 季度实际 GDP（数量指数，不变价/季调），到 2026Q3，远超 FRED OECD-MEI 断供的 2023Q3。
+# 覆盖 OECD 成员国（含澳/印尼；中/印/巴非成员不在 QNA，分别用东方财富/FRED）。
+_OECD_QNA_URL = ("https://sdmx.oecd.org/public/rest/data/OECD.SDD.NAD,DSD_NAMAIN1@DF_QNA,1.1/"
+                 "Q.Y.{iso3}.S1.S1.B1GQ._Z._Z._Z.IX.D.N.T0102?format=csv&startPeriod=1970-Q1")
+_OECD_QNA_COUNTRIES = [
+    ("DEU", "DE_GDP_REAL"), ("GBR", "UK_GDP_REAL"), ("FRA", "FR_GDP_REAL"), ("KOR", "KR_GDP_REAL"),
+    ("CAN", "CA_GDP_REAL"), ("ITA", "IT_GDP_REAL"), ("ESP", "ES_GDP_REAL"), ("NLD", "NL_GDP_REAL"),
+    ("SWE", "SE_GDP_REAL"), ("AUS", "AU_GDP_REAL"), ("IDN", "ID_GDP_REAL"), ("MEX", "MX_GDP_REAL"),
+]
+# OECD 限流感知节流：补齐期（有缺失/落后国）每 30min 试一轮；维护期（已补齐，仅季度刷新）每天一轮。
+# 失败也记录尝试时间 → 限流后等待下一轮再试，不在本轮内无休止重试（OECD 短窗口限流约 5 请求）。
+OECD_BACKFILL_INTERVAL_S = 1800
+OECD_MAINT_INTERVAL_S = 86400
+
+
+def _oecd_quarter_end(s):
+    """'1991-Q1' → 季度末 date（对齐 cycle_calc 季度索引）。"""
+    import calendar
+    y, q = s.split("-Q")
+    mm = int(q) * 3
+    return datetime.date(int(y), mm, calendar.monthrange(int(y), mm)[1])
+
+
+def _oecd_quarter_idx(date_str):
+    """季度末日期 'YYYY-MM-DD' → 绝对季度序号（YYYY*4 + Q），用于判断是否落后当前季。"""
+    try:
+        y, m, _ = str(date_str).split("-")
+        return int(y) * 4 + (int(m) - 1) // 3 + 1
+    except Exception:
+        return 0
+
+
+def _current_quarter_idx():
+    g = time.gmtime()
+    return g.tm_year * 4 + (g.tm_mon - 1) // 3 + 1
+
+
+def _oecd_targets(conn):
+    """返回 (missing, stale)：missing=缺失（<40 点）国，stale=落后当前季超 1 季的国。
+
+    落后 1 季视为正常（最新季常未发布完），落后 ≥2 季才需刷新。二者分开：missing 走补齐
+    间隔（30min），stale 走维护间隔（24h）——数据源本身滞后的国（如 OECD 墨西哥停在较早
+    季度）不会因反复刷新前进，避免短间隔重复抓同一不更新数据。
+    """
+    cur = _current_quarter_idx()
+    missing, stale = [], []
+    for iso3, sid in _OECD_QNA_COUNTRIES:
+        row = conn.execute("SELECT COUNT(*), MAX(date) FROM macro_series WHERE series_id=?",
+                           (sid,)).fetchone()
+        n, last = row[0], row[1]
+        if n < 40:
+            missing.append(iso3)
+        elif last and _oecd_quarter_idx(last) < cur - 1:
+            stale.append(iso3)
+    return missing, stale
+
+
+def ingest_oecd_gdp():
+    """抓 OECD SDMX 季度实际 GDP 数量指数（不变价/季调，到当前）。
+
+    自带限流感知节流（source_health 'oecd_gdp'）：补齐期每 30min 一轮、维护期每天一轮；
+    失败也记录尝试时间 → 限流后等待下一轮再试。单次最多抓 3 国（缺失优先，其次落后国），
+    靠后台周期轮幂等补齐/刷新。单国 fetch 成功才清空重建（避免与 FRED/akshare 历史混源），
+    失败保留旧点兜底。CSV 未按时间排序，需自行排序去重。
+    """
+    import csv as _csv
+    import io as _io
+    import urllib.request
+    import urllib.error
+    conn = get_conn()
+    # 独立节流：读上次尝试时间（成功/失败都经 source_health.record 落库），按是否待补齐选间隔
+    row = conn.execute("SELECT updated_at FROM source_health WHERE source='oecd_gdp'").fetchone()
+    missing, stale = _oecd_targets(conn)
+    if row:
+        interval = OECD_BACKFILL_INTERVAL_S if missing else OECD_MAINT_INTERVAL_S
+        if time.time() - float(row["updated_at"]) < interval:
+            return (True, 0, "节流中")
+    hdr = {"User-Agent": UA}
+    sid_map = dict(_OECD_QNA_COUNTRIES)
+    targets = (missing + stale)[:3]  # 缺失优先，其次落后国；单次限 3 国分轮幂等
+    total = 0
+    errs = []
+    for iso3 in targets:
+        sid = sid_map[iso3]
+        try:
+            raw = ""
+            for attempt in range(3):
+                try:
+                    req = urllib.request.Request(_OECD_QNA_URL.format(iso3=iso3), headers=hdr)
+                    raw = urllib.request.urlopen(req, timeout=25).read().decode("utf-8", "replace")
+                    break
+                except urllib.error.HTTPError as e:
+                    if e.code == 429 and attempt < 2:
+                        time.sleep(30 * (attempt + 1)); continue  # OECD 限流退避
+                    raise
+            rows = list(_csv.DictReader(_io.StringIO(raw or "")))
+            pts = sorted({(_oecd_quarter_end(r["TIME_PERIOD"]), round(float(r["OBS_VALUE"]), 6))
+                          for r in rows if r.get("OBS_VALUE") and r.get("TIME_PERIOD")})
+            if len(pts) < 40:
+                errs.append(f"{iso3}点不足{len(pts)}"); continue
+            with conn:
+                conn.execute("DELETE FROM macro_series WHERE series_id = ?", (sid,))
+            _upsert_series(conn, [(sid, d, v, f"实际GDP {iso3}", "index") for d, v in pts],
+                           "oecd_sdmx")
+            total += len(pts)
+            time.sleep(5)  # 国间限流
+        except Exception as e:
+            errs.append(f"{iso3}:{str(e)[:28]}")
+    ok = total > 0 or not targets  # 已补齐（无目标）也算 ok，走维护间隔
+    try:
+        source_health.record("oecd_gdp", ok, "" if ok else "OECD QNA 不可达/限流")
+    except Exception:
+        pass
+    if not targets:
+        return (True, 0, "OECD 已补齐")
+    if total == 0:
+        return (False, 0, "OECD QNA 不可达" + ("" if not errs else f"({errs[0]})"))
+    return (True, total, "OECD 季度实际GDP指数入库" + ("" if not errs else f"；{len(errs)}国失败"))
 
 
 def ingest_macro_heavy(force=False):
@@ -605,7 +1038,9 @@ def ingest_macro_heavy(force=False):
     out = {}
     for key, fn in (("cn_macro", ingest_cn_macro), ("bond", ingest_bond_yields),
                     ("flows", ingest_fund_flows), ("valuation", ingest_valuation),
-                    ("metals", ingest_metals)):
+                    ("metals", ingest_metals), ("employment", ingest_employment),
+                    ("eurostat", ingest_eurostat_unemployment),
+                    ("cn_gdp", ingest_cn_gdp_eastmoney), ("ak_gdp", ingest_ak_gdp)):
         try:
             out[key] = fn()
         except Exception as e:
@@ -639,6 +1074,22 @@ def get_macro_series(series_id, days=90, limit=400):
     return {"series_id": series_id, "name": r0["name"], "unit": r0["unit"],
             "source": r0["source"],
             "points": [[r["date"], r["value"]] for r in rows]}
+
+
+def get_series_full(series_id, max_points=30000):
+    """单序列全量升序到最新（供周期推导/历史节点取数，不受 400 限制）。
+    取最近 max_points 点后反转；value 非 NULL。返回 {name, unit, points}。"""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT date, value, name, unit FROM macro_series WHERE series_id=? "
+        "AND value IS NOT NULL ORDER BY date DESC LIMIT ?",
+        (series_id, max_points)).fetchall()
+    if not rows:
+        return {"series_id": series_id, "points": [], "error": "无数据"}
+    rows.reverse()
+    return {"series_id": series_id, "name": rows[-1]["name"], "unit": rows[-1]["unit"],
+            "points": [[r["date"], r["value"]] for r in rows]}
+
 
 
 def get_real_rate(max_age_days=10):
@@ -697,27 +1148,129 @@ def get_macro_calendar(days=7, impact=None, limit=100):
 
 
 def get_macro_snapshot(series_points=6):
-    """宏观仪表盘（干净 dict）：各关键序列最新值+前值变化、实际利率、近 7 日事件。
+    """宏观仪表盘（干净 dict）：各关键序列最新值+前值变化、就业分组、实际利率、近 7 日事件。
     每序列限取 series_points 个点（最新在前），单条 SQL/序列，符合限返回约定。"""
     conn = get_conn()
-    series = {}
-    for sid, (name, unit, region) in SNAPSHOT_IDS.items():
+
+    def _entries(ids):
+        out = {}
+        for sid, (name, unit, region) in ids.items():
+            rows = conn.execute(
+                "SELECT date, value FROM macro_series WHERE series_id=? "
+                "ORDER BY date DESC LIMIT ?", (sid, series_points)).fetchall()
+            if not rows:
+                continue
+            latest, prev = rows[0], (rows[1] if len(rows) > 1 else None)
+            entry = {"name": name, "unit": unit, "region": region,
+                     "latest": latest["value"], "date": latest["date"]}
+            if prev is not None:
+                entry["prev"] = prev["value"]
+                if latest["value"] is not None and prev["value"] is not None:
+                    entry["delta"] = round(latest["value"] - prev["value"], 3)
+            out[sid] = entry
+        return out
+
+    return {"series": _entries(SNAPSHOT_IDS), "employment": _entries(EMPLOYMENT_IDS),
+            "real_rate": get_real_rate(),
+            "calendar_next": get_macro_calendar(days=7, limit=12),
+            "updated_at": timeutil.now_local()}
+
+
+def get_employment_snapshot(country="us", spark_points=40):
+    """就业面板数据（按国家）：最新值+前值变化+近 spark_points 个点（供迷你走势）。
+
+    country: 'us' | 'cn'。返回 [{"sid","name","unit","latest","date",
+    "prev","delta","spark"}]，spark 为升序数值列表（可能比 spark_points 短）。
+    """
+    region = str(country or "").strip().upper()
+    if region not in {reg for _, _, reg in EMPLOYMENT_IDS.values()}:
+        region = "US"
+    conn = get_conn()
+    out = []
+    for sid, (name, unit, reg) in EMPLOYMENT_IDS.items():
+        if reg != region:
+            continue
         rows = conn.execute(
             "SELECT date, value FROM macro_series WHERE series_id=? "
-            "ORDER BY date DESC LIMIT ?", (sid, series_points)).fetchall()
+            "ORDER BY date DESC LIMIT ?", (sid, spark_points)).fetchall()
         if not rows:
             continue
         latest, prev = rows[0], (rows[1] if len(rows) > 1 else None)
-        entry = {"name": name, "unit": unit, "region": region,
-                 "latest": latest["value"], "date": latest["date"]}
+        entry = {"sid": sid, "name": name, "unit": unit,
+                 "latest": latest["value"], "date": latest["date"],
+                 "spark": [r["value"] for r in reversed(rows)
+                           if r["value"] is not None]}
         if prev is not None:
             entry["prev"] = prev["value"]
             if latest["value"] is not None and prev["value"] is not None:
                 entry["delta"] = round(latest["value"] - prev["value"], 3)
-        series[sid] = entry
-    return {"series": series, "real_rate": get_real_rate(),
-            "calendar_next": get_macro_calendar(days=7, limit=12),
-            "updated_at": timeutil.now_local()}
+        out.append(entry)
+    return out
+
+
+def get_employment_divergence(country="us"):
+    """就业分歧解读（#6/#11，typed code 非 LLM）：持续申请(CCSA) vs 初请(ICSA) 最近方向分歧。
+
+    方向判断以持续申请(CCSA)为准：CCSA 上行 = 软化早期信号（强于初请短期改善），
+    即便初请改善也不得报「韧性尚存」。方向取最近两点环比（周频）。
+    返回 {divergence, icsa_direction, ccsa_direction, icsa_latest, ccsa_latest,
+          direction_note, data_insufficient, anchors}；数据不足 fail-closed（mixed + 标注）。
+    """
+    if str(country or "").strip().upper() not in ("US", ""):
+        return {"divergence": "mixed", "icsa_direction": None, "ccsa_direction": None,
+                "icsa_latest": None, "ccsa_latest": None,
+                "direction_note": "就业分歧仅适用于美国（ICSA/CCSA），其他地区不武断判断",
+                "data_insufficient": True, "anchors": "country=%s" % country}
+    conn = get_conn()
+
+    def _latest_two(sid):
+        rows = conn.execute(
+            "SELECT date, value FROM macro_series WHERE series_id=? "
+            "ORDER BY date DESC LIMIT 8", (sid,)).fetchall()
+        return [(r["date"], r["value"]) for r in rows if r["value"] is not None][:2]
+
+    icsa = _latest_two("US_ICSA")
+    ccsa = _latest_two("US_CCSA")
+    if len(icsa) < 2 or len(ccsa) < 2:
+        return {"divergence": "mixed", "icsa_direction": None, "ccsa_direction": None,
+                "icsa_latest": (icsa[0][1] if icsa else None),
+                "ccsa_latest": (ccsa[0][1] if ccsa else None),
+                "direction_note": "就业分歧数据不足（ICSA/CCSA 缺真值），不武断判断",
+                "data_insufficient": True,
+                "anchors": "ICSA 点数=%d CCSA 点数=%d" % (len(icsa), len(ccsa))}
+
+    def _direction(series):
+        v_new, v_old = series[0][1], series[1][1]
+        if v_new > v_old:
+            return "up"
+        if v_new < v_old:
+            return "down"
+        return "flat"
+
+    dcn = {"up": "上行", "down": "下行", "flat": "走平"}
+    icsa_dir = _direction(icsa)
+    ccsa_dir = _direction(ccsa)
+    if ccsa_dir == "up" and icsa_dir == "down":
+        div = "softening_early"       # 持续申请上行 + 初请下行 = 软化早期（CCSA 为准）
+    elif icsa_dir == "down" and ccsa_dir == "down":
+        div = "tightening"            # 双改善
+    else:
+        div = "mixed"                 # 信号不一 / 走平，不武断
+    # 方向文案以 CCSA 为准：CCSA 上行即软化，即便初请改善；绝不报「韧性尚存」
+    if ccsa_dir == "up":
+        note = "软化早期信号（持续申请上行），就业韧性转弱"
+    elif ccsa_dir == "down" and icsa_dir == "down":
+        note = "初请与持续申请双下行，就业需求稳健"
+    elif ccsa_dir == "down":
+        note = "持续申请下行但初请未同步，就业信号不一"
+    else:
+        note = "持续申请走平，就业信号不明朗"
+    anchors = ("ICSA %s：%s→%s；CCSA %s：%s→%s（环比，方向判断以 CCSA 为准）"
+               % (dcn[icsa_dir], icsa[1][1], icsa[0][1],
+                  dcn[ccsa_dir], ccsa[1][1], ccsa[0][1]))
+    return {"divergence": div, "icsa_direction": icsa_dir, "ccsa_direction": ccsa_dir,
+            "icsa_latest": icsa[0][1], "ccsa_latest": ccsa[0][1],
+            "direction_note": note, "data_insufficient": False, "anchors": anchors}
 
 
 # ---------- news_engine 用的华尔街见闻快讯 ----------
