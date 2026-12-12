@@ -94,7 +94,9 @@ def _init_schema(conn):
       opened_at TEXT NOT NULL,
       closed_at TEXT,
       close_price REAL,
-      realized_pnl REAL
+      realized_pnl REAL,
+      sl_price REAL,                       -- 逐笔止损价（buy: 现价≤SL 触发 / sell: 现价≥SL 触发）
+      tp_price REAL                        -- 逐笔止盈价（buy: 现价≥TP 触发 / sell: 现价≤TP 触发）
     );
     CREATE TABLE IF NOT EXISTS trades(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,6 +145,25 @@ def _init_schema(conn):
       created_at TEXT NOT NULL,
       fired_at TEXT
     );
+    CREATE TABLE IF NOT EXISTS experience_graphs(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_title TEXT NOT NULL,
+      graph_json TEXT NOT NULL,          -- 标准 JSON（微图：trigger_event/transmission_chain/core_lesson/is_hard_rule）
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_exp_graphs_created ON experience_graphs(created_at);
+    """)
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS mc_predictions(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      asset TEXT NOT NULL,              -- 标的代码（GC=F 等）
+      ts REAL NOT NULL,                 -- 预测时点（epoch 秒）
+      days INTEGER NOT NULL,            -- 推演天数
+      current_price REAL, p5 REAL, p50 REAL, p95 REAL, prob_up REAL,
+      actual_price REAL, actual_ts REAL, approx INTEGER DEFAULT 0,  -- 回填（approx=1 为最新价近似）
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_mc_pred_asset ON mc_predictions(asset, ts);
     """)
     # deadline（高压轨日期限制，可空）：历史库缺列时补齐（ALTER 仅在列不存在时生效）
     for table in ("accounts", "sim_runs"):
@@ -159,6 +180,12 @@ def _init_schema(conn):
         conn.execute("ALTER TABLE wake_tasks ADD COLUMN timeout_sec INTEGER DEFAULT 0")
     if wcols and "timeout_action" not in wcols:
         conn.execute("ALTER TABLE wake_tasks ADD COLUMN timeout_action TEXT DEFAULT 'silent'")
+    # T51 逐笔风控：缺 sl_price/tp_price 列时补齐
+    pcols = {r[1] for r in conn.execute("PRAGMA table_info(positions)")}
+    if pcols and "sl_price" not in pcols:
+        conn.execute("ALTER TABLE positions ADD COLUMN sl_price REAL")
+    if pcols and "tp_price" not in pcols:
+        conn.execute("ALTER TABLE positions ADD COLUMN tp_price REAL")
 
 
 def _now():
@@ -172,6 +199,194 @@ def log_event(account_id, kind, detail):
         conn.execute("INSERT INTO events(account_id, ts, kind, detail) VALUES(?,?,?,?)",
                      (account_id, _now(), kind, json.dumps(detail, ensure_ascii=False, default=str)))
         conn.commit()
+    finally:
+        conn.close()
+
+
+def _validate_graph(graph):
+    """校验微图 JSON 结构（typed code，fail-closed）。合法返回 None，非法返回原因字符串。"""
+    if not isinstance(graph, dict):
+        return "graph 必须为 JSON 对象"
+    if not (graph.get("trigger_event") and isinstance(graph.get("trigger_event"), str)):
+        return "缺少非空 trigger_event"
+    chain = graph.get("transmission_chain")
+    if not isinstance(chain, list) or not chain:
+        return "transmission_chain 必须为非空列表"
+    for i, item in enumerate(chain):
+        if not isinstance(item, dict):
+            return "transmission_chain[%d] 必须为对象" % i
+        if not (item.get("node") and item.get("relation") and item.get("target")):
+            return "transmission_chain[%d] 需含 node/relation/target" % i
+    if not (graph.get("core_lesson") and isinstance(graph.get("core_lesson"), str)):
+        return "缺少非空 core_lesson"
+    return None
+
+
+def save_experience_graph(event_title, graph_json):
+    """保存经验微图（模拟盘复盘）。graph_json 可为 dict 或 JSON 字符串。
+
+    校验失败（非法 JSON / 缺字段）→ blocked invalid_graph:<原因>，不写入、不静默。
+    成功 → {"status":"ok","id":...}。仅 ReflectionAgent / 每日复盘 / 决策链调用。
+    """
+    if not (event_title and isinstance(event_title, str) and event_title.strip()):
+        return {"status": "blocked", "reason": "invalid_graph:缺少 event_title"}
+    if isinstance(graph_json, str):
+        try:
+            graph = json.loads(graph_json)
+        except Exception as e:
+            return {"status": "blocked", "reason": "invalid_graph:graph_json 非法 JSON: %s" % e}
+    elif isinstance(graph_json, dict):
+        graph = graph_json
+    else:
+        return {"status": "blocked", "reason": "invalid_graph:graph_json 必须为对象或 JSON 字符串"}
+    err = _validate_graph(graph)
+    if err:
+        return {"status": "blocked", "reason": "invalid_graph:%s" % err}
+    conn = _conn()
+    try:
+        cur = conn.execute("INSERT INTO experience_graphs(event_title, graph_json, created_at) VALUES(?,?,?)",
+                           (event_title, json.dumps(graph, ensure_ascii=False), _now()))
+        conn.commit()
+        return {"status": "ok", "id": cur.lastrowid}
+    finally:
+        conn.close()
+
+
+def get_relevant_graphs(keyword, limit=10):
+    """按关键词检索经验微图（大小写不敏感，event_title / graph_json LIKE）。
+
+    空关键词 → blocked；无命中 → {"status":"ok","graphs":[]}（不编造图谱）。
+    按 created_at 倒序返回 [{id,event_title,graph_json,created_at}]。
+    """
+    if not (keyword and isinstance(keyword, str) and keyword.strip()):
+        return {"status": "blocked", "reason": "invalid_keyword"}
+    try:
+        limit = int(limit or 10)
+    except Exception:
+        limit = 10
+    if limit < 1:
+        limit = 10
+    like = "%" + keyword.strip() + "%"
+    conn = _conn()
+    try:
+        rows = conn.execute(
+            "SELECT id,event_title,graph_json,created_at FROM experience_graphs "
+            "WHERE event_title LIKE ? OR graph_json LIKE ? COLLATE NOCASE "
+            "ORDER BY created_at DESC, id DESC LIMIT ?",
+            (like, like, limit)).fetchall()
+        graphs = [{"id": r["id"], "event_title": r["event_title"],
+                   "graph_json": r["graph_json"], "created_at": r["created_at"]} for r in rows]
+        return {"status": "ok", "graphs": graphs}
+    finally:
+        conn.close()
+
+
+def list_experience_graphs(limit=50):
+    """最近经验图谱（只读，无关键词过滤）：供 /trade-journal 页面与每日复盘日期判断。"""
+    try:
+        limit = int(limit or 50)
+    except Exception:
+        limit = 50
+    if limit < 1:
+        limit = 50
+    conn = _conn()
+    try:
+        rows = conn.execute("SELECT id,event_title,graph_json,created_at FROM experience_graphs "
+                            "ORDER BY created_at DESC, id DESC LIMIT ?", (limit,)).fetchall()
+        return {"status": "ok", "graphs": [{"id": r["id"], "event_title": r["event_title"],
+                                            "graph_json": r["graph_json"],
+                                            "created_at": r["created_at"]} for r in rows]}
+    finally:
+        conn.close()
+
+
+# ---------------- MC 预测存档 / 事后校准（T32） ----------------
+def save_mc_prediction(asset, days, result, ts=None):
+    """MC 推演存档（每次 ok 落库，供事后回填 actual_price 与校准对比）。
+
+    result 需含 current_price/p5/p50/p95/probability_up（缺项 fail-closed 不写）。
+    """
+    if not (asset and isinstance(asset, str) and asset.strip()):
+        return {"status": "blocked", "reason": "missing_asset"}
+    try:
+        days = int(days)
+    except Exception:
+        return {"status": "blocked", "reason": "invalid_days"}
+    r = result or {}
+    vals = {"price": r.get("current_price"), "p5": r.get("p5"),
+            "p50": r.get("p50"), "p95": r.get("p95"),
+            "prob_up": r.get("probability_up")}
+    if any(v is None for v in vals.values()):
+        return {"status": "blocked", "reason": "incomplete_prediction"}
+    conn = _conn()
+    try:
+        cur = conn.execute(
+            "INSERT INTO mc_predictions(asset,ts,days,current_price,p5,p50,p95,prob_up,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (asset.strip(), float(ts or time.time()), days,
+             float(vals["price"]), float(vals["p5"]), float(vals["p50"]),
+             float(vals["p95"]), float(vals["prob_up"]), _now()))
+        conn.commit()
+        return {"status": "ok", "id": cur.lastrowid}
+    finally:
+        conn.close()
+
+
+def backfill_mc_predictions(limit=50):
+    """回填已到期的 MC 预测（elapsed>=days）：用该标的最新价作 actual_price（approx=1）。
+
+    未到期跳过；取不到价跳过（fail-open，不估算）。返回 {filled, candidates}。
+    """
+    try:
+        limit = int(limit)
+    except Exception:
+        limit = 50
+    conn = _conn()
+    try:
+        rows = conn.execute("SELECT id, asset, ts, days FROM mc_predictions "
+                            "WHERE actual_price IS NULL AND approx=0 ORDER BY ts DESC LIMIT ?",
+                            (max(1, limit),)).fetchall()
+    finally:
+        conn.close()
+    filled = 0
+    if not rows:
+        return {"status": "ok", "filled": 0, "candidates": 0}
+    conn = _conn()
+    try:
+        for r in rows:
+            elapsed = time.time() - float(r["ts"])
+            if elapsed < float(r["days"]) * 86400:
+                continue
+            q = get_realtime_price(r["asset"])
+            price = q[0] if q else None
+            if not price or price <= 0:
+                continue
+            conn.execute("UPDATE mc_predictions SET actual_price=?, actual_ts=?, approx=1 "
+                          "WHERE id=?", (float(price), time.time(), r["id"]))
+            conn.commit()
+            filled += 1
+    finally:
+        conn.close()
+    return {"status": "ok", "filled": filled, "candidates": len(rows)}
+
+
+def list_mc_predictions(limit=50):
+    """最近 MC 预测存档（只读），含已回填的 actual_price；供校准对比与 /trade-journal。"""
+    try:
+        limit = int(limit)
+    except Exception:
+        limit = 50
+    conn = _conn()
+    try:
+        rows = conn.execute("SELECT id,asset,ts,days,current_price,p5,p50,p95,prob_up,"  
+                            "actual_price,actual_ts,approx,created_at FROM mc_predictions "
+                            "ORDER BY ts DESC, id DESC LIMIT ?", (limit,)).fetchall()
+        return {"status": "ok", "predictions": [
+            {"id": r["id"], "asset": r["asset"], "ts": r["ts"], "days": r["days"],
+             "current_price": r["current_price"], "p5": r["p5"], "p50": r["p50"],
+             "p95": r["p95"], "prob_up": r["prob_up"], "actual_price": r["actual_price"],
+             "actual_ts": r["actual_ts"], "approx": bool(r["approx"]),
+             "created_at": r["created_at"]} for r in rows]}
     finally:
         conn.close()
 
@@ -233,7 +448,22 @@ def get_realtime_price(symbol):
         if hit.get("found"):
             p = (hit.get("asset") or {}).get("price_or_nav")
             if p:
-                return (float(p), hit.get("type") or "equity")
+                p = float(p)
+                src = hit.get("type") or "equity"
+                # T39② 多源一致性：场内股票/ETF 本地库价 vs 新浪实时价偏差 >1% 告警并标记源
+                # （场外基金净值 vs 实时估值天然偏离，跳过；新浪价走 T37 60s TTL 缓存不打网络）
+                if src in ("stock", "etf"):
+                    try:
+                        q = ta._sina_cn_quote(s)
+                        if q and q[0]:
+                            _dpct = abs(float(q[0]) - p) / p * 100
+                            if _dpct > 1.0:
+                                log.warning("价格分歧 %s: 本地库 %.3f vs 新浪 %.3f (+%.2f%%)",
+                                            s, p, float(q[0]), _dpct)
+                                src = "%s_diverged" % src
+                    except Exception:
+                        pass
+                return (p, src)
         q = ta._sina_cn_quote(s)
         if q:
             src = "sina_cn_cache_stale" if q[3] else "sina_cn_fallback"
@@ -249,6 +479,23 @@ def get_realtime_price(symbol):
     except Exception as e:
         log.warning("取价失败 %s: %s", s, e)
         return None, f"price_error:{e}"
+
+
+def get_realtime_prices(symbols, limit=100):
+    """批量取实时价（多标的入口，T39③）。
+
+    逐个复用 get_realtime_price（单标的 TTL 缓存 + 本地库优先，命中不打网络），
+    返回 [{symbol, price, source, ok}]；取不到价的 ok=False、price=None（不伪造）。
+    """
+    out = []
+    for s in list(symbols or [])[:max(1, int(limit or 100))]:
+        try:
+            price, source = get_realtime_price(s)
+        except Exception as e:
+            price, source = None, "price_error:%s" % type(e).__name__
+        out.append({"symbol": str(s), "price": price, "source": source,
+                    "ok": bool(price and price > 0)})
+    return out
 
 
 # ---------------- 账户 / 局 ----------------
@@ -381,7 +628,64 @@ def win_rate(account_id=None):
 
 
 # ---------------- 开仓 ----------------
-def open_position(account_id, symbol, side, qty, leverage=None):
+def _atr_price(symbol, price=None, period=14):
+    """ATR(14) 近似：close × 14 日日波动 σ（无 intraday OHLC，以 1σ 日波动近似真实波幅）。
+
+    样本不足/波动率不可达 → None（不阻塞开仓，该笔无逐笔 SL/TP）。
+    """
+    try:
+        import tools_api as _t
+        v = json.loads(_t.quant_asset_volatility(str(symbol), window=int(period)))
+    except Exception:
+        v = {}
+    if not isinstance(v, dict) or v.get("status") != "ok":
+        return None
+    vol = v.get("volatility")
+    if not isinstance(vol, (int, float)) or vol <= 0:
+        return None
+    px = price if isinstance(price, (int, float)) and price > 0 else None
+    if px is None:
+        px, _s = get_realtime_price(symbol)
+    if not px or px <= 0:
+        return None
+    return px * vol
+
+
+def compute_position_sizing(prob_up, vol, entry, sl, equity, multiplier=1.0,
+                            risk_budget=0.02, kelly_cap=0.25, base_vol=0.015):
+    """T52 概率加权仓位（凯利 + 波动缩放 + 风险预算），纯函数 typed code，fail-closed。
+
+    prob_up/vol/entry/equity 任一缺失或非法 → blocked（不伪造 qty）。
+    凯利 f=2·prob_up−1 clamp [0,kelly_cap]（四分之一凯利上限）；波动高于基线 base_vol → 减仓；
+    单笔风险 ≤ risk_budget×equity（以 |entry−sl|×qty×multiplier 计，sl 缺失时仅凯利）。
+    """
+    try:
+        p = float(prob_up); v = float(vol); e = float(entry); eq = float(equity)
+        m = float(multiplier or 1.0)
+        rb = float(risk_budget or 0.02); cap = float(kelly_cap or 0.25); bv = float(base_vol or 0.015)
+    except (TypeError, ValueError):
+        return {"status": "blocked", "reason": "invalid_input"}
+    if p <= 0 or p >= 1 or v <= 0 or e <= 0 or eq <= 0 or m <= 0:
+        return {"status": "blocked", "reason": "invalid_input"}
+    kelly = max(0.0, min(2.0 * p - 1.0, cap))
+    vol_scale = min(1.0, bv / v)
+    frac = kelly * vol_scale
+    if frac <= 0:
+        return {"status": "ok", "qty": 0.0, "kelly_frac": 0.0, "vol_scale": 0.0,
+                "note": "prob_up 中性，仓位 0"}
+    qty = frac * eq / (e * m)
+    try:
+        s = float(sl)
+        risk_sl = abs(e - s)
+    except (TypeError, ValueError):
+        risk_sl = None
+    if risk_sl and risk_sl > 0:
+        qty = min(qty, rb * eq / (risk_sl * m))
+    return {"status": "ok", "qty": round(qty, 6), "kelly_frac": round(kelly, 4),
+            "vol_scale": round(vol_scale, 4), "note": "凯利+波动缩放+风险预算"}
+
+
+def open_position(account_id, symbol, side, qty, leverage=None, sl_price=None, tp_price=None):
     """开仓。返回 MCP 风格信封：ok / blocked(reason)。typed code 校验+核算。"""
     acc = get_account(account_id)
     if not acc:
@@ -426,12 +730,53 @@ def open_position(account_id, symbol, side, qty, leverage=None):
         return {"status": "blocked", "reason": "no_quote", "detail": {"symbol": symbol, "price_source": src}}
     # T16 防脏 entry_price：价格来自旧缓存（新浪失败回退且缓存过旧）→ 拒绝以陈旧价开仓。
     # 不做 entry vs 现价偏离阈值（会误杀合法大幅波动单）；诚实守卫是拒绝陈旧缓存价。
-    if src == "sina_cn_cache_stale":
+    # 覆盖所有市场（cn/us/hk）：src 形如 sina_<mkt>_cache_stale，统一拒绝陈旧缓存价。
+    if src and src.endswith("_cache_stale"):
         log_event(account_id, "reject", {"action": "open", "symbol": symbol, "asset_class": asset_class,
                                          "reason": "stale_price", "price_source": src})
         return {"status": "blocked", "reason": "stale_price",
                 "detail": {"symbol": symbol, "price_source": src,
                            "note": "价格来自旧缓存，拒绝以陈旧价开仓（防脏 entry_price）"}}
+    # T51 逐笔 SL/TP：显式优先（决策信号带 sl_price/tp_price），未显式给的边按 ATR(14) 默认补全
+    # （SL=入场±2×ATR、TP=入场±3×ATR，buy 减/加、sell 加/减）。显式传参需与 side 方向一致，
+    # 非法 → blocked（fail-closed）。两都未给且 ATR 不可达 → sl/tp=None（该笔无逐笔风控，仅账户级强平）。
+    sl = tp = None
+    if sl_price is not None or tp_price is not None:
+        try:
+            sl = float(sl_price) if sl_price is not None else None
+            tp = float(tp_price) if tp_price is not None else None
+        except (TypeError, ValueError):
+            return {"status": "blocked", "reason": "invalid_sl_tp",
+                    "detail": {"note": "sl_price/tp_price 非法", "sl_price": sl_price, "tp_price": tp_price}}
+        if side == "buy":
+            if sl is not None and not (0 < sl < price):
+                return {"status": "blocked", "reason": "invalid_sl_tp", "detail": {"sl": sl, "price": price}}
+            if tp is not None and not (tp > price):
+                return {"status": "blocked", "reason": "invalid_sl_tp", "detail": {"tp": tp, "price": price}}
+        else:  # sell
+            if sl is not None and not (sl > price):
+                return {"status": "blocked", "reason": "invalid_sl_tp", "detail": {"sl": sl, "price": price}}
+            if tp is not None and not (0 < tp < price):
+                return {"status": "blocked", "reason": "invalid_sl_tp", "detail": {"tp": tp, "price": price}}
+    _explicit = sl_price is not None or tp_price is not None
+    if sl is None or tp is None:
+        atr = _atr_price(symbol, price)
+        if atr and atr > 0:
+            if side == "buy":
+                if sl is None: sl = price - 2 * atr
+                if tp is None: tp = price + 3 * atr
+            else:
+                if sl is None: sl = price + 2 * atr
+                if tp is None: tp = price - 3 * atr
+        elif not _explicit:
+            # T61：既未显式设 SL/TP 又 ATR 不可达（限流）→ 该笔无任何逐笔风控，
+            # 违背「每笔必设 SL」硬规则 → fail-closed 拒开仓（显式给了 SL/TP 则照常，已有风控）。
+            log_event(account_id, "reject", {"action": "open", "symbol": symbol, "side": side,
+                                             "qty": qty, "reason": "no_atr",
+                                             "note": "ATR 不可达且未显式设 SL/TP，该笔无逐笔风控"})
+            return {"status": "blocked", "reason": "no_atr",
+                    "detail": {"symbol": symbol, "side": side, "qty": qty,
+                               "note": "ATR 不可达且未显式设 SL/TP，该笔无逐笔风控，拒绝开仓（fail-closed）"}}
     notional = price * qty * multiplier
     # T20：名义规模上限（防异常大名义/脏价污染账户概览；正常局 ≤ 100k×30 杠杆 = 3M）
     if notional > NOTIONAL_CAP:
@@ -461,15 +806,16 @@ def open_position(account_id, symbol, side, qty, leverage=None):
             new_qty = ex["qty"] + qty
             new_cost = ex["margin"] + margin
             new_entry = (ex["entry_price"] * ex["qty"] + price * qty) / new_qty
-            conn.execute("UPDATE positions SET qty=?, entry_price=?, margin=?, leverage=? WHERE id=?",
-                         (new_qty, new_entry, new_cost, lev, ex["id"]))
+            conn.execute("UPDATE positions SET qty=?, entry_price=?, margin=?, leverage=?, sl_price=?, tp_price=? WHERE id=?",
+                         (new_qty, new_entry, new_cost, lev,
+                          ex["sl_price"] if sl is None else sl, ex["tp_price"] if tp is None else tp, ex["id"]))
             pos_id = ex["id"]
             opened_ts = ex["opened_at"]
         else:
             cur = conn.execute(
                 "INSERT INTO positions(account_id, symbol, asset_class, side, qty, entry_price, leverage,"
-                " multiplier, margin, status, opened_at) VALUES(?,?,?,?,?,?,?,?,?, 'open', ?)",
-                (account_id, symbol.upper(), asset_class, side, qty, price, lev, multiplier, margin, ts))
+                " multiplier, margin, status, opened_at, sl_price, tp_price) VALUES(?,?,?,?,?,?,?,?,?, 'open', ?, ?, ?)",
+                (account_id, symbol.upper(), asset_class, side, qty, price, lev, multiplier, margin, ts, sl, tp))
             pos_id = cur.lastrowid
             opened_ts = ts
         # 占用保证金从现金扣除（unlimited 也扣，可为负=透支）
@@ -492,7 +838,9 @@ def open_position(account_id, symbol, side, qty, leverage=None):
     return {"status": "ok", "action": "open", "position_id": pos_id, "symbol": symbol.upper(),
             "side": side, "qty": qty, "price": price, "price_source": src,
             "asset_class": asset_class, "multiplier": multiplier, "leverage": lev,
-            "notional": round(notional, 2), "margin": round(margin, 2), "risk": risk}
+            "notional": round(notional, 2), "margin": round(margin, 2),
+            "sl_price": (round(sl, 4) if sl else None), "tp_price": (round(tp, 4) if tp else None),
+            "risk": risk}
 
 
 # ---------------- 平仓 ----------------
@@ -558,7 +906,7 @@ def _close_one(account_id, pos, sell_qty=None):
                                          "symbol": pos["symbol"], "reason": "no_quote", "price_source": src})
         return {"status": "blocked", "reason": "no_quote", "position_id": pos["id"], "symbol": pos["symbol"]}
     # T16 防脏统计：拒绝以陈旧缓存价平仓（与开仓同守卫，避免脏价污染 realized_pnl/win_rate）。
-    if src == "sina_cn_cache_stale":
+    if src and src.endswith("_cache_stale"):
         log_event(account_id, "reject", {"action": "close", "position_id": pos["id"],
                                          "symbol": pos["symbol"], "reason": "stale_price", "price_source": src})
         return {"status": "blocked", "reason": "stale_price", "position_id": pos["id"], "symbol": pos["symbol"],
@@ -673,14 +1021,86 @@ def position_trades(account_id, position_id):
 
 
 # ---------------- 局判断（强平/达标）----------------
+# T51 重入保护：_check_position_stops 内 close_position → check_round → 本函数，防死循环
+_STOP_CHECKING = False
+
+
+def _check_position_stops(account_id):
+    """T51 逐笔 SL/TP 检查 + T53 移动止损/保本（复用 close_position）。
+
+    触发（buy: 价≤SL 或 ≥TP；sell: 价≥SL 或 ≤TP）即平仓；T53 仅 buy 侧抬 SL（保本 + 0.5×ATR trailing）。
+    无价跳过（不据缺失数据强平，与 check_round price_ok 同理）；重入被 _STOP_CHECKING 拦截。
+    """
+    global _STOP_CHECKING
+    if _STOP_CHECKING:
+        return {"checked": False, "reason": "reentrant"}
+    _STOP_CHECKING = True
+    try:
+        conn = _conn()
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM positions WHERE account_id=? AND status='open' "
+            "AND (sl_price IS NOT NULL OR tp_price IS NOT NULL)", (account_id,)).fetchall()]
+        conn.close()
+        triggered, moved = [], []
+        for pos in rows:
+            price, src = get_realtime_price(pos["symbol"])
+            if price is None:
+                continue
+            atr = _atr_price(pos["symbol"], price)
+            cur_sl, cur_tp = pos.get("sl_price"), pos.get("tp_price")
+            # T53 移动止损/保本（buy）：盈利≥max(5%入场, 1×ATR) 抬 SL 至保本；盈利≥1×ATR 按 0.5×ATR trailing
+            if pos["side"] == "buy" and atr and atr > 0:
+                entry = pos["entry_price"]
+                new_sl = cur_sl
+                if price - entry >= max(0.05 * entry, atr) and (new_sl is None or new_sl < entry):
+                    new_sl = entry  # 保本
+                if price - entry >= atr and (new_sl is None or new_sl < price - 0.5 * atr):
+                    new_sl = price - 0.5 * atr
+                if new_sl is not None and abs(new_sl - (cur_sl or 0)) > 1e-9:
+                    c2 = _conn()
+                    try:
+                        c2.execute("UPDATE positions SET sl_price=? WHERE id=?", (new_sl, pos["id"]))
+                        c2.commit()
+                        moved.append({"position_id": pos["id"], "symbol": pos["symbol"],
+                                      "sl_price": round(new_sl, 4)})
+                    finally:
+                        c2.close()
+                    cur_sl = new_sl
+            # 触发判定（用移动后的 cur_sl）
+            hit = None
+            if pos["side"] == "buy":
+                if cur_sl is not None and price <= cur_sl:
+                    hit = "stop_loss"
+                elif cur_tp is not None and price >= cur_tp:
+                    hit = "take_profit"
+            else:
+                if cur_sl is not None and price >= cur_sl:
+                    hit = "stop_loss"
+                elif cur_tp is not None and price <= cur_tp:
+                    hit = "take_profit"
+            if hit:
+                res = close_position(account_id, position_id=pos["id"])
+                triggered.append({"position_id": pos["id"], "symbol": pos["symbol"], "side": pos["side"],
+                                  "hit": hit, "price": price, "sl_price": cur_sl, "tp_price": cur_tp,
+                                  "result": res.get("status")})
+                log_event(account_id, "risk", {"action": "position_stop", "position_id": pos["id"],
+                                               "symbol": pos["symbol"], "side": pos["side"], "hit": hit,
+                                               "price": price, "sl_price": cur_sl, "tp_price": cur_tp})
+        return {"checked": True, "triggered": triggered, "moved": moved}
+    finally:
+        _STOP_CHECKING = False
+
+
 def check_round(account_id):
     """高压模式：净值 ≤0.8×初始 → 强平+结束(stop_loss)；净值 ≥盈利目标 → 结束(target_reached)。
 
     unlimited 不做止损强平。price_ok=False（有持仓取不到价）→ 跳过判断（不据缺失数据强平）。
+    入口先做 T51 逐笔 SL/TP（触发即平仓），再账户级强平。
     """
     acc = get_account(account_id)
     if not acc or acc["status"] != "open":
         return {"checked": False, "reason": "no_open_account"}
+    stops = _check_position_stops(account_id)
     eq = compute_equity(account_id)
     if eq is None:
         return {"checked": False, "reason": "account_not_found"}
@@ -708,7 +1128,7 @@ def check_round(account_id):
             force_close_all(account_id, f"take_profit: profit {round(equity - initial, 2)} >= target {target}")
             end_round(account_id, "target_reached", f"profit {round(equity - initial, 2)} >= target {target}")
             return {"checked": True, "triggered": "target_reached", "equity": equity, "target": target}
-    return {"checked": True, "triggered": None, "equity": equity}
+    return {"checked": True, "triggered": None, "equity": equity, "stops": stops}
 
 
 def end_round(account_id, result, reason):

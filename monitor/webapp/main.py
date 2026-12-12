@@ -125,6 +125,12 @@ def _gold_minute_loop():
 @asynccontextmanager
 async def lifespan(_app):
     global _bg_thread
+    # AGPL v3 授权声明：每次服务启动输出一次（命令行/MCP 亦同，见 license_notice）
+    try:
+        from license_notice import print_license_notice
+        print_license_notice()
+    except Exception:
+        pass
     if os.environ.get("UNIVERSE_BG", "1") != "0":
         _stop.clear()
         _bg_thread = threading.Thread(target=_background_refresh_loop,
@@ -172,6 +178,28 @@ async def lifespan(_app):
             threading.Thread(target=_comm_warmup, name="comm-warmup", daemon=True).start()
         except Exception as e:
             logging.getLogger("universe").error("商品预热线程启动失败: %s", e)
+        # 每日复盘检查（fail-open，不阻塞启动）：距上次经验图谱 > 23h 则异步触发一次 ReflectionAgent
+        try:
+            def _daily_reflect_check():
+                try:
+                    import trade_engine as te
+                    import agent_tree
+                    latest = (te.list_experience_graphs(limit=1).get("graphs") or [])
+                    need = True
+                    if latest:
+                        try:
+                            dt = datetime.strptime(latest[0]["created_at"], "%Y-%m-%d %H:%M:%S")
+                            need = (datetime.now() - dt).total_seconds() > 23 * 3600
+                        except Exception:
+                            need = True
+                    if need:
+                        res = agent_tree.run_daily_reflection()
+                        logging.getLogger("universe").info("每日复盘完成: %s", (res or {}).get("save"))
+                except Exception as e:
+                    logging.getLogger("universe").warning("每日复盘检查失败（fail-open）: %s", e)
+            threading.Thread(target=_daily_reflect_check, name="daily-reflect", daemon=True).start()
+        except Exception as e:
+            logging.getLogger("universe").error("每日复盘线程启动失败: %s", e)
         # 宏观/地缘预热：预取慢源（全球指数/汇率/商品/地缘风险）填充 deps 缓存，
         # 页面首访/主块轮询直接命中，不在访问时才现拉网络。
         try:
@@ -1562,6 +1590,45 @@ def _sim_block_msg(r):
     return reason
 
 
+def _trade_journal_ctx():
+    """AI 交易日记页上下文：最近经验图谱 + ECharts Graph 数据（节点/边）+ 列表。"""
+    import json as _json
+    import trade_engine as te
+    res = te.list_experience_graphs(limit=50)
+    graphs = res.get("graphs") or []
+    nodes_map, links, seen = {}, [], set()
+    hard_flags = []
+    for g in graphs:
+        try:
+            d = _json.loads(g.get("graph_json") or "{}")
+        except Exception:
+            continue
+        trig = d.get("trigger_event") or g.get("event_title") or "图谱"
+        chain = d.get("transmission_chain") or []
+        nodes_map.setdefault(trig, {"name": trig, "category": 0, "symbolSize": 22})
+        for c in chain:
+            n, r, t = c.get("node"), c.get("relation"), c.get("target")
+            if not (n and t):
+                continue
+            nodes_map.setdefault(n, {"name": n, "category": 1, "symbolSize": 16})
+            nodes_map.setdefault(t, {"name": t, "category": 2, "symbolSize": 16})
+            key = (n, t, r)
+            if key not in seen:
+                seen.add(key)
+                links.append({"source": n, "target": t, "value": r})
+        hard_flags.append({
+            "id": g["id"], "title": g["event_title"], "created_at": g["created_at"],
+            "trigger": trig, "lesson": d.get("core_lesson") or "",
+            "is_hard_rule": bool(d.get("is_hard_rule")),
+            "chain": ["%s（%s）%s" % (c.get("node"), c.get("relation"), c.get("target"))
+                      for c in chain if c.get("node") and c.get("target")],
+        })
+    graph_spec = {"height": None, "nodes": list(nodes_map.values()),
+                  "links": links, "categories": 3}
+    return {"graphs": hard_flags, "graph_count": len(hard_flags),
+            "graph_spec": _json.dumps(graph_spec, ensure_ascii=False)}
+
+
 @app.get("/sim-trade", response_class=HTMLResponse)
 def sim_trade_page(request: Request, tab: str = Query("high_pressure")):
     """双轨制模拟交易推演页（tab 切换：无限资金轨 / 高压生存轨）。模拟盘，不构成投资建议。"""
@@ -1573,6 +1640,19 @@ def sim_trade_page(request: Request, tab: str = Query("high_pressure")):
 def sim_trade_live(request: Request, tab: str = Query("high_pressure")):
     """当前 tab 的实况面板（htmx 轮询 / tab 切换共用）。"""
     return _render(request, "partials/sim_trade_live.html", **_sim_trade_ctx(tab))
+
+
+@app.get("/trade-journal", response_class=HTMLResponse)
+def trade_journal_page(request: Request):
+    """AI 交易日记页：经验微图可视化（ECharts Graph）+ 最近复盘列表。模拟盘复盘，不构成投资建议。"""
+    return _render(request, "pages/trade_journal.html", title="AI 交易日记",
+                   active="trade-journal", **_trade_journal_ctx())
+
+
+@app.get("/partials/trade-journal-graph", response_class=HTMLResponse)
+def trade_journal_graph(request: Request):
+    """AI 交易日记图表面板（htmx 轮询）。"""
+    return _render(request, "partials/trade_journal_graph.html", **_trade_journal_ctx())
 
 
 @app.post("/api/sim-trade/step", response_class=HTMLResponse)

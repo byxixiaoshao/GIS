@@ -17,6 +17,7 @@ import sqlite3
 import akshare as ak
 import apiconfig
 from curl_cffi import requests as creq
+import net
 
 import timeutil
 import fund_engine as fe
@@ -426,6 +427,15 @@ _TENCENT_KLINE = {
 }
 
 
+def _sh_record(source, ok, reason=""):
+    """登记一次抓取结果到 source_health（尽力而为，绝不抛异常）。"""
+    try:
+        import source_health
+        source_health.record(source, ok, reason)
+    except Exception:
+        pass
+
+
 def _tencent_symbol(symbol):
     """把 stock_latest 的 symbol 映射到腾讯日K代码；不可达返回 None。"""
     if symbol in _TENCENT_KLINE:
@@ -446,7 +456,11 @@ def fetch_daily_global(symbol):
     url = str(apiconfig.get("tencent", "hk_kline_url",
             "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=%s,day,,,%d,qfq")) % (tc, 80)
     try:
-        r = creq.get(url, headers=se.HEADERS, impersonate="chrome", timeout=10)
+        try:
+            r = net.get(url, headers=se.HEADERS, timeout=10, source_key="tencent_kline")
+        except net.HttpTooManyRequests:
+            log.warning("[global-ind] %s 腾讯日K限流(429)", symbol)
+            return []
         data = r.json().get("data", {}).get(tc, {})
         rows = data.get("qfqday") or data.get("day") or []
         out = []
@@ -456,8 +470,10 @@ def fetch_daily_global(symbol):
             out.append({"date": row[0], "open": float(row[1]), "close": float(row[2]),
                         "high": float(row[3]), "low": float(row[4]),
                         "volume": float(row[5]) if len(row) > 5 else 0.0})
+        _sh_record("tencent_kline", True, "")
         return out
     except Exception as e:
+        _sh_record("tencent_kline", False, "HTTP 请求失败: %s" % type(e).__name__)
         log.warning("[global-ind] %s 日K取数失败: %s", symbol, e)
         return []
 

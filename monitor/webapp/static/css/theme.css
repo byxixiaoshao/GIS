@@ -1005,3 +1005,56 @@ table.dt { width: 100%; border-collapse: collapse; font-size: 13px; }
 .mkt-dot.is-ext { background: var(--accent); opacity: .85; box-shadow: 0 0 5px rgba(244, 244, 246, .35); }
 .mkt-dot.is-closed { background: var(--text-faint); opacity: .5; }
 .mkt-next { font-size: 10px; color: var(--text-faint); }
+
+/* AI 交易日记：全屏图谱 + 总结弹窗（2026-12-12 用户三需求） */
+.journal-page { display: block; min-height: 360px; }
+.journal {
+  position: relative; width: 100%; height: 100%; overflow: hidden;
+  min-height: 360px;
+}
+/* 头部作为浮层叠在图谱上（不占图谱空间），半透明底提升可读性 */
+.journal-head {
+  position: absolute; top: 10px; left: 12px; right: 12px; z-index: 6;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px 12px; flex-wrap: wrap; pointer-events: none;
+}
+.journal-head__meta {
+  pointer-events: auto; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+  background: rgba(10, 10, 11, .62); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 5px 10px;
+}
+.journal-title { font-size: 13px; font-weight: 700; color: var(--text); }
+.journal-count { font-size: 11px; color: var(--text-faint); }
+.journal-hint { font-size: 10.5px; color: var(--text-faint); }
+.journal-summary-btn { pointer-events: auto; }
+/* 图谱容器铺满页面，去掉 .chart 卡片样式（无边框/背景/内边距） */
+.journal-chart {
+  position: absolute; inset: 0;
+  border: none; border-radius: 0; background: transparent;
+  padding: 0; margin: 0;
+}
+.journal-chart .chart-canvas { width: 100%; height: 100%; min-height: 0; }
+/* 总结弹窗（复用 alert-modal 遮罩/面板，内容更宽） */
+.journal-panel { width: min(720px, calc(100vw - 28px)); }
+.journal-list { gap: 8px; }
+.journal-item {
+  padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface-2);
+}
+.journal-item--hard { border-color: var(--down-soft); }
+.journal-item__head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.journal-item__title { font-size: 12.5px; font-weight: 600; color: var(--text); flex: 1; min-width: 0; }
+.journal-item__sub { font-size: 10.5px; color: var(--text-faint); margin-top: 2px; }
+.journal-item__row { margin-top: 6px; font-size: 12px; line-height: 1.6; color: var(--text-dim); word-break: break-word; }
+.journal-item__row strong { color: var(--text); font-weight: 600; }
+@media (max-width: 900px) {
+  .journal-hint { display: none; }
+}
+
+/* AGPL v3 授权声明（弹窗正文，见 base.html #license-modal） */
+.license-notice {
+  margin: 2px 0 0;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text-dim);
+}

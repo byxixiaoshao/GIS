@@ -227,4 +227,6 @@ def main():
 
 
 if __name__ == "__main__":
+    from license_notice import print_license_notice
+    print_license_notice()
     main()

@@ -253,6 +253,59 @@
     });
   }
 
+  function renderGraphs(root) {
+    // 经验微图（ECharts Graph / force 力导向）：spec 形如 {height, nodes:[{name,category,symbolSize}], links:[{source,target,value}]}。
+    (root || document).querySelectorAll("[data-graph]").forEach(function (box) {
+      if (box.dataset.rendered === "1") return;
+      var spec = null;
+      try { spec = JSON.parse(box.getAttribute("data-graph")); } catch (e) { return; }
+      var canvas = box.querySelector(".chart-canvas") || box;
+      if (!spec || !spec.nodes || !spec.nodes.length) {
+        canvas.innerHTML = '<div class="chart-note">（暂无经验图谱，ReflectionAgent 复盘后自动生成）</div>';
+        box.dataset.rendered = "1";
+        return;
+      }
+      if (!window.echarts) {
+        canvas.innerHTML = '<div class="chart-fail">图表组件未加载，请刷新页面重试</div>';
+        return;
+      }
+      if (spec.height) canvas.style.height = spec.height + "px"; else canvas.style.height = "";
+      var chart = echarts.init(canvas);
+      chart.setOption({
+        backgroundColor: "transparent",
+        tooltip: { show: true, textStyle: { color: T.text, fontSize: 12 } },
+        series: [{
+          type: "graph", layout: "force", roam: true, draggable: true,
+          color: [T.strong, T.text, T.dim],
+          force: { repulsion: 380, gravity: 0.1, edgeLength: [90, 190], friction: 0.45 },
+          center: ["50%", "52%"], zoom: 0.65,
+          scaleLimit: { min: 0.3, max: 5 },
+          categories: [{ name: "触发" }, { name: "因" }, { name: "果" }],
+          data: spec.nodes.map(function (n) { return { name: n.name, category: n.category || 1, symbolSize: n.symbolSize || 16 }; }),
+          links: spec.links.map(function (l) { return { source: l.source, target: l.target, value: l.value }; }),
+          label: {
+            show: true, position: "right", distance: 8, color: T.text, fontSize: 12,
+            // 长标签截断（tooltip 仍显示全文），避免右侧标签出界裁切
+            formatter: function (p) {
+              var s = String(p.name == null ? "" : p.name);
+              return s.length > 12 ? s.slice(0, 11) + "…" : s;
+            }
+          },
+          labelLayout: { hideOverlap: true },
+          edgeLabel: { show: true, color: T.dim, fontSize: 10, formatter: "{c}" },
+          lineStyle: { color: T.faint, width: 1.6, curveness: 0.12, opacity: 0.9 },
+          emphasis: { focus: "adjacency", lineStyle: { width: 2.4 } }
+        }]
+      });
+      instances.set(canvas, chart);
+      box.dataset.rendered = "1";
+      if (window.ResizeObserver) {
+        canvas._ro = new ResizeObserver(function () { chart.resize(); });
+        canvas._ro.observe(canvas);
+      }
+    });
+  }
+
   function disposeCharts(root) {
     if (!root || !root.contains) return;
     instances.forEach(function (chart, el) {
@@ -574,6 +627,47 @@
     });
   }
 
+  /* ---------- 交易日记：总结弹窗开关 ---------- */
+  document.addEventListener("click", function (e) {
+    var el = e.target.closest ? e.target.closest("[data-action^='journal-summary-']") : null;
+    if (!el) return;
+    var m = document.getElementById("journal-summary");
+    if (!m) return;
+    if (el.dataset.action === "journal-summary-open") m.classList.add("is-open");
+    else if (el.dataset.action === "journal-summary-close") m.classList.remove("is-open");
+  });
+  document.addEventListener("click", function (e) {
+    var m = document.getElementById("journal-summary");
+    if (m && e.target === m) m.classList.remove("is-open");
+  });
+
+  /* ---------- AGPL v3 授权声明弹窗（同一浏览器首次打开弹一次，localStorage 记住已确认）---------- */
+  var LICENSE_ACK_KEY = "license_ack_v1";
+  function maybeOpenLicenseModal() {
+    var m = document.getElementById("license-modal");
+    if (!m) return;
+    try {
+      if (localStorage.getItem(LICENSE_ACK_KEY) === "1") return; // 本浏览器已确认过，不再弹
+    } catch (e) { /* localStorage 不可用则每次加载都弹（保守，确保声明可见） */ }
+    m.classList.add("is-open");
+    m.setAttribute("aria-hidden", "false");
+  }
+  function closeLicenseModal() {
+    var m = document.getElementById("license-modal");
+    if (!m) return;
+    m.classList.remove("is-open");
+    m.setAttribute("aria-hidden", "true");
+    try { localStorage.setItem(LICENSE_ACK_KEY, "1"); } catch (e) {}
+  }
+  document.addEventListener("click", function (e) {
+    var el = e.target.closest ? e.target.closest("[data-action^='license-']") : null;
+    if (el) closeLicenseModal();
+  });
+  document.addEventListener("click", function (e) {
+    var m = document.getElementById("license-modal");
+    if (m && e.target === m) closeLicenseModal();
+  });
+
   /* ---------- 服务端设置：保存全部（写 config.yml，热生效）---------- */
   document.addEventListener("click", function (e) {
     var el = e.target.closest ? e.target.closest("[data-action='settings-save']") : null;
@@ -882,8 +976,23 @@
     }
   }
 
+  function fitJournal(root) {
+    // 精确撑满 .main 内容区剩余高度，避免纵向滚动条（图谱占满整页）
+    var page = (root || document).querySelector(".journal-page");
+    if (!page) return;
+    var main = page.closest(".main");
+    if (!main) return;
+    var mcs = getComputedStyle(main);
+    var top = page.getBoundingClientRect().top - main.getBoundingClientRect().top;
+    var h = main.clientHeight - top - parseFloat(mcs.paddingBottom || "0");
+    // 留 2px 安全边，避免浮点误差生出 1px 纵向滚动条
+    page.style.height = Math.max(360, Math.floor(h) - 2) + "px";
+  }
+
   function enhance(root) {
+    fitJournal(root);
     renderCharts(root);
+    renderGraphs(root);
     bindRows(root);
     bindSegs(root);
     bindControls(root);
@@ -891,5 +1000,10 @@
     initSearchSelects(root);
   }
 
-  document.addEventListener("DOMContentLoaded", function () { enhance(document); });
+  window.addEventListener("resize", function () { fitJournal(document); });
+
+  document.addEventListener("DOMContentLoaded", function () {
+    enhance(document);
+    maybeOpenLicenseModal();
+  });
 })();

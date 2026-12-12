@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import time
+from datetime import datetime
 
 import tools_api as tools
 
@@ -400,7 +401,7 @@ class StockFundAgent(BaseSubAgent):
     role = ("全球股票与基金行情分析师：覆盖 A股、美股，并结合港股、日股等亚太及"
             "欧洲市场表现，分析全球资金流向。")
     tools = ["search_asset", "get_global_markets", "get_recent_history",
-             "quant_corr_30d", "quant_rsi"]
+             "get_gold_nasdaq_closes", "quant_corr_30d", "quant_rsi"]
 
     def gather(self, instruction):
         # 从自然语言指令中抽取提及的标的（代码/名称），逐个查询；
@@ -427,38 +428,26 @@ class StockFundAgent(BaseSubAgent):
     def _cross_asset(self):
         """黄金/纳指 30 日相关性 + 纳指 RSI；数据不足则 fail-closed。
 
-        两市场交易日历不同（COMEX 与纳斯达克休市日不完全一致），收盘序列
-        长度可能不齐：优先按 get_recent_history 返回的日期交集对齐后再算
-        相关性；无日期可用且长度不齐时保持 blocked——错位对齐会产出假相关系数。
+        T34：统一走 get_gold_nasdaq_closes（yfinance→新浪回退链），不等长由
+        rolling_corr_30d 尾部截断对齐（T6 已支持），不再因交易日不齐全 blocked。
         """
         res = {"corr_gold_nasdaq": None, "nasdaq_rsi": None}
         try:
-            hist = json.loads(self._allowed("get_recent_history")(
-                ["GC=F", "QQQ"], days=60))
-            hs = hist.get("histories") or {}
-            gold, nas = hs.get("GC=F") or [], hs.get("QQQ") or []
-            dates = hist.get("dates") or {}
-            dg, dn = dates.get("GC=F") or [], dates.get("QQQ") or []
-            gold_a, nas_a = gold, nas
-            if (dg and dn and len(dg) == len(gold) and len(dn) == len(nas)):
-                common = sorted(set(dg) & set(dn))[-30:]
-                if len(common) >= 30:
-                    gd, nd = dict(zip(dg, gold)), dict(zip(dn, nas))
-                    gold_a = [gd[d] for d in common]
-                    nas_a = [nd[d] for d in common]
-            if len(gold_a) >= 30 and len(nas_a) >= 30:
-                c = json.loads(self._allowed("quant_corr_30d")(gold_a, nas_a))
-                self._record_quant("quant_corr_30d",
-                                   {"gold_len": len(gold_a),
-                                    "nasdaq_len": len(nas_a)}, c)
-                res["corr_gold_nasdaq"] = c
-            else:
+            r = json.loads(self._allowed("get_gold_nasdaq_closes")())
+            if r.get("status") != "ok":
                 res["corr_gold_nasdaq"] = {"status": "blocked",
-                                           "reason": "历史样本不足或交易日不对齐"}
-            if len(nas) >= 15:
-                r = json.loads(self._allowed("quant_rsi")(nas))
-                self._record_quant("quant_rsi", {"len": len(nas)}, r)
-                res["nasdaq_rsi"] = r
+                                           "reason": r.get("reason") or "历史样本不足"}
+                return res
+            gold_a, nas_a = r["gold"], r["nasdaq"]
+            c = json.loads(self._allowed("quant_corr_30d")(gold_a, nas_a))
+            self._record_quant("quant_corr_30d",
+                               {"gold_len": len(gold_a),
+                                "nasdaq_len": len(nas_a)}, c)
+            res["corr_gold_nasdaq"] = c
+            if len(nas_a) >= 15:
+                rr = json.loads(self._allowed("quant_rsi")(nas_a))
+                self._record_quant("quant_rsi", {"len": len(nas_a)}, rr)
+                res["nasdaq_rsi"] = rr
         except Exception as e:
             res["corr_gold_nasdaq"] = res["corr_gold_nasdaq"] or {
                 "status": "blocked", "reason": str(e)}
@@ -1016,7 +1005,7 @@ class CrossAssetAgent(BaseSubAgent):
             "找出相关性异常或逻辑背离。")
     tools = ["get_global_liquidity", "get_volatility", "get_event_tag_counts",
              "get_global_markets", "search_asset", "get_recent_history",
-             "quant_corr_30d"]
+             "get_gold_nasdaq_closes", "quant_corr_30d"]
 
     def gather(self, instruction):
         out = {}
@@ -1035,31 +1024,20 @@ class CrossAssetAgent(BaseSubAgent):
         return out
 
     def _corr_gold_nasdaq(self):
-        """黄金(GC=F)/纳指ETF(QQQ) 30 日相关性（日期交集对齐；不足则 fail-closed）。"""
+        """黄金(GC=F)/纳指ETF(QQQ) 30 日相关性（T34：统一回退链；不足则 fail-closed）。"""
         res = {"corr_gold_nasdaq": None}
         try:
-            hist = json.loads(self._allowed("get_recent_history")(
-                ["GC=F", "QQQ"], days=60))
-            hs = hist.get("histories") or {}
-            gold, nas = hs.get("GC=F") or [], hs.get("QQQ") or []
-            dates = hist.get("dates") or {}
-            dg, dn = dates.get("GC=F") or [], dates.get("QQQ") or []
-            gold_a, nas_a = gold, nas
-            if (dg and dn and len(dg) == len(gold) and len(dn) == len(nas)):
-                common = sorted(set(dg) & set(dn))[-30:]
-                if len(common) >= 30:
-                    gd, nd = dict(zip(dg, gold)), dict(zip(dn, nas))
-                    gold_a = [gd[d] for d in common]
-                    nas_a = [nd[d] for d in common]
-            if len(gold_a) >= 30 and len(nas_a) >= 30:
-                c = json.loads(self._allowed("quant_corr_30d")(gold_a, nas_a))
-                self._record_quant("quant_corr_30d",
-                                   {"gold_len": len(gold_a),
-                                    "nasdaq_len": len(nas_a)}, c)
-                res["corr_gold_nasdaq"] = c
-            else:
+            r = json.loads(self._allowed("get_gold_nasdaq_closes")())
+            if r.get("status") != "ok":
                 res["corr_gold_nasdaq"] = {"status": "blocked",
-                                           "reason": "历史样本不足或交易日不对齐"}
+                                           "reason": r.get("reason") or "历史样本不足"}
+                return res
+            gold_a, nas_a = r["gold"], r["nasdaq"]
+            c = json.loads(self._allowed("quant_corr_30d")(gold_a, nas_a))
+            self._record_quant("quant_corr_30d",
+                               {"gold_len": len(gold_a),
+                                "nasdaq_len": len(nas_a)}, c)
+            res["corr_gold_nasdaq"] = c
         except Exception as e:
             res["corr_gold_nasdaq"] = res["corr_gold_nasdaq"] or {
                 "status": "blocked", "reason": str(e)}
@@ -1150,6 +1128,8 @@ ROUTE_RULES = [
                     "事件"]),
     ("CrossAssetAgent", ["跨资产", "传导", "相关性", "背离", "关系矩阵", "联动",
                          "美元黄金", "黄金美股", "risk-on", "risk-off", "同涨"]),
+    # 复盘反思者：关键词唤醒即产出因果链教训图谱并落库
+    ("ReflectionAgent", ["复盘", "反思", "教训", "总结", "graph", "因果"]),
 ]
 # ================= 模拟交易（双轨制）子 Agent =================
 class SimTradeAgent(BaseSubAgent):
@@ -1166,6 +1146,89 @@ class SimTradeAgent(BaseSubAgent):
         acc = self._allowed("get_account_summary")()
         pos = self._allowed("get_position_detail")()
         return {"account": acc, "positions": pos}
+
+
+# 复盘反思者：LLM 只提因果链假设（Agents propose），JSON 合法性由 typed code 校验。
+REFLECT_PROMPT = """你是模拟盘的复盘反思者（ReflectionAgent）。根据给定的模拟盘复盘素材（账户结果、持仓、决策与拒绝事件），提炼一条「因果链教训图谱」。
+
+只输出一个标准因果图谱 JSON，不要输出任何解释文字。结构必须严格如下：
+{
+  "trigger_event": "触发事件（如：美国9月核心CPI超预期）",
+  "transmission_chain": [
+    {"node": "核心通胀黏性", "relation": "导致", "target": "美联储降息预期降温"},
+    {"node": "降息预期降温", "relation": "推高", "target": "美债实际收益率"},
+    {"node": "实际收益率上行", "relation": "利空", "target": "黄金(GC=F)"}
+  ],
+  "core_lesson": "在核心CPI同比走高时，任何'利空出尽'的反弹逻辑都不可信，坚决做空黄金。",
+  "is_hard_rule": true
+}
+
+铁律：
+1. 你只提因果链假设（Agents propose）；JSON 合法性由系统 typed code 校验。
+2. trigger_event / core_lesson 必须为非空一句话；transmission_chain 每项必须含 node/relation/target，且为真实因果链（不循环、不跳步）。
+3. core_lesson 必须是一句话可执行教训，基于素材中的真实事件与结果；禁止编造价格、数值、标的行情。
+4. is_hard_rule=true 表示强约束（ChiefAgent 决策必须遵守），其余为 false。
+5. 素材不足以提炼教训时，输出 {"trigger_event":"","transmission_chain":[],"core_lesson":""}（系统判非法并拒绝落库，绝不编造）。"""
+
+
+class ReflectionAgent(BaseSubAgent):
+    """复盘反思者：把模拟盘真实交易结果提炼成因果链教训图谱并落库（唤醒即落库）。
+
+    铁律：白名单只含只读账户/持仓工具，不含任何交易写接口；LLM 只提因果链假设，
+    JSON 合法性由 trade_engine._validate_graph typed code 校验，非法/无图 → blocked 不入库。
+    """
+    role = "模拟盘复盘反思者（从真实交易结果提炼因果链教训图谱）"
+    tools = ["get_account_summary", "get_position_detail"]  # 仅只读
+
+    def gather(self, instruction):
+        acc = self._allowed("get_account_summary")()
+        pos = self._allowed("get_position_detail")()
+        import trade_engine as te
+        aid = (acc or {}).get("account_id")
+        ev = te.recent_events(aid, limit=15) if aid else []
+        return {"account": acc, "positions": pos, "recent_events": ev}
+
+    def _generate_graph(self, instruction, data):
+        """LLM 只提因果链假设；无输出/解析失败 → None（不编造、不落库）。"""
+        system = ce.sanitize_news(REFLECT_PROMPT) + SENSITIVE_IRON_RULE
+        user = "复盘指令：%s\n复盘素材：%s" % (
+            ce.sanitize_news(instruction), ce.sanitize_news(_clean(data))[:2000])
+        text = _chat(system, user, max_tokens=2048)
+        if not text:
+            return None
+        s, e = text.find("{"), text.rfind("}")
+        if s == -1 or e <= s:
+            return None
+        try:
+            return json.loads(text[s:e + 1])
+        except Exception:
+            log.info("%s 图谱 JSON 解析失败，不落库", self.name)
+            return None
+
+    def run(self, instruction):
+        """产出因果链图谱并立即落库（唤醒即落库）。落库失败记 reject，不静默。"""
+        import trade_engine as te
+        data = self.gather(instruction)
+        aid = (data.get("account") or {}).get("account_id")
+        graph = self._generate_graph(instruction, data)
+        if not isinstance(graph, dict):
+            te.log_event(aid, "reject", {"agent": self.name, "reason": "reflection_no_graph",
+                                         "note": "LLM 未产出合法图谱，不落库（不编造）"})
+            return {"agent": self.name, "role": self.role,
+                    "summary": "（LLM 不可用或素材不足，未生成教训图谱）",
+                    "data": data, "graph": None, "save": None}
+        title = (graph.get("trigger_event") or "").strip() or "模拟盘复盘"
+        res = te.save_experience_graph(title, graph)
+        if res.get("status") != "ok":
+            te.log_event(aid, "reject", {"agent": self.name, "reason": res.get("reason"),
+                                         "note": "经验图谱落库失败（fail-closed）"})
+        else:
+            te.log_event(aid, "intel", {"agent": self.name, "graph_id": res.get("id"),
+                                        "event_title": title,
+                                        "is_hard_rule": bool(graph.get("is_hard_rule"))})
+        return {"agent": self.name, "role": self.role,
+                "summary": graph.get("core_lesson") or "（无教训）",
+                "data": data, "graph": graph, "save": res}
 
 
 # 交易决策 prompt：LLM 只提方向/标的/数量（Agents propose），
@@ -1193,7 +1256,255 @@ TRADING_DECISION_PROMPT = """你是模拟盘的唯一交易决策者（ChiefAgen
 【各子 Agent 情报】
 %s
 
+【历史血泪教训（图谱检索）】
+%s
+
+【模型信号快照（typed code 计算，非 LLM）】
+%s
+
 现在输出你的 JSON 交易决策。"""
+
+# 图谱检索关键词池（typed code 提取，非 LLM）：命中即作为检索关键词
+GRAPH_KEYWORD_POOL = ["核心cpi", "cpi", "通胀", "降息", "加息", "利率", "美联储", "黄金",
+                      "美债", "收益率", "原油", "美元", "非农", "pmi", "衰退", "地缘",
+                      "战争", "流动性", "避险", "风险", "财报", "业绩"]
+
+
+def _decision_signals(asset=None, days=None, simulations=2000):
+    """决策前模型信号快照（typed code 计算，供注入决策 prompt 与一致性评分）。
+
+    关系矩阵（T43 缓存）取 liquidity_state / rule A/B/C / corr；黄金 MC 分位小规模模拟。
+    任一分量失败 fail-open（该键 None + degraded 标注），绝不伪造数值。
+    """
+    asset = asset or MC_ASSET
+    days = days or MC_DAYS
+    sig = {"liquidity_state": None, "rules_triggered": [], "corr_gold_nasdaq": None,
+           "mc_gold": None, "window_hours": 24, "degraded": [],
+           "hedge_signal": None, "event_reversal": None, "cycle_phase": None}
+    try:
+        import relationship
+        mx = relationship.relationship_matrix(24) or {}
+        sig["liquidity_state"] = mx.get("liquidity_state")
+        rules = mx.get("rules") or {}
+        if isinstance(rules, dict):
+            sig["rules_triggered"] = [k for k, v in rules.items() if v is True]
+        gn = ((mx.get("corr") or {}).get("gold_nasdaq") or {})
+        sig["corr_gold_nasdaq"] = (gn.get("value") or {}).get("float")
+        sig["window_hours"] = mx.get("window_hours")
+    except Exception as e:
+        sig["degraded"].append("relationship:%s" % type(e).__name__)
+    try:
+        import monte_carlo as _mcp
+        comm = json.loads(tools.get_commodities())
+        price = (comm.get("gold") or {}).get("price")
+        vol = json.loads(tools.quant_asset_volatility(asset, window=120))
+        if price and vol.get("status") == "ok":
+            p = _mcp.monte_carlo_price_paths(float(price), float(vol["volatility"]),
+                                             days=days, simulations=simulations)
+            sig["mc_gold"] = {"p5": p.get("worst_case_5pct"), "p50": p.get("median_50pct"),
+                              "p95": p.get("best_case_95pct"),
+                              "probability_up": p.get("probability_up"),
+                              "price": float(price)}
+    except Exception as e:
+        sig["degraded"].append("monte_carlo:%s" % type(e).__name__)
+    # T54 做空/对冲信号：rule_c 背离 + 黄金滞涨 + VIX 回落 → 可 short 黄金锁回调
+    try:
+        _vol = json.loads(tools.get_volatility())
+        vix_chg = (_vol or {}).get("vix_change_pct")
+        _gret = json.loads(tools.quant_asset_returns("GC=F", window=6))
+        gold_ret = (sum(_gret.get("returns") or [])
+                    if isinstance(_gret, dict) and _gret.get("status") == "ok" else None)
+        gold_stall = (gold_ret is not None and gold_ret < 0.005)
+        vix_fall = (isinstance(vix_chg, (int, float)) and vix_chg < 0)
+        if "rule_c" in sig.get("rules_triggered") and gold_stall and vix_fall:
+            sig["hedge_signal"] = {"action": "short", "symbol": "XAUUSD=X", "side": "sell",
+                                   "reason": "rule_c 背离+黄金滞涨+VIX 回落，锁回调",
+                                   "gold_5d_ret": round(gold_ret, 4), "vix_change_pct": vix_chg}
+    except Exception as e:
+        sig["degraded"].append("hedge:%s" % type(e).__name__)
+    # T56 事件反转：FOMC 临近会议（≤1天）或已计价（price_in），按 pre_trend 给方向提示
+    try:
+        _fw = json.loads(tools.get_cme_fedwatch_consensus())
+        nm = (_fw or {}).get("next_meeting_date")
+        hike = (_fw or {}).get("hike_25bp_pct")
+        gap = None
+        if nm:
+            # CME 日期可能英文（"January 27, 2027"）或中文（"27 1月 2027"），多格式解析
+            for fmt in ("%B %d, %Y", "%d %m月 %Y"):
+                try:
+                    gap = (datetime.strptime(str(nm), fmt) - datetime.now()).days
+                    break
+                except Exception:
+                    continue
+            if gap is None:
+                m = re.search(r"(\d+)\s+(\d+)月\s+(\d{4})", str(nm))
+                if m:
+                    try:
+                        gap = (datetime(int(m.group(3)), int(m.group(2)), int(m.group(1))) - datetime.now()).days
+                    except Exception:
+                        gap = None
+        _gt = json.loads(tools.quant_asset_returns("GC=F", window=6))
+        gr = (sum(_gt.get("returns") or [])
+              if isinstance(_gt, dict) and _gt.get("status") == "ok" else None)
+        pre = ("down" if (gr is not None and gr < 0) else ("up" if (gr is not None and gr > 0) else None))
+        price_in = bool(isinstance(hike, (int, float)) and hike > 90)
+        hint = None
+        if price_in and pre == "down":
+            hint = "buy（利空出尽，加息已完全计价）"
+        elif pre == "up":
+            hint = "sell（利多出尽）"
+        sig["event_reversal"] = {"next_meeting": nm, "gap_days": gap, "hike_25bp_pct": hike,
+                                 "pre_trend": pre, "price_in": price_in, "direction_hint": hint}
+    except Exception as e:
+        sig["degraded"].append("event:%s" % type(e).__name__)
+    # T57 周期相位：基钦/朱格拉等相位注入（上行期加仓、下行期减仓）
+    try:
+        _mc = ce.fetch_macro_cycle(economies=["us"])
+        sig["cycle_phase"] = {"status": (_mc or {}).get("status"),
+                               "phases": (_mc or {}).get("phases")}
+    except Exception as e:
+        sig["degraded"].append("cycle:%s" % type(e).__name__)
+    return sig
+
+
+def _score_decision_consistency(decision, sig):
+    """LLM 决策 vs 模型信号一致性评分（typed code 0-100，非 LLM；缺数据项跳过不判分）。
+
+    ① mc_direction(50)：黄金类 open 与 prob_up 方向；② rule_alignment(30)：rule_a 收紧不
+    加仓风险资产、rule_b 避险时黄金方向；③ liquidity_regime(20)：宽松支持开仓。
+    """
+    items = []
+    act = (decision or {}).get("action")
+    side = (decision or {}).get("side")
+    symbol = str((decision or {}).get("symbol") or "")
+    _mg = sig.get("mc_gold") if isinstance(sig.get("mc_gold"), dict) else {}
+    pu = _mg.get("probability_up")
+    sym_up = symbol.upper()
+    gold_like = any(g in sym_up for g in ("GC=F", "XAUUSD", "GOLD", "SH518880"))
+    if act == "open" and gold_like and isinstance(pu, (int, float)):
+        if abs(pu - 0.5) < 0.03:
+            items.append({"name": "mc_direction", "weight": 50, "earned": 25,
+                          "verdict": "中性", "note": "prob_up≈0.5，方向信号弱"})
+        elif (side == "buy" and pu > 0.5) or (side == "sell" and pu < 0.5):
+            items.append({"name": "mc_direction", "weight": 50, "earned": 50,
+                          "verdict": "一致", "note": "方向与 prob_up=%s 一致" % pu})
+        else:
+            items.append({"name": "mc_direction", "weight": 50, "earned": 0,
+                          "verdict": "背离", "note": "方向与 prob_up=%s 相反" % pu})
+    else:
+        items.append({"name": "mc_direction", "weight": 50, "earned": None,
+                      "verdict": "跳过", "note": "非黄金类开仓或 prob_up 缺失"})
+    rules = sig.get("rules_triggered") or []
+    risk_add = act == "open" and sym_up in ("AAPL", "NVDA", "SH600519", "QQQ")
+    if rules:
+        if "rule_a" in rules and risk_add:
+            items.append({"name": "rule_alignment", "weight": 30, "earned": 0,
+                          "verdict": "背离", "note": "rule_a 流动性收紧却加仓风险资产"})
+        elif "rule_a" in rules and act == "open" and gold_like:
+            items.append({"name": "rule_alignment", "weight": 30, "earned": 30,
+                          "verdict": "一致", "note": "rule_a 收紧，黄金避险方向合理"})
+        elif "rule_b" in rules and act == "open" and gold_like:
+            items.append({"name": "rule_alignment", "weight": 30, "earned": 30,
+                          "verdict": "一致", "note": "rule_b 避险升温，黄金方向合理"})
+        else:
+            items.append({"name": "rule_alignment", "weight": 30, "earned": 15,
+                          "verdict": "中性", "note": "规则触发但与本步决策无直接冲突"})
+    else:
+        items.append({"name": "rule_alignment", "weight": 30, "earned": None,
+                      "verdict": "跳过", "note": "无规则触发"})
+    ls = sig.get("liquidity_state")
+    if act == "open":
+        if ls == "宽松":
+            items.append({"name": "liquidity_regime", "weight": 20, "earned": 20,
+                          "verdict": "一致", "note": "流动性宽松支持开仓"})
+        elif ls in ("紧缩", "混沌"):
+            items.append({"name": "liquidity_regime", "weight": 20, "earned": 5,
+                          "verdict": "谨慎", "note": "流动性%s，开仓需谨慎" % ls})
+        else:
+            items.append({"name": "liquidity_regime", "weight": 20, "earned": None,
+                          "verdict": "跳过", "note": "流动性状态缺失"})
+    else:
+        if ls in ("紧缩", "混沌"):
+            items.append({"name": "liquidity_regime", "weight": 20, "earned": 20,
+                          "verdict": "一致", "note": "流动性%s，观望/平仓合理" % ls})
+        else:
+            items.append({"name": "liquidity_regime", "weight": 20, "earned": 10,
+                          "verdict": "中性", "note": "流动性%s" % ls})
+    scored = [i for i in items if i["earned"] is not None]
+    total = sum(i["weight"] for i in scored)
+    earned_total = sum(i["earned"] for i in scored)
+    score = int(round(earned_total / total * 100)) if total else None
+    return {"score": score, "max_score": 100, "items": items,
+            "consistent": bool(score is not None and score >= 60)}
+
+
+def _apply_position_sizing(decision, signals, account_id):
+    """T52 概率加权 sizing：prob_up（黄金 MC）+ vol（标的波动）+ 2% 风险预算 → qty。
+
+    fail-closed：prob_up/vol/价/净值任一缺失 → blocked（不伪造 qty）；仅黄金 MC 有 prob_up
+    （T35 signals.mc_gold），非黄金标的不自动定仓（决策须显式给 qty）。
+    """
+    sym = str((decision or {}).get("symbol") or "")
+    side = (decision or {}).get("side")
+    _mg = signals.get("mc_gold") if isinstance(signals.get("mc_gold"), dict) else {}
+    pu = _mg.get("probability_up")
+    if pu is None:
+        return {"status": "blocked", "reason": "no_prob_up", "note": "仅黄金 MC 有 prob_up"}
+    try:
+        import trade_engine as _te
+        import tools_api as _ta
+        vol = json.loads(_ta.quant_asset_volatility(sym, window=120)).get("volatility")
+        price, _s = _te.get_realtime_price(sym)
+        cls = _te.classify(sym)
+        eq = _te.compute_equity(account_id)
+        equity = eq.get("equity") if eq else None
+    except Exception as e:
+        return {"status": "blocked", "reason": "sizing_input_failed", "note": "%s" % e}
+    if not vol or not price or not equity or not cls:
+        return {"status": "blocked", "reason": "missing_input"}
+    _asset_class, mult = cls
+    try:
+        sl = float(decision.get("sl_price")) if decision.get("sl_price") is not None else (
+            price - 2 * price * vol if side == "buy" else price + 2 * price * vol)
+    except (TypeError, ValueError):
+        sl = None
+    return _te.compute_position_sizing(pu, vol, price, sl, equity, mult)
+
+
+def _extract_graph_keywords(texts):
+    """typed code：从指令/情报/账户上下文提取图谱检索关键词（确定性，非 LLM，不猜）。"""
+    joined = " ".join(str(t) for t in texts if t).lower()
+    return [k for k in GRAPH_KEYWORD_POOL if k in joined]
+
+
+def _format_graph_lesson(graphs):
+    """把检索到的经验图谱解析为可读教训文本（§3.2 格式）。无命中 → 占位，不编造。"""
+    if not graphs:
+        return "（无历史图谱命中）"
+    lines = []
+    for g in graphs[:10]:
+        try:
+            d = json.loads(g.get("graph_json") or "{}")
+        except Exception:
+            continue
+        lesson = d.get("core_lesson") or ""
+        if not lesson:
+            continue
+        line = "系统检测到历史相似教训：%s" % lesson
+        if not lesson.endswith(("。", "！", "？", ".", "!")):
+            line += "。"
+        chain = d.get("transmission_chain") or []
+        if chain:
+            chain_txt = " → ".join("%s（%s）%s" % (c.get("node"), c.get("relation"), c.get("target"))
+                                     for c in chain)
+            line += "。因果链：%s" % chain_txt
+        if d.get("trigger_event"):
+            line += "。触发事件：%s" % d.get("trigger_event")
+        if d.get("is_hard_rule"):
+            line += "。强约束：必须遵守，禁止逆该教训开仓。"
+        lines.append(line)
+    return "\n".join(lines) if lines else "（无历史图谱命中）"
+
 
 # 可交易标的白名单（全市场：黄金/大宗/外汇/股票/ETF；价格均走既有工具，fail-closed）
 TRADEABLE_SYMBOLS = {
@@ -1228,6 +1539,7 @@ ALL_AGENTS = {
     "CrossAssetAgent": CrossAssetAgent,
     "SimTradeAgent": SimTradeAgent,
     "MacroCycleAgent": MacroCycleAgent,
+    "ReflectionAgent": ReflectionAgent,
 }
 
 
@@ -1643,19 +1955,73 @@ class ChiefAgent:
         mkt_txt = "\n".join("  %s: %s（%s）%s" % (r["market"], r["label"], r["session"],
                                                  "· " + r["next_open"] if r.get("next_open") else "")
                             for r in mkt_rows) or "  未知（fail-open，正常交易）"
-        sys_p = TRADING_DECISION_PROMPT % (mkt_txt, symbols, acct_ctx, intel)
+        # 3a) 历史血泪教训（图谱检索，typed code）：指令/情报/账户上下文提取关键词 → 检索 → 注入第五段
+        try:
+            import trade_engine as te
+            kws = _extract_graph_keywords([instruction, intel, acct_ctx])
+            hit_graphs, hit_ids = [], set()
+            for kw in kws[:6]:
+                gr = (te.get_relevant_graphs(kw, limit=5).get("graphs") or [])
+                for g in gr:
+                    if g["id"] not in hit_ids:
+                        hit_ids.add(g["id"])
+                        hit_graphs.append(g)
+            hit_graphs = hit_graphs[:10]
+            lesson_txt = _format_graph_lesson(hit_graphs)
+            te.log_event(account_id, "intel", {"graph_keywords": kws,
+                                               "graph_ids": sorted(hit_ids),
+                                               "note": "ChiefAgent 决策前图谱检索（可追溯）"})
+        except Exception as e:
+            log.warning("图谱检索失败（降级为无教训段）: %s", e)
+            kws, hit_ids, lesson_txt = [], set(), "（无历史图谱命中）"
+        # 3b) 模型信号快照（typed code）：MC 分位 + liquidity_state + rule A/B/C + corr
+        try:
+            signals = _decision_signals()
+        except Exception as e:
+            log.warning("决策信号快照失败: %s", e)
+            signals = {"liquidity_state": None, "rules_triggered": [],
+                       "corr_gold_nasdaq": None, "mc_gold": None,
+                       "window_hours": 24, "degraded": ["%s" % type(e).__name__]}
+        sig_txt = json.dumps(signals, ensure_ascii=False, default=str)
+        sys_p = TRADING_DECISION_PROMPT % (mkt_txt, symbols, acct_ctx, intel, lesson_txt,
+                                            sig_txt)
         user_p = "市场研判指令：%s\n请给出本步 JSON 交易决策。" % ce.sanitize_news(instruction)
         raw = _chat(sys_p, user_p, max_tokens=1024)
         decision = self._parse_trade_decision(raw)
+        consistency = _score_decision_consistency(decision, signals)
         te.log_event(account_id, "intel", {"instruction": instruction,
                                            "agents": [r.get("agent") for r in results],
                                            "intel": intel[:2000]})
-        te.log_event(account_id, "decision", {"llm_raw": (raw or "")[:1000], "decision": decision})
+        te.log_event(account_id, "decision", {"llm_raw": (raw or "")[:1000],
+                                              "decision": decision,
+                                              "signals": signals,
+                                              "consistency": consistency})
         # 4) 落地（typed code）：仅 open/close；hold/解析失败不交易
         act = decision.get("action")
         if act == "open":
-            execution = te.open_position(account_id, decision.get("symbol"),
-                                         decision.get("side"), decision.get("qty"))
+            qty = decision.get("qty")
+            try:
+                qty = float(qty) if qty is not None else None
+            except (TypeError, ValueError):
+                qty = None
+            sl_px, tp_px = decision.get("sl_price"), decision.get("tp_price")
+            # T52 概率加权 sizing：决策未显式给 qty 时用模型信号（凯利+波动缩放+2%预算）
+            if qty is None or qty <= 0:
+                sized = _apply_position_sizing(decision, signals, account_id)
+                decision = dict(decision)
+                decision["sizing"] = sized
+                if sized.get("status") == "ok" and sized.get("qty", 0) > 0:
+                    qty = sized["qty"]
+                    sl_px = sl_px if sl_px is not None else sized.get("sl_price")
+                    tp_px = tp_px if tp_px is not None else sized.get("tp_price")
+                    decision["qty"] = qty
+            if qty is None or qty <= 0:
+                execution = {"status": "blocked", "reason": "invalid_qty",
+                             "note": "决策未给 qty 且模型 sizing 不可用"}
+            else:
+                execution = te.open_position(account_id, decision.get("symbol"),
+                                             decision.get("side"), qty,
+                                             sl_price=sl_px, tp_price=tp_px)
         elif act == "close":
             execution = te.close_position(account_id, symbol=decision.get("symbol"),
                                           side=decision.get("side"))
@@ -2059,6 +2425,20 @@ class ChiefAgent:
             "status": "ok", "value": mc, "deterministic": True,
         }
         return section, ev
+
+
+def run_daily_reflection(mode="high_pressure"):
+    """每日复盘：唤醒 ReflectionAgent 产出并落库一张经验图谱（webapp 启动时异步调用，fail-open）。
+
+    失败不阻塞启动（仅日志）；不编造教训；落库由 ReflectionAgent 内 save_experience_graph 完成。
+    """
+    try:
+        agent = ReflectionAgent()
+        return agent.run("每日复盘：请基于当前模拟盘账户与近期决策事件，提炼今日值得记住的因果链教训图谱。")
+    except Exception as e:
+        log.warning("每日复盘失败（fail-open，不阻塞）: %s", e)
+        return {"agent": "ReflectionAgent", "summary": "（每日复盘失败，已跳过）",
+                "graph": None, "save": None, "error": str(e)}
 
 
 if __name__ == "__main__":

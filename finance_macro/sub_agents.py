@@ -48,8 +48,29 @@ def _load_env():
     return env
 
 
+def _llm_from_api_config():
+    """T28：.llm.env 缺失时回退读 api.yml 的 llm 段。
+
+    api.yml 已有 llm.enabled/base_url/api_key/model（与 .llm.env 同一份配置），
+    原先只读 .llm.env，导致工作区已配 key 却仍 100% 降级。
+    """
+    try:
+        api = ce._apiconfig()
+        key = api.get("llm", "api_key")
+        if not key or not api.enabled("llm", True):
+            return {}
+        return {"LLM_API_KEY": str(key),
+                "LLM_BASE_URL": str(api.get("llm", "base_url") or ""),
+                "LLM_MODEL": str(api.get("llm", "model") or ""),
+                "LLM_CONFIG_SOURCE": "api.yml"}
+    except Exception:
+        return {}
+
+
 def _client():
     env = _load_env()
+    if not env.get("LLM_API_KEY"):
+        env.update(_llm_from_api_config())
     if not env.get("LLM_API_KEY"):
         return None, env
     base = (env.get("LLM_BASE_URL") or "").strip()
@@ -61,15 +82,18 @@ def _client():
     return cli, env
 
 
-def _chat(system, user, max_tokens=4096, retries=3):
+def _chat(system, user, max_tokens=4096, retries=3, reason_sink=None):
     """调用 sensenova，返回纯文本回复；未配置/最终失败返回 None。
 
     商汤端点有 TPM 限额，瞬时 429（instance tpm exhausted）需等约 20s 重试，
     openai 客户端内置的亚秒级重试不够，这里自行做长退避。
+    reason_sink: 可选 [str]，降级时写入 llm_not_configured / llm_call_failed（T28）。
     """
     cli, env = _client()
     if cli is None:
-        log.warning("LLM 未配置（.llm.env 缺 LLM_API_KEY），跳过 AI 调用")
+        if reason_sink is not None:
+            reason_sink[0] = "llm_not_configured"
+        log.warning("LLM 未配置（.llm.env 与 api.yml llm 段均缺 LLM_API_KEY），跳过 AI 调用")
         return None
     for attempt in range(retries):
         try:
@@ -77,6 +101,8 @@ def _chat(system, user, max_tokens=4096, retries=3):
                 model=env["LLM_MODEL"], max_tokens=max_tokens, temperature=0.2,
                 messages=[{"role": "system", "content": system},
                           {"role": "user", "content": user}])
+            if reason_sink is not None:
+                reason_sink[0] = "ok"
             return r.choices[0].message.content
         except Exception as e:
             msg = str(e)
@@ -85,8 +111,12 @@ def _chat(system, user, max_tokens=4096, retries=3):
                 log.warning("命中 TPM 限额，%ds 后重试(%d/%d)", wait, attempt + 1, retries)
                 time.sleep(wait)
                 continue
+            if reason_sink is not None:
+                reason_sink[0] = "llm_call_failed"
             log.warning("LLM 调用失败: %s", msg)
             return None
+    if reason_sink is not None:
+        reason_sink[0] = "llm_call_failed"
     return None
 
 
@@ -284,17 +314,19 @@ class PolicyAgent:
                 "hawkish_or_dovish(鹰派/鸽派/中性)、affected_assets(受影响最大资产，如 黄金/美股科技股/A股/美元等)、"
                 "impact_magnitude(1-10整数)、reasoning(中文简短逻辑)。只输出 JSON 数组。\n\n" % len(lines)
                 ) + "\n".join(lines)
-        raw = _chat(POLICY_SYSTEM, user, max_tokens=8192)
+        reason = ["llm_call_failed"]
+        raw = _chat(POLICY_SYSTEM, user, max_tokens=8192, reason_sink=reason)
         if not raw:
-            return self._rule_based(policy_data)
+            return self._rule_based(policy_data, reason[0])
         parsed = self._parse_json_array(raw, policy_data)
         return parsed if parsed else self._rule_based(policy_data)
 
     @staticmethod
-    def _rule_based(policy_data):
+    def _rule_based(policy_data, degraded_reason="llm_call_failed"):
         """本地关键词规则降级解读（T9）：LLM 未配置/失败时给粗分类，
         绝不冒充 AI 模型分析——每条标记 degraded=True 且 reasoning 注明为规则兑底。
         仅做保守分类（policy_type/hawkish_or_dovish/affected_assets），不猜影响力度细节。
+        degraded_reason 区分 llm_not_configured（缺配置）与 llm_call_failed（调用失败）。
         """
         KW = (("货币政策", ("利率", "加息", "降息", "准备金", "降准", "公开市场", "omo", "mlf", "lpr",
                             "fed", "fomc", "ecb", "boj", "央行", "联储")),
@@ -331,6 +363,7 @@ class PolicyAgent:
                 "reasoning": "本地关键词规则兑底（非 AI 模型分析）：仅按标题关键词粗分类政策类型与鹰鸽倾向，"
                              "受影响资产与力度需人工或 AI 复核。",
                 "degraded": True,
+                "degraded_reason": degraded_reason,
             })
         return out
 

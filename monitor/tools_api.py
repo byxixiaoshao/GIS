@@ -23,6 +23,7 @@ import sys
 import activity
 import akshare as ak
 from curl_cffi import requests as creq
+import net
 
 # 复用同目录既有引擎（按文件名顶层导入，与 monitor 其它模块一致）
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1070,14 +1071,30 @@ def _fetch_one_commodity(meta):
     return _fetch_commodity_sina(meta)
 
 
+# T37①：同标的 TTL 内短路（本进程或 MCP 刚取的价直接复用，不重复打新浪）
+_SINA_QUOTE_TTL = 60
+
+
+def _sina_request(url, timeout=10):
+    """新浪实时价请求封装：走统一 HTTP 层（net，自动 HTTP/HTTPS 双等级回退）。
+
+    net.get 已处理 429 识别/退避/健康登记；429 时抛 net.HttpTooManyRequests，
+    由上层既有 except 走最近缓存回退，不让「429 降级」静默到进不了健康看板。
+    """
+    try:
+        return net.get(url, headers=se.HEADERS, timeout=timeout, source_key="sina_realtime")
+    except net.HttpTooManyRequests as e:
+        log.warning("新浪实时价限流(429): %s", url)
+        raise
+
+
 def _fetch_commodity_sina(meta):
     """新浪外盘期货回退：hq_str_hf_XX="最新,,买,卖,高,低,时间,昨结算,..."。
     sina_factor：单位换算（如 COMEX 铜新浪报美分/磅，展示需美元/磅 ÷100）。"""
     sina, sym, name = meta["sina"], meta["symbol"], meta["name"]
     factor = meta.get("sina_factor", 1.0)
     try:
-        r = creq.get(_SINA_URL + sina, headers=se.HEADERS,
-                     impersonate="chrome", timeout=10)
+        r = _sina_request(_SINA_URL + sina)
         r.encoding = "gbk"
         p = r.text.split('"')[1].split(",")
         price, prev = float(p[0]), float(p[7])
@@ -1168,8 +1185,8 @@ _FOREX_PAIRS = [
 def _sina_idx(sina, sym, name):
     """新浪全球指数回退：hq_str_XX="名称,最新,涨跌点,涨跌幅,..."。"""
     try:
-        r = creq.get(_SINA_URL + sina, headers=se.HEADERS,
-                     impersonate="chrome", timeout=10)
+        r = net.get(_SINA_URL + sina, headers=se.HEADERS, timeout=10,
+                    source_key="sina_realtime")
         r.encoding = "gbk"
         p = r.text.split('"')[1].split(",")
         price, chg = float(p[1]), float(p[3])
@@ -1184,8 +1201,8 @@ def _sina_idx(sina, sym, name):
 def _sina_hk(sina, sym, name):
     """新浪港股回退：hq_str_hkXXXXX="EN,中文名,昨收,开,高,低,最新,涨跌额,涨跌幅,..."。"""
     try:
-        r = creq.get(_SINA_URL + sina, headers=se.HEADERS,
-                     impersonate="chrome", timeout=10)
+        r = net.get(_SINA_URL + sina, headers=se.HEADERS, timeout=10,
+                    source_key="sina_realtime")
         r.encoding = "gbk"
         p = r.text.split('"')[1].split(",")
         price, prev, chg = float(p[6]), float(p[2]), float(p[8])
@@ -1211,9 +1228,12 @@ def _sina_cn_quote(code):
     if not re.fullmatch(r"(sh|sz)\d{6}", c):
         return None
     ckey = "px_cn_" + c
+    fresh = _consensus_cache_get(ckey, ttl=_SINA_QUOTE_TTL)
+    if fresh and fresh.get("price"):
+        return (float(fresh["price"]), float(fresh.get("prev") or fresh["price"]),
+                fresh.get("name") or c, False)
     try:
-        r = creq.get(_SINA_URL + c, headers=se.HEADERS,
-                     impersonate="chrome", timeout=10)
+        r = _sina_request(_SINA_URL + c)
         r.encoding = "gbk"
         p = r.text.split('"')[1].split(",")
         if not p or not p[0]:
@@ -1245,10 +1265,13 @@ def _sina_us_quote(symbol):
     if not re.fullmatch(r"[A-Z0-9.\-]{1,12}", sym) or sym.startswith(("SH", "SZ")):
         return None
     ckey = "px_us_" + sym
+    fresh = _consensus_cache_get(ckey, ttl=_SINA_QUOTE_TTL)
+    if fresh and fresh.get("price"):
+        return (float(fresh["price"]), float(fresh.get("prev") or fresh["price"]),
+                fresh.get("name") or sym, False)
     try:
         # 新浪 gb_ 接口要求小写代码（gb_AAPL 返回空，gb_aapl 才有数据）
-        r = creq.get(_SINA_URL + "gb_" + sym.lower(), headers=se.HEADERS,
-                     impersonate="chrome", timeout=10)
+        r = _sina_request(_SINA_URL + "gb_" + sym.lower())
         r.encoding = "gbk"
         p = r.text.split('"')[1].split(",")
         if not p or not p[0]:
@@ -1283,9 +1306,12 @@ def _sina_hk_quote(symbol):
     if not re.fullmatch(r"hk\d{5}", h):
         return None
     ckey = "px_hk_" + h
+    fresh = _consensus_cache_get(ckey, ttl=_SINA_QUOTE_TTL)
+    if fresh and fresh.get("price"):
+        return (float(fresh["price"]), float(fresh.get("prev") or fresh["price"]),
+                fresh.get("name") or h, False)
     try:
-        r = creq.get(_SINA_URL + "rt_" + h, headers=se.HEADERS,
-                     impersonate="chrome", timeout=10)
+        r = _sina_request(_SINA_URL + "rt_" + h)
         r.encoding = "gbk"
         p = r.text.split('"')[1].split(",")
         if not p or not p[1]:
@@ -1308,8 +1334,7 @@ def _sina_hk_quote(symbol):
 def _sina_fx(sina, sym, name, note):
     """新浪外汇回退：hq_str_fx_X="时间,昨收,开,最新,最高,最低,..."。"""
     try:
-        r = creq.get(_SINA_URL + sina, headers=se.HEADERS,
-                     impersonate="chrome", timeout=10)
+        r = _sina_request(_SINA_URL + sina)
         r.encoding = "gbk"
         p = r.text.split('"')[1].split(",")
         rate, prev = float(p[3]), float(p[1])
@@ -1552,14 +1577,19 @@ def get_global_liquidity():
     return data
 
 
-def get_event_tag_counts(hours=24):
+def get_event_tag_counts(hours=24, item_limit=30, top_per_category=3):
     """近 N 小时入库新闻按分类（事件标签）计数，用于事件雷达。
 
     只读本地 news 表（published 存为 'YYYY-MM-DD HH:MM:SS'，可与 SQLite datetime 比较）。
     返回 JSON 字符串：{"window_hours":N, "total":n,
-    "tag_counts":{分类:条数}, "by_region":{地域:条数}}。本地快源。
+    "tag_counts":{分类:条数}, "by_region":{地域:条数},
+    "items":[窗口内最新明细], "top_titles":{分类:[最新标题]}}（T29）。
+    本地快源。
     """
     hours = max(1, min(int(hours or 24), 168))
+    item_limit = max(0, min(int(item_limit or 0), 100))
+    top_per_category = max(0, min(int(top_per_category or 0), 10))
+    off = "-%d hours" % int(hours)
     conn = get_conn()
     try:
         # published/created_at 已统一为本地 naive 时刻，与 datetime('now') 的 UTC
@@ -1568,7 +1598,12 @@ def get_event_tag_counts(hours=24):
             "SELECT category, region, COUNT(*) AS c FROM news "
             "WHERE published >= datetime('now', 'localtime', ?) "
             "GROUP BY category, region",
-            ("-%d hours" % int(hours),)).fetchall()
+            (off,)).fetchall()
+        # T29：同一窗口取最新明细，一次查询同时派生 items 与每类 Top 标题
+        recents = conn.execute(
+            "SELECT id, title, summary, url, source, category, region, published "
+            "FROM news WHERE published >= datetime('now', 'localtime', ?) "
+            "ORDER BY published DESC, id DESC LIMIT 300", (off,)).fetchall()
     finally:
         conn.close()
     tag_counts, by_region, total = {}, {}, 0
@@ -1577,8 +1612,16 @@ def get_event_tag_counts(hours=24):
         tag_counts[c] = tag_counts.get(c, 0) + n
         by_region[rg] = by_region.get(rg, 0) + n
         total += n
+    items, top_titles = [], {}
+    for r in recents:
+        c = r["category"]
+        if top_per_category and len(top_titles.get(c, [])) < top_per_category:
+            top_titles.setdefault(c, []).append(r["title"])
+        if item_limit and len(items) < item_limit:
+            items.append(_news_row_to_json(r))
     return json.dumps({"window_hours": hours, "total": total,
-                       "tag_counts": tag_counts, "by_region": by_region},
+                       "tag_counts": tag_counts, "by_region": by_region,
+                       "items": items, "top_titles": top_titles},
                       ensure_ascii=False)
 
 
@@ -1888,6 +1931,58 @@ def quant_real_rate(nominal, cpi):
                          {"nominal": nominal, "cpi": cpi})
 
 
+def get_gold_nasdaq_closes(days=90):
+    """黄金(GC=F)/纳指ETF(QQQ) 30 日相关性输入：两收盘序列（可不等长，上层尾部截断对齐）。
+
+    T34：yfinance 优先（get_recent_history，含交易日日期交集对齐）；被限流/样本不足时
+    回退新浪——GC=F 走 _sina_global_hist("gold")、QQQ 走 stock_engine.fetch_daily_us("QQQ")。
+    返回 JSON 字符串（与 get_recent_history/quant_* 一致，供 agent_tree _allowed 调用方 json.loads）：
+    {"status":"ok","gold":[...],"nasdaq":[...],"source":...,"aligned":bool}
+    或 {"status":"blocked","reason":...}（两路都 <30）。fail-closed，不估算。
+    """
+    def _ok(gold, nas, source, aligned):
+        return json.dumps({"status": "ok", "gold": gold, "nasdaq": nas,
+                           "source": source, "aligned": aligned,
+                           "n_gold": len(gold), "n_nasdaq": len(nas)},
+                          ensure_ascii=False)
+    try:
+        hist = json.loads(get_recent_history(["GC=F", "QQQ"], days=days))
+        hs = hist.get("histories") or {}
+        dates = hist.get("dates") or {}
+        gold = hs.get("GC=F") or []
+        nas = hs.get("QQQ") or []
+        dg, dn = dates.get("GC=F") or [], dates.get("QQQ") or []
+        if len(gold) >= 30 and len(nas) >= 30:
+            if dg and dn and len(dg) == len(gold) and len(dn) == len(nas):
+                common = sorted(set(dg) & set(dn))[-30:]
+                if len(common) >= 30:
+                    gd, nd = dict(zip(dg, gold)), dict(zip(dn, nas))
+                    return _ok([gd[d] for d in common], [nd[d] for d in common],
+                               "yfinance", True)
+            return _ok(gold, nas, "yfinance", False)
+    except Exception as e:
+        log.info("[gold_nasdaq] yfinance 路径失败: %s", e)
+    # 新浪回退链
+    try:
+        gold_h = _sina_global_hist("gold")
+        gold_c = [c for _, c in gold_h][-days:] if gold_h else []
+    except Exception:
+        gold_c = []
+    nas_c = []
+    try:
+        import stock_engine
+        df = stock_engine.fetch_daily_us("QQQ")
+        nas_c = [float(v) for v in df["close"].dropna().tolist()][-days:]
+    except Exception as e:
+        log.info("[gold_nasdaq] QQQ 新浪失败: %s", e)
+    if len(gold_c) >= 30 and len(nas_c) >= 30:
+        return _ok(gold_c, nas_c, "sina", False)
+    return json.dumps({"status": "blocked",
+                       "reason": "历史样本不足（yfinance/新浪均 <30）：gold=%d nasdaq=%d"
+                                 % (len(gold_c), len(nas_c))},
+                      ensure_ascii=False)
+
+
 def quant_corr_30d(series_a, series_b):
     """两列序列（如黄金/纳指ETF）的 30 日 Pearson 相关系数。"""
     return _quant_bridge("quant_corr_30d", qc.rolling_corr_30d,
@@ -1927,7 +2022,12 @@ def _asset_hist_closes(asset, days):
     closes = (hist.get("histories") or {}).get(asset) or []
     if closes:
         return closes
-    key = (asset or "").upper().replace("=F", "")
+    key = re.sub(r"=.*$", "", (asset or "").upper())
+    # T61：XAUUSD=X 现货黄金 → 新浪现货黄金（XAU，gold_spot）日线回退。
+    # yfinance 限流时 `_atr_price` 依赖的 quant_asset_volatility 曾因此 blocked（fail-open 无风控），
+    # 现货黄金 ATR 用新浪 XAU 日线可算（境内直连，与 GC 期金日线波动近似）。
+    if key in ("XAUUSD", "XAU"):
+        key = "XAU"
     # 裸 6 位 A股/ETF 代码规范到 sh/sz 前缀（5/6 开→sh，其余→sz），
     # 否则 A股分支正则 (SH|SZ)\d{6} 不匹配、误入美股分支返回空（如 159915/511010）。
     if re.fullmatch(r"\d{6}", key):
@@ -1958,11 +2058,12 @@ def _asset_hist_closes(asset, days):
     return closes
 
 
-def quant_asset_volatility(asset, window=120):
-    """标的自身日收益标准差（日 std，非年化）。数据不足 -> blocked。
+def quant_asset_volatility(asset, window=120, vol_method="sample"):
+    """标的自身日收益波动率（日 std，非年化）。数据不足 -> blocked。
 
     asset 为行情代码（如 GC=F / QQQ / ^GSPC），取近 window+30 个交易日收盘算日收益 std。
     黄金等商品在 yfinance 限流时回退新浪外盘期货日线，境内可算。
+    vol_method: "sample"（默认，固定样本标准差）| "ewma"（EWMA λ≈0.94）。
     """
     import monte_carlo
     try:
@@ -1970,8 +2071,8 @@ def quant_asset_volatility(asset, window=120):
     except Exception as e:
         return json.dumps({"status": "blocked", "reason": "历史取数失败: %s" % e},
                           ensure_ascii=False)
-    res = monte_carlo.daily_volatility(closes, window=window)
-    log.info("[quant] asset_volatility %s -> %s", asset, res.get("status"))
+    res = monte_carlo.daily_volatility(closes, window=window, vol_method=vol_method)
+    log.info("[quant] asset_volatility %s method=%s -> %s", asset, vol_method, res.get("status"))
     return json.dumps(res, ensure_ascii=False)
 
 

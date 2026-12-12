@@ -36,12 +36,15 @@ def _blocked(reason, **inputs):
     return {"status": "blocked", "reason": reason}
 
 
-def daily_volatility(closes, window=120):
-    """标的自身日收益标准差（日 std，非年化）。数据不足 -> blocked。
+def daily_volatility(closes, window=120, vol_method="sample", ewma_lambda=0.94):
+    """标的自身日收益波动率（日 std，非年化）。数据不足 -> blocked。
 
     closes: 按时间升序的收盘价列表（>= window+1 个）。
+    vol_method: "sample"（默认，固定样本标准差）| "ewma"（EWMA λ≈0.94，纯 numpy）。
     """
     name = "daily_volatility"
+    if vol_method not in ("sample", "ewma"):
+        return _blocked("vol_method 必须 sample|ewma", vol_method=vol_method)
     try:
         a = np.asarray(closes, dtype=float)
     except (ValueError, TypeError) as e:
@@ -55,11 +58,25 @@ def daily_volatility(closes, window=120):
     rets = np.diff(tail) / tail[:-1]
     if not np.all(np.isfinite(rets)):
         return _blocked("收益序列含 NaN/Inf", n=a.size)
-    vol = float(np.std(rets, ddof=1))
+    lam = float(ewma_lambda or 0.94)
+    if vol_method == "ewma":
+        if not (0.8 <= lam < 1.0):
+            return _blocked("ewma_lambda 必须 [0.8,1)", ewma_lambda=ewma_lambda)
+        # EWMA 方差递归 σ²_t = λ·σ²_{t-1} + (1-λ)·r²_t（σ 初始 = 样本方差）
+        v = float(np.var(rets, ddof=1))
+        for r in rets:
+            v = lam * v + (1 - lam) * r * r
+        vol = math.sqrt(v)
+        vol_method_used = "ewma"
+    else:
+        vol = float(np.std(rets, ddof=1))
+        vol_method_used = "sample"
     if not math.isfinite(vol) or vol <= 0:
         return _blocked("零方差（波动为 0）", n=a.size)
-    log.info("[mc:%s] ok vol=%.6f n=%d window=%d", name, vol, a.size, window)
-    return {"status": "ok", "volatility": vol, "n": int(a.size)}
+    log.info("[mc:%s] ok vol=%.6f n=%d window=%d method=%s", name, vol, a.size, window, vol_method_used)
+    return {"status": "ok", "volatility": vol, "n": int(a.size),
+            "vol_method": vol_method_used,
+            "ewma_lambda": (lam if vol_method_used == "ewma" else None)}
 
 
 def _validate_event_shock(event_shock):
@@ -252,7 +269,7 @@ def monte_carlo_price_paths(current_price, volatility, days=7, simulations=10000
                             returns=None, vol_model="hist", jump=None,
                             target_price=None, drift_model="gbm",
                             mean_price=None, reversion_speed=0.1,
-                            reversion_band=None):
+                            reversion_band=None, vol_style="scale"):
     """GBM 全向量化模拟未来价格区间（含增强层）。
 
     current_price : 当前价格（>0）。
@@ -274,6 +291,9 @@ def monte_carlo_price_paths(current_price, volatility, days=7, simulations=10000
     mean_price    : OU 均值回归的长跑均值 μ（>0，drift_model=ou 时必填）。
     reversion_speed: OU 回归速度 θ（0~1/天，drift_model=ou 时生效，默认 0.1）。
     reversion_band: OU 回归带 ±%（>0，可选）：仅用于标注 μ±band 区间，不影响模拟。
+    vol_style    : "scale"（默认，事件波动按整体缩放 σ×(1+(volm-1)·decay)）|
+                   "additive"（事件超额波动按加法式 √(σ²+(volm²-1)·σ²·decay)，
+                   与基线 σ 正交叠加，适合「事件贡献独立方差」情景）。
 
     返回 {"worst_case_5pct","median_50pct","best_case_95pct","probability_up",
           "chart_path","baseline_pct","event_shock_applied"}
@@ -313,6 +333,8 @@ def monte_carlo_price_paths(current_price, volatility, days=7, simulations=10000
             return _blocked("returns 含 NaN/Inf")
     if vol_model not in ("hist", "garch"):
         return _blocked("vol_model 必须 hist|garch", vol_model=vol_model)
+    if vol_style not in ("scale", "additive"):
+        return _blocked("vol_style 必须 scale|additive", vol_style=vol_style)
     jmp = None
     if jump is not None:
         try:
@@ -388,7 +410,11 @@ def monte_carlo_price_paths(current_price, volatility, days=7, simulations=10000
     mu_mat = np.zeros((n, d))                    # 漂移增量
     if shock:
         hit = rng.random(n) < prob               # 每条路径以 prob 触发一次（向量化掩码）
-        scale_mat[hit] = (1 + (volm - 1) * decay_vec)
+        if vol_style == "additive":
+            # 加法式：事件方差与基线 σ² 正交叠加 → √(1+(volm²-1)·decay)
+            scale_mat[hit] = np.sqrt(1 + (volm ** 2 - 1) * decay_vec)
+        else:
+            scale_mat[hit] = (1 + (volm - 1) * decay_vec)
         mu_mat[hit] = drift * decay_vec
     sigv_mat = sig_mat * scale_mat
     # 收益/标准正态：returns 非空走 Bootstrap 历史重采样（含非正态尾部），否则 standard_normal

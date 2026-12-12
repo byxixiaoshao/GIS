@@ -377,25 +377,15 @@ _CORR_TTL = 300  # 黄金/纳指相关性缓存（yfinance 被墙限流 fail-clo
 
 
 def _gold_nasdaq_corr_inner():
-    """黄金(GC=F)/纳指ETF(QQQ) 30 日相关性真实计算（日期交集对齐；不足则 fail-closed）。"""
+    """黄金(GC=F)/纳指ETF(QQQ) 30 日相关性真实计算（T34：统一回退链；不足则 fail-closed）。"""
     import json
     import tools_api
     try:
-        hist = json.loads(tools_api.get_recent_history(["GC=F", "QQQ"], days=60))
-        hs = hist.get("histories") or {}
-        gold, nas = hs.get("GC=F") or [], hs.get("QQQ") or []
-        dates = hist.get("dates") or {}
-        dg, dn = dates.get("GC=F") or [], dates.get("QQQ") or []
-        gold_a, nas_a = gold, nas
-        if (dg and dn and len(dg) == len(gold) and len(dn) == len(nas)):
-            common = sorted(set(dg) & set(dn))[-30:]
-            if len(common) >= 30:
-                gd, nd = dict(zip(dg, gold)), dict(zip(dn, nas))
-                gold_a = [gd[d] for d in common]
-                nas_a = [nd[d] for d in common]
-        if len(gold_a) >= 30 and len(nas_a) >= 30:
-            return json.loads(tools_api.quant_corr_30d(gold_a, nas_a))
-        return {"status": "blocked", "reason": "历史样本不足或交易日不对齐"}
+        r = json.loads(tools_api.get_gold_nasdaq_closes())
+        if r.get("status") != "ok":
+            return {"status": "blocked",
+                    "reason": r.get("reason") or "历史样本不足或交易日不对齐"}
+        return json.loads(tools_api.quant_corr_30d(r["gold"], r["nasdaq"]))
     except Exception as e:
         return {"status": "blocked", "reason": str(e)}
 
@@ -413,20 +403,49 @@ def _gold_nasdaq_corr():
 
 # 关系矩阵 stale-while-revalidate 缓存：TTL 内直接返回缓存，过期立即返回旧值并后台刷新。
 # 页面/接口首访即命中（lifespan 预热），不因每次进 Tab 而冷抓取（用户热启动诉求）。
-_matrix_cache = {"data": None, "ts": 0.0, "refreshing": False}
+# 按 hours 分键：不同窗口各自缓存，window_hours/total/by_region 等不会被上一个窗口污染。
+_matrix_cache = {}
 _MATRIX_TTL = 300  # 5 分钟
+_MATRIX_COLS = "hours INTEGER PRIMARY KEY, data TEXT, ts REAL"
 
 
-# 持久化缓存（tools.db matrix_cache 单行）：重启后首访读旧值快返回 + 后台刷新，
+def _matrix_table(conn):
+    """确保 matrix_cache 存在且按 hours 分键；旧单行结构（id=1）自动迁移。
+
+    旧缓存的窗口取自其 data 内的 window_hours（无则回退 24），不丢失热启动快返回。
+    """
+    conn.execute("CREATE TABLE IF NOT EXISTS matrix_cache(%s)" % _MATRIX_COLS)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(matrix_cache)").fetchall()}
+    if "hours" in cols:
+        return conn
+    row = None
+    try:
+        row = conn.execute("SELECT data, ts FROM matrix_cache WHERE id=1").fetchone()
+    except Exception:
+        row = None
+    conn.execute("DROP TABLE matrix_cache")
+    conn.execute("CREATE TABLE matrix_cache(%s)" % _MATRIX_COLS)
+    if row and row[0]:
+        try:
+            wh = int(json.loads(row[0]).get("window_hours") or 24)
+        except Exception:
+            wh = 24
+        conn.execute("INSERT OR REPLACE INTO matrix_cache(hours,data,ts) VALUES(?,?,?)",
+                     (wh, row[0], row[1]))
+        conn.commit()
+    return conn
+
+
+# 持久化缓存（tools.db matrix_cache，按 hours 分行）：重启后首访读旧值快返回 + 后台刷新，
 # 不因预热未完成而冷算（用户「进 Tab 仍慢」根因：重启后预热期首访冷算 19s）。
-def _load_matrix_cache():
+def _load_matrix_cache(hours=24):
     import tools_api
     try:
         conn = tools_api.get_conn()
         try:
-            conn.execute("CREATE TABLE IF NOT EXISTS matrix_cache("
-                         "id INTEGER PRIMARY KEY CHECK(id=1), data TEXT, ts REAL)")
-            row = conn.execute("SELECT data, ts FROM matrix_cache WHERE id=1").fetchone()
+            _matrix_table(conn)
+            row = conn.execute("SELECT data, ts FROM matrix_cache WHERE hours=?",
+                              (hours,)).fetchone()
             if row and row["data"]:
                 return json.loads(row["data"]), float(row["ts"] or 0)
         finally:
@@ -436,16 +455,15 @@ def _load_matrix_cache():
     return None, 0.0
 
 
-def _save_matrix_cache(data):
+def _save_matrix_cache(hours, data):
     import tools_api
     try:
         conn = tools_api.get_conn()
         try:
-            conn.execute("CREATE TABLE IF NOT EXISTS matrix_cache("
-                         "id INTEGER PRIMARY KEY CHECK(id=1), data TEXT, ts REAL)")
-            conn.execute("INSERT INTO matrix_cache(id,data,ts) VALUES(1,?,?) "
-                         "ON CONFLICT(id) DO UPDATE SET data=excluded.data, ts=excluded.ts",
-                         (json.dumps(data), time.time()))
+            _matrix_table(conn)
+            conn.execute("INSERT INTO matrix_cache(hours,data,ts) VALUES(?,?,?) "
+                         "ON CONFLICT(hours) DO UPDATE SET data=excluded.data, ts=excluded.ts",
+                         (hours, json.dumps(data), time.time()))
             conn.commit()
         finally:
             conn.close()
@@ -458,9 +476,8 @@ def _clear_matrix_cache():
     try:
         conn = tools_api.get_conn()
         try:
-            conn.execute("CREATE TABLE IF NOT EXISTS matrix_cache("
-                         "id INTEGER PRIMARY KEY CHECK(id=1), data TEXT, ts REAL)")
-            conn.execute("DELETE FROM matrix_cache WHERE id=1")
+            _matrix_table(conn)
+            conn.execute("DELETE FROM matrix_cache")
             conn.commit()
         finally:
             conn.close()
@@ -470,9 +487,7 @@ def _clear_matrix_cache():
 
 def _invalidate_matrix():
     """watchlist 变更后失效关系矩阵缓存（内存 + 持久化都清，下次请求重新计算）。"""
-    _matrix_cache["data"] = None
-    _matrix_cache["ts"] = 0.0
-    _matrix_cache["refreshing"] = False
+    _matrix_cache.clear()
     _clear_matrix_cache()
 
 
@@ -517,6 +532,9 @@ def _compute_matrix(hours, watched):
             "total": ev.get("total", 0),
             "tag_counts": ev.get("tag_counts") or {},
             "by_region": ev.get("by_region") or {},
+            # T29：计数之外的事件明细与每类最新标题（同窗口，数据已在库）
+            "items": ev.get("items") or [],
+            "top_titles": ev.get("top_titles") or {},
         },
         "volatility": {"vix": vol.get("vix"), "vix_change_pct": vol.get("vix_change_pct")},
         "markets": {"indices": mk.get("indices") or []},
@@ -527,11 +545,12 @@ def _refresh_matrix(hours):
     """后台刷新关系矩阵缓存（stale-while-revalidate 的刷新线程；成功后写持久化）。"""
     try:
         data = _compute_matrix(hours, None)
-        _matrix_cache["data"] = data
-        _matrix_cache["ts"] = time.time()
-        _save_matrix_cache(data)
+        _matrix_cache[hours] = {"data": data, "ts": time.time(), "refreshing": False}
+        _save_matrix_cache(hours, data)
     finally:
-        _matrix_cache["refreshing"] = False
+        slot = _matrix_cache.get(hours)
+        if slot:
+            slot["refreshing"] = False
 
 
 def relationship_matrix(hours=24, watched=None):
@@ -547,26 +566,23 @@ def relationship_matrix(hours=24, watched=None):
     """
     if watched is not None:
         return _compute_matrix(hours, watched)
+    hours = int(hours)
     now = time.time()
-    cache = _matrix_cache
-    if cache["data"] is not None:
-        if now - cache["ts"] < server_config.get("cache.relationship_ttl_sec", _MATRIX_TTL):
-            return cache["data"]
-        if not cache.get("refreshing"):
-            cache["refreshing"] = True
+    slot = _matrix_cache.get(hours) or {}
+    if slot.get("data") is not None:
+        if now - slot["ts"] < server_config.get("cache.relationship_ttl_sec", _MATRIX_TTL):
+            return slot["data"]
+        if not slot.get("refreshing"):
+            slot["refreshing"] = True
             threading.Thread(target=_refresh_matrix, args=(hours,), daemon=True).start()
-        return cache["data"]
+        return slot["data"]
     # 内存无缓存（重启后首访）：读持久化旧值快返回 + 后台刷新，避免预热期冷算。
-    dbdata, dbts = _load_matrix_cache()
+    dbdata, dbts = _load_matrix_cache(hours)
     if dbdata is not None:
-        cache["data"] = dbdata
-        cache["ts"] = dbts
-        if not cache.get("refreshing"):
-            cache["refreshing"] = True
-            threading.Thread(target=_refresh_matrix, args=(hours,), daemon=True).start()
+        _matrix_cache[hours] = {"data": dbdata, "ts": dbts, "refreshing": True}
+        threading.Thread(target=_refresh_matrix, args=(hours,), daemon=True).start()
         return dbdata
     data = _compute_matrix(hours, None)
-    cache["data"] = data
-    cache["ts"] = now
-    _save_matrix_cache(data)
+    _matrix_cache[hours] = {"data": data, "ts": now, "refreshing": False}
+    _save_matrix_cache(hours, data)
     return data

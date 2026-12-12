@@ -111,10 +111,11 @@ DEFAULT_QUERIES = {
         "keywords": ("gold Fed inflation Nvidia Powell tariff war China"),
         "max_per_source": 8,
     },
-    # 股市：美股 + A股代码（美股用新浪 gb_，A股用新浪 sh/sz）
+    # 股市：美股 + A股 + 港股代码（美股用新浪 gb_，A股用新浪 sh/sz，港股用新浪 rt_hk）
     "stock": {
         "us": ["nvda", "aapl", "msft", "tsla", "amzn", "googl", "meta", "amd"],
         "cn": ["sh600519", "sz300750", "sh601318"],
+        "hk": ["00700", "09988", "HSI"],
     },
     # 黄金：现货 + 国内黄金ETF 代理
     "gold": {"spot_symbol": "XAU", "etf": "sh518880"},
@@ -467,6 +468,26 @@ def _session_marker(symbol):
             "market": None, "market_label": None}
 
 
+def _write_px_cache(key, value):
+    """写 tools_api 的 cache 表（px_* 键）——T37②：MCP 取到价即落 cache，供直连进程
+    在 TTL 内读缓存（修 T19 只修一半，让跨进程共享真正成立）。尽力而为，绝不抛异常。"""
+    try:
+        import json as _j
+        import sqlite3 as _sq
+        import time as _t
+        db = os.path.join(ROOT, "data", "tools.db")
+        conn = _sq.connect(db, timeout=10)
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT, ts REAL)")
+            conn.execute("INSERT OR REPLACE INTO cache (key,value,ts) VALUES (?,?,?)",
+                         (key, _j.dumps(value, ensure_ascii=False), _t.time()))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        log.debug("px_cache 写失败 %s: %s", key, e)
+
+
 def _sina_date_of(key, p):
     """从新浪 hq_str 原始字段取数据时点（'YYYY-MM-DD'），取不到返回 None（不伪造）。
 
@@ -489,6 +510,21 @@ def _sina_date_of(key, p):
     return None
 
 
+_NET_MOD = None
+
+
+def _net():
+    """惰性加载 monitor/net（统一 HTTP 层，双等级回退），避免顶部 import 失败。"""
+    global _NET_MOD
+    if _NET_MOD is None:
+        import sys as _s
+        _m = os.path.join(ROOT, "monitor")
+        if _m not in _s.path:
+            _s.path.insert(0, _m)
+        _NET_MOD = __import__("net")
+    return _NET_MOD
+
+
 def fetch_stock(us=None, cn=None, hk=None):
     """客观抓取股票/ETF 实时报价，返回 [{symbol,name,price,change_pct}]。
 
@@ -497,12 +533,12 @@ def fetch_stock(us=None, cn=None, hk=None):
     """
     us = us if us is not None else DEFAULT_QUERIES["stock"]["us"]
     cn = cn if cn is not None else DEFAULT_QUERIES["stock"]["cn"]
+    hk = hk if hk is not None else DEFAULT_QUERIES["stock"]["hk"]
     codes = [f"gb_{s}" for s in us] + list(cn)
     try:
-        r = creq.get(_apiconfig().get("sina", "realtime_url", "https://hq.sinajs.cn/list=") + ",".join(codes),
-                     headers=HDR, impersonate="chrome", timeout=TIMEOUT)
+        r = _net().get(_apiconfig().get("sina", "realtime_url", "https://hq.sinajs.cn/list=") + ",".join(codes),
+                       headers=HDR, timeout=TIMEOUT, source_key="stock-sina")
         r.encoding = "gbk"
-        _record_health("stock-sina", True)
     except Exception as e:
         _record_health("stock-sina", False, e)
         raise
@@ -523,27 +559,39 @@ def fetch_stock(us=None, cn=None, hk=None):
                         "price": price, "change_pct": pct,
                         **_session_marker(key.replace("gb_", "").upper()),
                         "as_of": _sina_date_of(key, p)})
+            if key.startswith("gb_"):
+                _write_px_cache("px_us_" + key.replace("gb_", "").upper(),
+                                {"price": price, "name": name})
+            else:
+                _write_px_cache("px_cn_" + key,
+                                {"price": price, "prev": prev, "name": name})
         except (ValueError, IndexError):
             continue
     # T10 港股：rt_hkXXXXX 单独请求（格式不同）。代码可裸 5 位（自动补 hk）。
     if hk:
         hk_codes = [c if str(c).startswith("hk") else "hk" + str(c) for c in hk]
         try:
-            rh = creq.get(_apiconfig().get("sina", "realtime_url", "https://hq.sinajs.cn/list=") + ",".join(hk_codes),
-                          headers=HDR, impersonate="chrome", timeout=TIMEOUT)
+            rh = _net().get(_apiconfig().get("sina", "realtime_url", "https://hq.sinajs.cn/list=") + ",".join(hk_codes),
+                            headers=HDR, timeout=TIMEOUT, source_key="stock-sina-hk")
             rh.encoding = "gbk"
-            _record_health("stock-sina-hk", True)
             for line in rh.text.strip().split("\n"):
                 if '"' not in line:
                     continue
                 p = line.split('"')[1].split(",")
                 try:
                     # rt_hk: [0]=EN,[1]=中文名,[2]=昨收,[6]=最新,[8]=涨跌幅
-                    _sym = line.split("hq_str_")[-1].split("=")[0].replace("hk", "") + ".HK"
+                    # T31：新浪港股 key 实为 hk00700 / hkHSI（也可能是 rt_hk 前缀），
+                    # 两种都剥掉后再加 .HK，否则指数会多出前缀
+                    _key = line.split("hq_str_")[-1].split("=")[0]
+                    _code = _key[2:] if _key.startswith("hk") else _key.replace("rt_hk", "", 1)
+                    _sym = _code + ".HK"
                     out.append({"symbol": _sym,
                                 "name": p[1] or p[0], "price": float(p[6]), "change_pct": float(p[8]),
                                 **_session_marker(_sym),
                                 "as_of": _sina_date_of(line.split("hq_str_")[-1].split("=")[0], p)})
+                    _write_px_cache("px_hk_hk" + _sym.split(".")[0].zfill(5),
+                                    {"price": float(p[6]), "prev": float(p[2]),
+                                     "name": p[1] or p[0]})
                 except (ValueError, IndexError):
                     continue
         except Exception as e:
@@ -715,7 +763,8 @@ def fetch_trade(op, **kw):
             if err:
                 return err
             return _te.open_position(aid, kw.get("symbol"), kw.get("side"),
-                                     kw.get("qty"), leverage=kw.get("leverage"))
+                                     kw.get("qty"), leverage=kw.get("leverage"),
+                                     sl_price=kw.get("sl_price"), tp_price=kw.get("tp_price"))
         if op == "close":
             acc = _te.get_active_account(kw.get("mode"))  # T18：按 mode 取轨
             if not acc:
@@ -806,10 +855,31 @@ def fetch_relationship_matrix(hours=24, watched=None):
         return {"status": "error", "reason": str(e)}
 
 
+_TE_MOD = None
+
+
+def _trade_engine():
+    """monitor/trade_engine 延迟导入（带模块级缓存，供 MC 存档落库）。"""
+    global _TE_MOD
+    if _TE_MOD is None:
+        import importlib.util as _ilu
+        import sys as _sys
+        _tp = os.path.join(ROOT, "monitor", "trade_engine.py")
+        _mon_dir = os.path.join(ROOT, "monitor")
+        if _mon_dir not in _sys.path:
+            _sys.path.insert(0, _mon_dir)
+        _spec = _ilu.spec_from_file_location("_trade_engine", _tp)
+        _TE_MOD = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_TE_MOD)
+    return _TE_MOD
+
+
 def fetch_monte_carlo(asset="GC=F", days=7, simulations=10000, current_price=None,
                       event_shock=None, render_chart=0, use_fedwatch=0,
                       target_price=None, drift_model="gbm",
-                      mean_price=None, reversion_speed=0.1, reversion_band=None):
+                      mean_price=None, reversion_speed=0.1, reversion_band=None,
+                      vol_method="sample", window=120, vol_model="hist",
+                      jump=None, vol_style="scale"):
     """概率推演（Monte Carlo，确定性非 LLM）：取标的当前价 + 自身日波动率 → 概率区间。
 
     复用 monitor/tools_api（取价 + quant_asset_volatility）+ monitor/monte_carlo
@@ -817,6 +887,11 @@ def fetch_monte_carlo(asset="GC=F", days=7, simulations=10000, current_price=Non
     fail-closed：数据不足/参数非法返回 blocked，绝不估算。
     event_shock: {"prob","drift_shift","vol_multiplier"}（LLM 提议的事件冲击假设）。
     target_price/drift_model/mean_price/reversion_speed/reversion_band: T3 目标价 + T4 均值回归。
+    vol_method: "sample"（默认）| "ewma"（EWMA λ≈0.94），波动率估计方法。
+    window: 波动率估计窗口（交易日数，默认 120）。
+    vol_model: "hist"（默认）| "garch"（GARCH(1,1)，需真实日收益；失败回退 hist 不 blocked）。
+    jump: {"lambda","jump_mean","jump_std"} 或 None（默认关）：泊松跳跃叠加。
+    vol_style: "scale"（默认，整体缩放）| "additive"（事件超额波动加法式）。
     """
     # 0/None 均视作「未设」（与 current_price=0=自动 的哨兵约定一致，mcp 层也传 0）
     if not target_price:
@@ -866,7 +941,7 @@ def fetch_monte_carlo(asset="GC=F", days=7, simulations=10000, current_price=Non
     if not price:
         return {"status": "blocked", "reason": "当前价取不到（数据源限流/休市），不伪造"}
     try:
-        vol = _json.loads(_tools.quant_asset_volatility(asset, window=120))
+        vol = _json.loads(_tools.quant_asset_volatility(asset, window=window, vol_method=vol_method))
     except Exception as e:
         return {"status": "blocked", "reason": "波动率失败: %s" % e}
     if vol.get("status") != "ok":
@@ -890,19 +965,38 @@ def fetch_monte_carlo(asset="GC=F", days=7, simulations=10000, current_price=Non
                 event_shock = _es
         except Exception as e:
             fedwatch_info = {"error": "fedwatch 取数失败: %s" % e}
+    # garch 需真实日收益（quant_asset_returns，Bootstrap 重采样源）；取不到则回退 hist
+    returns = None
+    if vol_model == "garch":
+        try:
+            _rr = _json.loads(_tools.quant_asset_returns(asset))
+            if _rr.get("status") == "ok":
+                returns = _rr.get("returns")
+        except Exception as e:
+            log.warning("garch returns 取数失败: %s", e)
     try:
         r = _mc.monte_carlo_price_paths(price, vol["volatility"], days=days,
                                         simulations=simulations, event_shock=event_shock,
                                         render_chart=render_chart, title=str(asset),
                                         target_price=target_price, drift_model=drift_model,
                                         mean_price=mean_price, reversion_speed=reversion_speed,
-                                        reversion_band=reversion_band)
+                                        reversion_band=reversion_band, returns=returns,
+                                        vol_model=vol_model, jump=jump, vol_style=vol_style)
     except Exception as e:
         return {"status": "error", "reason": "模拟失败: %s" % e}
     if fedwatch_info:
         if isinstance(r, dict):
             r = dict(r)
             r["fedwatch"] = fedwatch_info
+    # T32：ok 结果落库 mc_predictions，供事后回填 actual_price 与校准对比（尽力而为，不影响返回）
+    try:
+        if isinstance(r, dict) and r.get("probability_up") is not None:
+            _trade_engine().save_mc_prediction(str(asset), days, {
+                "current_price": price, "p5": r.get("worst_case_5pct"),
+                "p50": r.get("median_50pct"), "p95": r.get("best_case_95pct"),
+                "probability_up": r.get("probability_up")})
+    except Exception as e:
+        log.debug("mc_predictions 存档失败: %s", e)
     return r
 
 
@@ -1071,9 +1165,26 @@ def _hit_geo(title_lower):
 
 def _rss_items(url, limit):
     """curl_cffi 拉 RSS 正文 + feedparser 解析（裸 feedparser 会用无 UA 的
-    urllib，常被 403，且对异常响应静默产出 0 条）。"""
-    r = creq.get(url, headers={"User-Agent": UA}, impersonate="chrome",
-                 timeout=TIMEOUT)
+    urllib，常被 403，且对异常响应静默产出 0 条）。
+
+    海外源（federalreserve.gov / ecb / boj 等）偶发连接被对端重置（curl 56，GFW/对方反爬），
+    故对**网络异常**有限退避重试（共 3 次，2s/5s）；解析失败（bozo）不重试（数据问题，重试无益）。
+    """
+    import time as _t
+    r = None
+    last_err = None
+    for attempt in range(3):
+        try:
+            r = creq.get(url, headers={"User-Agent": UA}, impersonate="chrome",
+                          timeout=TIMEOUT)
+            last_err = None
+            break
+        except Exception as e:
+            last_err = e
+            if attempt < 2:
+                _t.sleep((2, 5)[attempt])
+    if last_err is not None:
+        raise last_err
     d = feedparser.parse(r.content)
     if getattr(d, "bozo", False) and not d.entries:
         raise ValueError("rss 解析失败 bozo=%r" % getattr(d, "bozo", ""))

@@ -254,4 +254,11 @@ def write_md(domain, extra, raw, summary, a):
 
 
 if __name__ == "__main__":
+    import os as _os
+    import sys as _sys
+    _MON = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))), "monitor")
+    if _MON not in _sys.path:
+        _sys.path.insert(0, _MON)
+    from license_notice import print_license_notice
+    print_license_notice()
     main()

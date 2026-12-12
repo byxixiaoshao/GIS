@@ -30,3 +30,13 @@ cache/
 # .git 由 git 自身管理无需处理；.gitignore 本身必须保留（可提交）。
 .*
 !.gitignore
+
+# vibe 数据短视频（本地工程：BGM/成品/分镜，与公共仓库无关，不入库）
+vibe/
+
+# 本地测试 / AI 记忆 prompt / 手写方案与周报（公共仓库不需要）
+test/
+graph_memory_prompt.md
+AGENT/MCP工具优化建议.md
+AGENT/VibeVideo集成方案.md
+AGENT/周报-*.md

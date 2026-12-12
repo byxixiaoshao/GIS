@@ -63,7 +63,14 @@ def policy_events(keywords: str = "", hours: int = 24, max_per_source: int = 12,
                                     max_per_source=max_per_source)
     out = {"count": len(events), "events": events}
     if analyze and events:
-        out["analysis"] = sa.PolicyAgent().analyze_policy(events)
+        ans = sa.PolicyAgent().analyze_policy(events)
+        out["analysis"] = ans
+        # T28：区分 AI 解读与规则降级，并给出降级原因（缺配置/调用失败）
+        degraded = [a for a in ans if a.get("degraded")]
+        out["analysis_mode"] = "ai" if not degraded else "rule_based"
+        if degraded:
+            reasons = sorted({a.get("degraded_reason") for a in degraded if a.get("degraded_reason")})
+            out["analysis_degraded_reason"] = ", ".join(reasons) or "unknown"
     return _envelope(out, len(events), 1)
 
 
@@ -75,25 +82,37 @@ def news(keywords: str = "", max_per_source: int = 8,
     keywords: 关键词过滤（留空用默认）。summarize: 是否附客观总结（默认 False）。
     """
     items = ce.fetch_news(keywords=keywords or None, max_per_source=max_per_source)
-    out = {"count": len(items), "items": items}
-    if summarize and items:
-        out["summary"] = sa.DomainSummarizer("news", ai_summary=True).run(items)["summary"]
-    return _envelope(out, len(items), 1)
+    # T30：每条标题套规则标签（国别/资产/事件类型，keyword 判定非 AI）
+    labeled = []
+    for it in items:
+        row = dict(it)
+        row["labels"] = sa._label_item(it.get("title"))
+        labeled.append(row)
+    out = {"count": len(labeled), "items": labeled}
+    if summarize and labeled:
+        res = sa.DomainSummarizer("news", ai_summary=True).run(labeled)
+        out["summary"] = res["summary"]
+        out["labels"] = res["labels"]
+        out["summary_mode"] = res.get("summary_mode", "")
+    return _envelope(out, len(labeled), 1)
 
 
 @mcp.tool()
-def stock(symbols: str = "", codes: str = "") -> dict:
+def stock(symbols: str = "", codes: str = "", hk: str = "") -> dict:
     """股票/ETF 实时行情。symbols=美股代码(逗号分隔，如 nvda,aapl)；
-    codes=A股代码(逗号分隔，如 sh600519)。留空用默认组合。
-    无效代码会被源静默跳过：缺失的请求代码以 missing_symbols 列出，勿当作零值。"""
+    codes=A股代码(逗号分隔，如 sh600519)；hk=港股代码/指数(逗号分隔，如 00700,HSI)。
+    留空用默认组合。无效代码会被源静默跳过：缺失的请求代码以 missing_symbols 列出，勿当作零值。"""
     us = [s.strip() for s in symbols.split(",")] if symbols else None
     cn = [c.strip() for c in codes.split(",")] if codes else None
+    hkc = [x.strip() for x in hk.split(",")] if hk else None
     try:
-        quotes = ce.fetch_stock(us=us, cn=cn)
+        quotes = ce.fetch_stock(us=us, cn=cn, hk=hkc)
     except Exception as e:
         return _envelope({"quotes": [], "error": str(e)}, 0, 1)
     out = {"quotes": quotes}
-    req = [s.upper() for s in (us or [])] + [c.upper() for c in (cn or [])]
+    # 港股 symbol 由新浪返回为 00700.HK 形式，比对时补回后缀
+    req = ([s.upper() for s in (us or [])] + [c.upper() for c in (cn or [])]
+           + [x.upper() + ".HK" for x in (hkc or [])])
     got = {q["symbol"].upper() for q in quotes}
     missing = [s for s in req if s not in got]
     if missing:
@@ -195,7 +214,9 @@ def monte_carlo(asset: str = "GC=F", days: int = 7, simulations: int = 10000,
                 vol_multiplier: float = 1, render_chart: int = 0, use_fedwatch: int = 0,
                 target_price: float = 0, drift_model: str = "gbm",
                 mean_price: float = 0, reversion_speed: float = 0.1,
-                reversion_band: float = 0) -> dict:
+                reversion_band: float = 0, vol_method: str = "sample",
+                window: int = 120, vol_model: str = "hist", jump: str = "",
+                vol_style: str = "scale") -> dict:
     """概率推演（Monte Carlo，确定性非 LLM）：未来价格区间 + 上涨概率。
 
     给定标的（默认黄金 GC=F；也支持 sh510300、NVDA 等股票/基金），自动取当前价 +
@@ -210,9 +231,25 @@ def monte_carlo(asset: str = "GC=F", days: int = 7, simulations: int = 10000,
     drift_model: "gbm"（默认）| "ou"（均值回归，T4，需 mean_price>0）。
     mean_price: OU 长跑均值 μ（>0）；reversion_speed: 回归速度 θ（0~1/天，默认 0.1）。
     reversion_band: OU 回归带 ±%（>0，仅标注，不影响模拟）。
+    vol_method: "sample"（默认）| "ewma"（EWMA λ≈0.94），波动率估计方法。
+    window: 波动率估计窗口（交易日数，默认 120）。
+    vol_model: "hist"（默认）| "garch"（GARCH(1,1)，自动取真实日收益；拟合失败回退 hist）。
+    jump: 泊松跳跃叠加的 JSON 字符串（如 {"lambda":0.02,"jump_mean":-0.03,"jump_std":0.02}），
+          默认空=关闭；非法 JSON 返回 blocked。
+    vol_style: "scale"（默认，事件波动整体缩放）| "additive"（事件超额波动加法式 √(σ²+(volm²-1)σ²·decay)）。
     """
     days = max(1, min(int(days or 7), 365))
     simulations = max(1, min(int(simulations or 10000), 1000000))
+    jmp = None
+    if str(jump or "").strip():
+        try:
+            import json as _json
+            _j = _json.loads(str(jump))
+        except Exception as e:
+            return _envelope({"error": "jump 非法 JSON: %s" % str(e)[:120]}, 0, 1)
+        if not isinstance(_j, dict):
+            return _envelope({"error": "jump 必须为 JSON 对象"}, 0, 1)
+        jmp = _j
     shock = None
     if float(prob or 0) or float(drift_shift or 0) or abs(float(vol_multiplier or 1) - 1) > 1e-9:
         shock = {"prob": float(prob or 0), "drift_shift": float(drift_shift or 0),
@@ -225,7 +262,11 @@ def monte_carlo(asset: str = "GC=F", days: int = 7, simulations: int = 10000,
                                 drift_model=str(drift_model or "gbm"),
                                 mean_price=(float(mean_price) if float(mean_price or 0) > 0 else None),
                                 reversion_speed=float(reversion_speed or 0.1),
-                                reversion_band=(float(reversion_band) if float(reversion_band or 0) > 0 else None))
+                                reversion_band=(float(reversion_band) if float(reversion_band or 0) > 0 else None),
+                                vol_method=str(vol_method or "sample"),
+                                window=max(20, int(window or 120)),
+                                vol_model=str(vol_model or "hist"),
+                                jump=jmp, vol_style=str(vol_style or "scale"))
     except Exception as e:
         return _envelope({"error": str(e)[:160]}, 0, 1)
     if isinstance(d, dict) and d.get("status") in ("error", "blocked"):
@@ -294,6 +335,15 @@ def macro_cycle(economies: str = "us,eu,jp,cn", with_curves: bool = False, rende
     return _envelope(d, ok, 1)
 
 
+def _te():
+    """monitor/trade_engine 延迟导入（经验微图工具用）：MCP 宿主以绝对路径启动本脚本，monitor 目录需先入 sys.path。"""
+    _mon = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "monitor")
+    if _mon not in sys.path:
+        sys.path.insert(0, _mon)
+    import trade_engine
+    return trade_engine
+
+
 def _trade_envelope(data):
     """交易工具信封：保留 trade_engine 给出的 status（ok/blocked + reason），补 fetched_at。"""
     status = data.get("status", "blocked") if isinstance(data, dict) else "blocked"
@@ -310,6 +360,7 @@ def sim_trade(action: Literal["open", "close", "summary", "detail", "sim_round_s
               symbol: Optional[str] = None, side: Optional[str] = None,
               qty: Optional[float] = None, leverage: Optional[int] = None,
               profit_target_ratio: Optional[float] = None,
+              sl_price: Optional[float] = None, tp_price: Optional[float] = None,
               position_id: Optional[int] = None, close_all: bool = False,
               instruction: Optional[str] = None,
               in_seconds: Optional[float] = None, trigger_at: str = "",
@@ -343,12 +394,119 @@ def sim_trade(action: Literal["open", "close", "summary", "detail", "sim_round_s
         condition = cond
     return _trade_envelope(ce.fetch_trade(
         action, mode=mode, symbol=symbol, side=side, qty=qty, leverage=leverage,
-        profit_target_ratio=profit_target_ratio, position_id=position_id, close_all=close_all,
+        profit_target_ratio=profit_target_ratio, sl_price=sl_price, tp_price=tp_price,
+        position_id=position_id, close_all=close_all,
         instruction=instruction, in_seconds=(float(in_seconds) if in_seconds else None),
         trigger_at=trigger_at or None, condition=condition or None, title=title or None,
         poll_interval=int(poll_interval), timeout_sec=int(timeout_sec), timeout_action=timeout_action or "silent",
         status=status or "", task_id=task_id))
 
 
+@mcp.tool()
+def mcp_save_experience_graph(event_title: str, graph_json: str) -> dict:
+    """保存经验微图（模拟盘复盘因果链图谱，写入 trade.db 的 experience_graphs 表）。
+
+    event_title: 事件标题，如「美国9月核心CPI超预期」。
+    graph_json: 标准 JSON 字符串，必须含 trigger_event / transmission_chain
+      （非空列表，每项含 node/relation/target）/ core_lesson，可选 is_hard_rule。
+    非法 JSON 或结构不符 → blocked invalid_graph:<原因>（不写入、不静默，fail-closed）。
+    仅模拟盘复盘 / ReflectionAgent / 决策链调用，不构成真实投资建议。
+    """
+    return _trade_envelope(_te().save_experience_graph(event_title, graph_json))
+
+
+@mcp.tool()
+def mcp_get_relevant_graphs(keyword: str, limit: int = 10) -> dict:
+    """按关键词检索经验微图（大小写不敏感，event_title / graph_json LIKE 匹配）。
+
+    keyword: 必填；空 → blocked invalid_keyword。无命中 → graphs 为空数组（不编造图谱）。
+    返回按 created_at 倒序的 [{id, event_title, graph_json, created_at}]。
+    """
+    return _trade_envelope(_te().get_relevant_graphs(keyword, limit))
+
+
+@mcp.tool()
+def health() -> dict:
+    """数据源健康快照（与 WebUI /sources 同源，只读）。
+
+    返回全部信息源的健康记录（source/status/reason/updated_at/age_sec/stale）
+    + 仍应告警的失败源 snapshot；与 WebUI 健康看板同一 source_health 数据。
+    """
+    try:
+        _mon = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "monitor")
+        if _mon not in sys.path:
+            sys.path.insert(0, _mon)
+        import source_health as _sh
+        rows = _sh.all_rows()
+        snap = _sh.snapshot()
+        return _envelope({"rows": rows, "snapshot": snap,
+                          "ok": sum(1 for r in rows if r["status"] == "ok" and not r["stale"]),
+                          "error": sum(1 for r in rows if r["status"] == "error" and not r["stale"]),
+                          "stale": sum(1 for r in rows if r["stale"])},
+                         1 if rows else 0, 1)
+    except Exception as e:
+        return _envelope({"error": str(e)[:160]}, 0, 1)
+
+
+# ---------------- vibe 数据短视频（INTEGRATION v2，画面数字=只读真值） ----------------
+def _vibe_pipeline():
+    """延迟导入 vibe/engine/pipeline：MCP 宿主以绝对路径启动本脚本，工作区根目录需先入 sys.path。"""
+    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
+    import vibe.engine.pipeline as _pipe
+    return _pipe
+
+
+@mcp.tool()
+def vibe_preview(topic: str = "gold_rate", moments: str = "", out_dir: str = "") -> dict:
+    """数据短视频抽帧预览（秒级，不渲染全片）。
+
+    topic: 预设主题（当前 gold_rate：黄金 3729 与加息 80.4%）。moments: 逗号分隔的抽帧秒（留空自动取 10%/50%/90% 处）。
+    out_dir: 输出目录（留空 /tmp/vibe_preview）。返回 {status, topic, end, frames:[{t,path}], out_dir}。
+    画面数字来自只读真值；未知主题或数据不足 → blocked（fail-closed，不估算）。
+    """
+    out = _vibe_pipeline().preview(topic, moments, out_dir)
+    ok = 1 if out.get("status") == "ok" else 0
+    return _envelope(out, ok, 1)
+
+
+@mcp.tool()
+def vibe_render(topic: str = "gold_rate", duration: int = 0, fps: int = 60,
+                bgm: str = "", bgm_db: float = -8.0, sfx: int = 1, out: str = "") -> dict:
+    """提交数据短视频后台渲染任务（确定性，画面数字=只读真值）。
+
+    topic: 预设主题（当前 gold_rate）。duration: 目标时长秒（0=按内容自适应；10 秒起）。
+    fps: 30|60（默认 60，其它值归一到 30/60）。bgm: BGM 路径（留空用默认 Experience.mp3）。
+    bgm_db: BGM 音量 dB（默认 -8，clamp [-24,0]）。sfx: 1=加音效（默认），0=纯 BGM。
+    out: 输出路径（留空 vibe/outputs/<topic>_<时间戳>_final.mp4，不覆盖旧成品）。立即返回 {task_id}，用 vibe_status 查询。
+    """
+    fps = 60 if int(fps) >= 60 else 30
+    db = max(-24.0, min(0.0, float(bgm_db)))
+    task_id = _vibe_pipeline().submit(topic=topic, duration=int(duration), fps=fps,
+                                      bgm=bgm, bgm_db=db, sfx=int(sfx), out=out)
+    return _envelope({"task_id": task_id, "topic": topic, "fps": fps, "bgm_db": db,
+                      "note": "任务后台运行，用 vibe_status 查询"}, 1, 1)
+
+
+@mcp.tool()
+def vibe_status(task_id: str = "") -> dict:
+    """查询 vibe 渲染任务状态。
+
+    task_id: 任务 id（留空列出全部任务）。返回 {status, tasks:{task_id:{status,progress,log,out,topic,elapsed,eta}}}；
+    task_id 不存在 → blocked。
+    """
+    out = _vibe_pipeline().status(task_id)
+    ok = 1 if out.get("status") == "ok" else 0
+    return _envelope(out, ok, 1)
+
+
 if __name__ == "__main__":
+    import os as _os
+    import sys as _sys
+    _MON = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))), "monitor")
+    if _MON not in _sys.path:
+        _sys.path.insert(0, _MON)
+    from license_notice import print_license_notice
+    print_license_notice()
     mcp.run()

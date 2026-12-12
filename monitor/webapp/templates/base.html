@@ -102,6 +102,7 @@
           {{ item('/factors', 'factors', 'i-radar', '多因子雷达') }}
           {{ item('/macro-cycle', 'macro-cycle', 'i-cycle', '宏观周期') }}
           {{ item('/sim-trade', 'sim-trade', 'i-stock', '高压生存与推演') }}
+          {{ item('/trade-journal', 'trade-journal', 'i-radar', 'AI 交易日记') }}
           {{ item('/detail', 'detail', 'i-detail', '标的详情') }}
           {{ item('/perf', 'perf', 'i-gauge', '性能监控') }}
           {{ item('/sources', 'sources', 'i-warn', '数据源健康') }}
@@ -145,19 +146,6 @@
         <div class="page-actions">{% block page_actions %}{% endblock %}</div>
       </header>
 
-      {% set _warns = source_warnings() %}
-      {% if _warns %}
-      <details class="alert">
-        <summary>
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><use href="#i-warn"/></svg>
-          <span class="alert-text" title="{{ _warns[0].source }}：{{ _warns[0].reason }}">{{ _warns|length }} 个数据源暂时不可达 · {{ _warns[0].source }}：{{ _warns[0].reason }}</span>
-        </summary>
-        <ul>
-          {% for w in _warns %}<li>{{ w.source }}：{{ w.reason }}</li>{% endfor %}
-        </ul>
-      </details>
-      {% endif %}
-
       {% block content %}{% endblock %}
     </main>
   </div>
@@ -179,6 +167,22 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><use href="#i-more"/></svg>更多
     </button>
   </nav>
+</div>
+
+<div class="alert-modal" id="license-modal" aria-hidden="true">
+  <div class="alert-modal__panel" role="dialog" aria-modal="true" aria-label="AGPL v3 授权声明">
+    <header class="alert-modal__head">
+      <span class="alert-modal__title">AGPL v3 授权声明</span>
+      <span class="alert-modal__count"></span>
+      <button class="alert-modal__close" type="button" data-action="license-close" aria-label="关闭声明弹窗">✕</button>
+    </header>
+    <div class="alert-modal__list">
+      <p class="license-notice">本项目遵循 AGPL v3 开源协议，未经授权禁止商用。若您是通过其他渠道购买进行使用，建议立刻退款并从 GitHub 原作者仓库进行获取。</p>
+    </div>
+    <footer class="alert-modal__foot">
+      <button class="btn" type="button" data-action="license-confirm">我知道了</button>
+    </footer>
+  </div>
 </div>
 
 <div class="alert-modal" id="alert-modal" aria-hidden="true">

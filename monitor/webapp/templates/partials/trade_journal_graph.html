@@ -1,0 +1,44 @@
+<section class="journal">
+  <header class="journal-head">
+    <div class="journal-head__meta">
+      <span class="journal-title">因果链教训图谱</span>
+      <span class="journal-count">{% if graph_count %}（{{ graph_count }} 条经验图谱）{% else %}（暂无经验图谱）{% endif %}</span>
+      <span class="journal-hint">点击节点高亮邻居 · 拖拽 / 滚轮调整布局 · 触发为橙色 · 因为灰 · 果为紫</span>
+    </div>
+    {% if graphs %}
+    <button class="btn btn--ghost journal-summary-btn" type="button" data-action="journal-summary-open" aria-haspopup="dialog">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-detail"/></svg>
+      查看总结
+    </button>
+    {% endif %}
+  </header>
+  <div class="chart journal-chart" data-graph='{{ graph_spec }}'>
+    <div class="chart-canvas"></div>
+  </div>
+</section>
+
+{% if graphs %}
+<div class="alert-modal journal-summary-modal" id="journal-summary" aria-hidden="true">
+  <div class="alert-modal__panel journal-panel" role="dialog" aria-modal="true" aria-label="经验图谱总结">
+    <header class="alert-modal__head">
+      <span class="alert-modal__title">经验图谱总结</span>
+      <span class="alert-modal__count">{{ graph_count }} 条</span>
+      <button class="alert-modal__close" type="button" data-action="journal-summary-close" aria-label="关闭总结弹窗">✕</button>
+    </header>
+    <div class="alert-modal__list journal-list">
+      {% for g in graphs %}
+      <article class="journal-item{% if g.is_hard_rule %} journal-item--hard{% endif %}">
+        <div class="journal-item__head">
+          <span class="journal-item__title">{{ g.title }}</span>
+          {% if g.is_hard_rule %}<span class="pill pill--warn">强约束</span>{% endif %}
+        </div>
+        <div class="journal-item__sub">{{ g.created_at }}</div>
+        <div class="journal-item__row"><strong>触发事件：</strong>{{ g.trigger }}</div>
+        {% if g.chain %}<div class="journal-item__row"><strong>因果链：</strong>{{ g.chain | join(' → ') }}</div>{% endif %}
+        {% if g.lesson %}<div class="journal-item__row"><strong>教训：</strong>{{ g.lesson }}</div>{% endif %}
+      </article>
+      {% endfor %}
+    </div>
+  </div>
+</div>
+{% endif %}
