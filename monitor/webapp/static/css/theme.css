@@ -3,6 +3,26 @@
    组件：.stats/.cards/.card/.tw+.dt/.ev/.pill/.gauge/.seg/.pg/.chart/.alert/.empty
    布局：桌面固定侧栏；≤900px 侧栏转抽屉 + 顶栏 + 底部标签栏。 */
 
+/* BicySans 品牌字体（ZCOOL QingKe HuangYou 衍生，SIL OFL 1.1，见 static/fonts/{OFL,NOTICE}.txt） */
+@font-face {
+  font-family: "BicySans";
+  src: url("/static/fonts/BicySans-Regular.ttf") format("truetype");
+  font-weight: 400; font-style: normal; font-display: swap;
+}
+@font-face {
+  font-family: "BicySans";
+  src: url("/static/fonts/BicySans-Medium.ttf") format("truetype");
+  font-weight: 500; font-style: normal; font-display: swap;
+}
+@font-face {
+  font-family: "BicySans";
+  src: url("/static/fonts/BicySans-Bold.ttf") format("truetype");
+  font-weight: 700; font-style: normal; font-display: swap;
+}
+
+/* 控件默认继承 UI 字体（Android WebView UA 给 button 默认 Arial，会覆盖 --font） */
+button, input, select, textarea { font-family: inherit; }
+
 :root {
   color-scheme: dark;
 
@@ -32,10 +52,10 @@
   --radius: 10px;
   --radius-sm: 7px;
 
-  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+  --font: "BicySans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
     "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
-  --font-num: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Mono",
-    "Roboto Mono", Menlo, Consolas, monospace;
+  --font-num: "BicySans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
 
   --sidebar-w: 216px;
   --topbar-h: 52px;
@@ -224,6 +244,7 @@ svg { display: block; }
   display: inline-flex; align-items: center; justify-content: center;
   color: var(--up); border-color: var(--up); background: var(--surface-2);
 }
+.topbar-alerts svg { flex: none; margin-right: 4px; }
 /* 底部标签栏：仅 ≤900px 出现 */
 .tabbar { display: none; }
 
@@ -537,7 +558,7 @@ table.dt { width: 100%; border-collapse: collapse; font-size: 13px; }
 .dt td.dim { color: var(--text-faint); font-size: 12px; }
 .dt a { border-bottom: 1px solid transparent; transition: border-color .14s, color .14s; }
 .dt a:hover { color: #fff; border-bottom-color: var(--border-strong); }
-.dt a.ext::after { content: "↗"; margin-left: 3px; font-size: 11px; color: var(--text-faint); }
+.dt a.ext::after { content: ""; display: inline-block; width: 10px; height: 10px; margin-left: 3px; vertical-align: -1px; background: currentColor; -webkit-mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'><path d='M7 17 17 7M9 7h8v8'/></svg>") center/contain no-repeat; mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'><path d='M7 17 17 7M9 7h8v8'/></svg>") center/contain no-repeat; }
 .dt tr.clickable { cursor: pointer; }
 .dt tr.clickable:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
@@ -653,6 +674,7 @@ table.dt { width: 100%; border-collapse: collapse; font-size: 13px; }
 .alert-modal__close {
   width: 26px; height: 26px; border: none; border-radius: 7px;
   background: transparent; color: var(--text-faint); font-size: 13px; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
 }
 .alert-modal__close:hover { background: var(--surface-3); color: var(--text); }
 .alert-modal__list {
@@ -1058,3 +1080,38 @@ table.dt { width: 100%; border-collapse: collapse; font-size: 13px; }
   line-height: 1.7;
   color: var(--text-dim);
 }
+
+/* 行内操作按钮组 + 买入模态框（模拟盘） */
+.row-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.modal {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, .55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+}
+.modal-card {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 18px 20px;
+  width: min(360px, 92vw);
+  max-height: 92vh;
+  overflow-y: auto;
+}
+.modal-title { font-size: 15px; font-weight: 600; margin-bottom: 2px; }
+.modal-sub { font-size: 12px; color: var(--text-dim); margin-bottom: 12px; }
+.modal-field { margin-bottom: 10px; }
+.modal-field label { display: block; font-size: 12px; color: var(--text-dim); margin-bottom: 4px; }
+.modal-field .input, .modal-field .select { width: 100%; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.modal-msg { font-size: 12px; margin-top: 8px; min-height: 16px; }
+.modal-msg.err { color: var(--down); }
+.modal-msg.ok { color: var(--up); }

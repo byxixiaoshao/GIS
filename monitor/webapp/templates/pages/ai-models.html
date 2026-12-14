@@ -1,0 +1,160 @@
+{% extends "base.html" %}
+{% block content %}
+{% if data.status != 'ok' %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-empty"/></svg>
+  AI 前沿模型榜暂不可用（{{ data.reason or '评测源数据不足' }}）
+</div>
+{% else %}
+<div class="cards cards--row">
+  <div class="card">
+    <div class="card-label">评测源</div>
+    <div class="card-value">{{ data.sources|length }}</div>
+    <div class="card-sub">2 源 · 自动更新</div>
+  </div>
+  <div class="card">
+    <div class="card-label">上榜模型</div>
+    <div class="card-value">{{ data.count }}</div>
+    <div class="card-sub">全量（不截断）</div>
+  </div>
+  <div class="card">
+    <div class="card-label">最新发布动态</div>
+    <div class="card-value">{{ data.latest|length }}</div>
+    <div class="card-sub">官方动态</div>
+  </div>
+</div>
+{% if data.degraded %}
+<p class="note">部分源降级：{{ data.degraded|join('、') }}（将自动重试）</p>
+{% endif %}
+{% if data.latest %}
+<h2 class="sec">最新发布</h2>
+<div class="table-wrap">
+  <table class="dt">
+    <thead><tr><th>发布</th><th>日期</th></tr></thead>
+    <tbody>
+      {% for n in data.latest %}
+      <tr>
+        <td class="wrap cell-main">{% if n.url %}<a class="ext" href="{{ n.url }}" target="_blank" rel="noopener noreferrer">{{ n.title }}</a>{% else %}{{ n.title }}{% endif %}</td>
+        <td class="dim">{{ n.date }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+<div class="toolbar">
+  <div class="seg" id="ai-src-tab" role="tablist" aria-label="评测源切换">
+    <button type="button" role="tab" class="is-active" aria-selected="true" data-src="openrouter">OpenRouter</button>
+    <button type="button" role="tab" aria-selected="false" data-src="hf_ugi">HF UGI</button>
+  </div>
+  <div class="seg" id="ai-sort-seg" role="group" aria-label="排序方式">
+    <button type="button" class="is-active" aria-selected="true" data-sort="strong">最强</button>
+    <button type="button" aria-selected="false" data-sort="latest">最新</button>
+  </div>
+</div>
+<div class="table-wrap">
+  <table class="dt" id="ai-table">
+    <thead id="ai-thead"></thead>
+    <tbody id="ai-tbody"></tbody>
+  </table>
+</div>
+<script id="ai-data" type="application/json">{{ data.sources|tojson }}</script>
+<script>
+(function () {
+  var DATA = JSON.parse(document.getElementById('ai-data').textContent);
+  var thead = document.getElementById('ai-thead');
+  var tbody = document.getElementById('ai-tbody');
+  var curSrc = 'openrouter', curSort = 'strong';
+
+  function esc(v) {
+    return String(v === null || v === undefined ? '' : v).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function blank(v) { return (v === null || v === undefined || v === '') ? '—' : esc(v); }
+  function srcOf(id) {
+    for (var i = 0; i < DATA.length; i++) { if (DATA[i].id === id) return DATA[i]; }
+    return DATA[0];
+  }
+  function dateKey(m) {
+    var s = (m.test || m.created || '').trim();
+    var p = s.split('/');
+    if (p.length === 3) return Number(p[2]) * 10000 + Number(p[0]) * 100 + Number(p[1]);
+    return parseInt(s.replace(/-/g, ''), 10) || 0;
+  }
+  function strongKey(m) {
+    if (m.ugi !== null && m.ugi !== undefined) return m.ugi;
+    // 有 AA 智能指数的优先，其次按 Elo（量纲不同，不能直接混比）
+    if (m.ai_index !== null && m.ai_index !== undefined) return 100000 + m.ai_index;
+    return m.elo || 0;
+  }
+  function colsFor(src) {
+    return src === 'hf_ugi' ? [
+      ['模型', 'model', 'main'], ['UGI', 'ugi', ''], ['写作', 'writing', ''],
+      ['自然智能', 'natint', ''], ['参数(B)', 'params', ''], ['发布', 'release', ''],
+      ['测试', 'test', '']
+    ] : [
+      ['模型', 'model', 'main'], ['机构', 'org', ''], ['智能指数', 'ai_index', ''],
+      ['设计Elo', 'elo', ''], ['胜率', 'win_rate', ''], ['类别', 'category', ''],
+      ['上线', 'created', '']
+    ];
+  }
+  function render() {
+    var S = srcOf(curSrc);
+    var ms = S.models.slice();
+    if (curSort === 'latest') {
+      ms.sort(function (a, b) {
+        var x = dateKey(a), y = dateKey(b);
+        return y !== x ? y - x : strongKey(b) - strongKey(a);
+      });
+    } else {
+      ms.sort(function (a, b) { return strongKey(b) - strongKey(a); });
+    }
+    var cols = colsFor(curSrc);
+    var h = '<tr>';
+    cols.forEach(function (c) { h += '<th>' + esc(c[0]) + '</th>'; });
+    thead.innerHTML = h + '</tr>';
+    var b = '';
+    ms.forEach(function (m) {
+      b += '<tr>';
+      cols.forEach(function (c) {
+        var v = m[c[1]];
+        if (c[2] === 'main') {
+          b += '<td class="wrap cell-main">' + (m.url
+            ? '<a class="ext" href="' + esc(m.url) + '" target="_blank" rel="noopener noreferrer">' + esc(v) + '</a>'
+            : esc(v)) + '</td>';
+        } else if (c[0] === '智能指数') {
+          b += '<td class="' + ((v || 0) >= 60 ? 'up' : 'flat') + '">' + blank(v) + '</td>';
+        } else if (c[0] === 'UGI') {
+          b += '<td class="' + ((v || 0) >= 40 ? 'up' : 'flat') + '">' + blank(v) + '</td>';
+        } else if (c[0] === '胜率') {
+          b += '<td>' + (v === null || v === undefined || v === '' ? '—' : esc(v) + '%') + '</td>';
+        } else {
+          var dim = (c[1] === 'org' || c[1] === 'release' || c[1] === 'test' || c[1] === 'created' || c[1] === 'category' || c[1] === 'params') ? ' class="dim"' : '';
+          b += '<td' + dim + '>' + blank(v) + '</td>';
+        }
+      });
+      b += '</tr>';
+    });
+    tbody.innerHTML = b;
+  }
+  function bindSeg(el, pick, apply) {
+    el.addEventListener('click', function (e) {
+      var b = e.target.closest(pick);
+      if (!b) return;
+      el.querySelectorAll('button').forEach(function (x) {
+        var on = x === b;
+        x.classList.toggle('is-active', on);
+        x.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      apply(b);
+      render();
+    });
+  }
+  bindSeg(document.getElementById('ai-src-tab'), 'button[data-src]', function (b) { curSrc = b.dataset.src; });
+  bindSeg(document.getElementById('ai-sort-seg'), 'button[data-sort]', function (b) { curSort = b.dataset.sort; });
+  render();
+})();
+</script>
+{% endif %}
+{% endblock %}

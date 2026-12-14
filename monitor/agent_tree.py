@@ -1280,7 +1280,8 @@ def _decision_signals(asset=None, days=None, simulations=2000):
     days = days or MC_DAYS
     sig = {"liquidity_state": None, "rules_triggered": [], "corr_gold_nasdaq": None,
            "mc_gold": None, "window_hours": 24, "degraded": [],
-           "hedge_signal": None, "event_reversal": None, "cycle_phase": None}
+           "hedge_signal": None, "event_reversal": None, "cycle_phase": None,
+           "commodity_factors": None}
     try:
         import relationship
         mx = relationship.relationship_matrix(24) or {}
@@ -1364,6 +1365,13 @@ def _decision_signals(asset=None, days=None, simulations=2000):
                                "phases": (_mc or {}).get("phases")}
     except Exception as e:
         sig["degraded"].append("cycle:%s" % type(e).__name__)
+    # T68 大宗商品因子：金银比/铜油比/商品广度（zscore/方向/动量），fail-closed
+    try:
+        import commodity_factors as _cf
+        sig["commodity_factors"] = _cf.snapshot()
+    except Exception as e:
+        sig["degraded"].append("commodity:%s" % type(e).__name__)
+        sig["commodity_factors"] = None
     return sig
 
 

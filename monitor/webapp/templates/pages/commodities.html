@@ -16,7 +16,7 @@
 <div class="table-wrap">
   <table class="dt">
     <thead>
-      <tr><th>商品</th><th>交易状态</th><th>最新</th><th>当日</th><th>日内区间</th><th>近5日</th><th>近20日</th></tr>
+      <tr><th>商品</th><th>交易状态</th><th>最新</th><th>当日</th><th>日内区间</th><th>近5日</th><th>近20日</th><th>操作</th></tr>
     </thead>
     <tbody>
       {% for it in items %}
@@ -35,6 +35,10 @@
         <td class="num dim">{{ it.high if it.high is not none else '—' }} / {{ it.low if it.low is not none else '—' }}</td>
         <td class="{{ 'up' if (it.chg5 or 0) > 0 else 'down' if (it.chg5 or 0) < 0 else '' }}">{{ it.chg5 if it.chg5 is not none else '—' }}</td>
         <td class="{{ 'up' if (it.chg20 or 0) > 0 else 'down' if (it.chg20 or 0) < 0 else '' }}">{{ it.chg20 if it.chg20 is not none else '—' }}</td>
+        <td><div class="row-actions">
+          <button type="button" class="btn btn--primary" data-action="sim-buy" data-symbol="{{ it.symbol }}">买入</button>
+          <button type="button" class="btn btn--ghost watch-rm" data-action="watch-add-symbol" data-symbol="{{ it.symbol }}">监控</button>
+        </div></td>
       </tr>
       {% endfor %}
     </tbody>

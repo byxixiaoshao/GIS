@@ -1,0 +1,47 @@
+{# Tab 4：信用与流动性深度（FRED 免 key：HY OAS + SOFR + 美债曲线） #}
+{% if credit.status != 'ok' %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  信用/流动性数据暂不可用（{{ credit.reason or 'FRED 数据不足' }}）
+</div>
+{% else %}
+{% set c = credit %}
+{% set state_cn = {'tight': '偏紧（信用宽松）', 'neutral': '中性', 'wide': '偏宽（信贷恶化预警）'} %}
+{% set s_cls = 'down' if c.hy_oas.state == 'wide' else 'up' %}
+<div class="sec"><h2>信用利差</h2><span class="sec-note">{{ c.as_of }} · FRED</span></div>
+<div class="stats">
+  <div class="stat"><div class="stat-val sm {{ s_cls }}">{{ state_cn[c.hy_oas.state] }}</div><div class="stat-label">HY OAS &gt;4% 或 20 日升 &gt;0.4 → 偏宽</div></div>
+</div>
+<div class="cards">
+  <div class="card card--{{ s_cls }}">
+    <div class="card-name">HY 信用利差（OAS）</div>
+    <div class="card-price">{{ '{:,.2f}'.format(c.hy_oas.value) }}%</div>
+    {% if c.hy_oas.change_20d is not none %}<div class="card-foot">{{ '{:+.2f}'.format(c.hy_oas.change_20d) }}<span class="note"> 20 日</span></div>{% endif %}
+    <div class="card-sub">5 年分位 {{ c.hy_oas.pct_5y }}%</div>
+  </div>
+  <div class="card">
+    <div class="card-name">SOFR 隔夜利率</div>
+    <div class="card-price">{{ '{:,.2f}'.format(c.sofr.value) if c.sofr.value is not none else '—' }}{% if c.sofr.value is not none %}%{% endif %}</div>
+    <div class="card-sub">美元流动性</div>
+  </div>
+</div>
+
+<div class="sec"><h2>美债收益率曲线</h2></div>
+<div class="tw"><table class="dt">
+  <thead><tr><th>期限</th><th>收益率</th></tr></thead>
+  <tbody>
+    {% for nm, k in [('2 年', 'dgs2'), ('3 月', 'dgs3mo'), ('10 年', 'dgs10'), ('30 年', 'dgs30')] %}
+    <tr><td>{{ nm }}</td><td>{{ '{:,.2f}'.format(c.curve[k]) if c.curve[k] is not none else '—' }}{% if c.curve[k] is not none %}%{% endif %}</td></tr>
+    {% endfor %}
+  </tbody>
+</table></div>
+<div class="tw"><table class="dt">
+  <thead><tr><th>利差</th><th>读数</th></tr></thead>
+  <tbody>
+    {% for nm, k in [('10Y − 3M', 'spread_10y_3m'), ('10Y − 2Y', 'spread_10y_2y'), ('30Y − 10Y', 'spread_30y_10y')] %}
+    <tr><td>{{ nm }}</td><td>{{ '{:+.2f}'.format(c.curve[k]) if c.curve[k] is not none else '—' }}{% if c.curve[k] is not none %}%{% endif %}</td></tr>
+    {% endfor %}
+  </tbody>
+</table></div>
+<p class="note">HY OAS = ICE BofA 美国高收益 OAS（FRED BAMLH0A0HYM2）· 分位为近 5 年（约 1250 交易日）位置 · 只读，不构成投资建议</p>
+{% endif %}

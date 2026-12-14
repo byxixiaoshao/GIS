@@ -5,11 +5,14 @@
 与 MCP relationship_matrix 工具复用，保证单一来源、不会因多处实现而漂移。
 """
 import json
+import logging
 import threading
 import time
 
 import apiconfig
 import server_config
+
+log = logging.getLogger(__name__)
 
 # 规则 C「美元指数暴涨」日内阈值（%）
 DXY_SURGE_PCT = 0.3
@@ -401,6 +404,18 @@ def _gold_nasdaq_corr():
     return data
 
 
+def _commodity_snapshot():
+    """大宗商品因子快照（金银比/铜油比/商品广度；TTL 缓存在 commodity_factors.snapshot 内）。
+
+    fail-closed：历史不足/数据缺失 → blocked，不估算；与 corr 平级，勿塞进 liquidity 层。
+    """
+    import commodity_factors
+    try:
+        return commodity_factors.snapshot()
+    except Exception as e:
+        return {"status": "blocked", "reason": str(e), "degraded": ["commodity:" + str(e)]}
+
+
 # 关系矩阵 stale-while-revalidate 缓存：TTL 内直接返回缓存，过期立即返回旧值并后台刷新。
 # 页面/接口首访即命中（lifespan 预热），不因每次进 Tab 而冷抓取（用户热启动诉求）。
 # 按 hours 分键：不同窗口各自缓存，window_hours/total/by_region 等不会被上一个窗口污染。
@@ -491,13 +506,47 @@ def _invalidate_matrix():
     _clear_matrix_cache()
 
 
+_CE_CACHE = {}
+
+
+def _load_core_engine():
+    """惰性加载 finance_macro/core_engine.py（进程内缓存）。"""
+    if "mod" in _CE_CACHE:
+        return _CE_CACHE["mod"]
+    try:
+        import importlib.util as _ilu
+        import os
+        _p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           "finance_macro", "core_engine.py")
+        _spec = _ilu.spec_from_file_location("_ce_credit", _p)
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        _CE_CACHE["mod"] = _mod
+        return _mod
+    except Exception as e:
+        log.warning("core_engine 加载失败: %s", e)
+        _CE_CACHE["mod"] = None
+        return None
+
+
+def _credit_snapshot():
+    """信用/流动性深度（HY OAS/SOFR/美债曲线，core_engine 直抓 FRED）；fail-closed。"""
+    _mod = _load_core_engine()
+    if _mod is None:
+        return {"status": "blocked", "reason": "core_engine 加载失败"}
+    try:
+        return _mod.fetch_credit_liquidity()
+    except Exception as e:
+        return {"status": "blocked", "reason": str(e)[:120]}
+
+
 def _compute_matrix(hours, watched):
     """关系矩阵真实计算（不做缓存；供缓存包装与后台刷新复用）。"""
     import tools_api
     from concurrent.futures import ThreadPoolExecutor
-    # 六路并发抓取：liq/vol/ev/mk 为 deps 慢源（yfinance 限流回退新浪/东财），
-    # wq 已并发+缓存，corr 限流 fail-closed——并行让冷算总时≈最慢单源而非累加。
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    # 七路并发抓取：liq/vol/ev/mk 为 deps 慢源（yfinance 限流回退新浪/东财），
+    # wq 已并发+缓存，corr/comm 限流 fail-closed——并行让冷算总时≈最慢单源而非累加。
+    with ThreadPoolExecutor(max_workers=8) as ex:
         f_liq = ex.submit(lambda: json.loads(tools_api.get_global_liquidity()))
         f_vol = ex.submit(lambda: json.loads(tools_api.get_volatility()))
         f_ev = ex.submit(lambda: json.loads(tools_api.get_event_tag_counts(hours)))
@@ -505,12 +554,20 @@ def _compute_matrix(hours, watched):
         f_wq = ex.submit(lambda: _watched_quotes(
             watched if watched is not None else _default_watched()))
         f_corr = ex.submit(_gold_nasdaq_corr)
+        f_comm = ex.submit(_commodity_snapshot)
+        f_credit = ex.submit(_credit_snapshot)
         liq = f_liq.result()
         vol = f_vol.result()
         ev = f_ev.result()
         mk = f_mk.result()
         wq = f_wq.result()
         corr = f_corr.result()
+        comm = f_comm.result()
+        # credit 冷算约 26s（FRED 6 序列），短超时：未完成先占位，后台线程自行收尾填缓存
+        try:
+            credit = f_credit.result(timeout=30)
+        except Exception:
+            credit = {"status": "pending", "reason": "credit 冷算未完成，下轮补"}
     rules = eval_cross_asset_rules(liq, vol, ev, mk)
     state = liquidity_state(liq)
     graph = build_graph(rules, state, liq, mk, wq)
@@ -523,6 +580,8 @@ def _compute_matrix(hours, watched):
         "graph": graph,
         "watched": wq,
         "corr": {"gold_nasdaq": corr},
+        "commodities": comm,
+        "credit": credit,
         "liquidity": {
             "items": liq.get("items") or [],
             "risk_appetite": liq.get("risk_appetite"),

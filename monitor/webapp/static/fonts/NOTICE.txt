@@ -1,0 +1,22 @@
+BicySans
+========
+
+BicySans is a derivative font work of "ZCOOL QingKe HuangYou"
+(Copyright 2018 The ZCOOL QingKe HuangYou Project Authors),
+licensed under the SIL Open Font License, Version 1.1.
+
+This derivative redistributes the upstream outlines and adjusts them
+into three static weights (Regular / Medium / Bold). The name
+"BicySans" is original to this derivative; no Reserved Font Name of
+the upstream font is used.
+
+The full license text and the upstream copyright notice are in OFL.txt
+in this directory.
+
+--- 中文说明 ---
+
+BicySans 是「站酷庆科黄油体」（Copyright 2018 The ZCOOL QingKe
+HuangYou Project Authors）的衍生字体作品，依 SIL Open Font License
+1.1 授权。本衍生版重分发上游轮廓并调整为三档静态字重
+（Regular / Medium / Bold）。「BicySans」为本衍生版自定名称，未使用
+上游任何保留名。完整许可文本与上游版权声明见同目录 OFL.txt。

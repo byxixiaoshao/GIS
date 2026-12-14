@@ -129,6 +129,74 @@ def gold() -> dict:
 
 
 @mcp.tool()
+def commodities(symbols: str = "", days: int = 0) -> dict:
+    """大宗商品行情（确定性客观抓取，非 LLM；复用 monitor/tools_api 已有商品能力）。
+
+    symbols: 逗号分隔品种键（crude_oil/brent/natgas/gold/gold_spot/silver/copper/corn/wheat/bitcoin；
+    留空=全部）。days: >0 附带近 N 日历史（新浪外盘日K，逐个请求较慢），默认 0=仅实时。
+    返回 {status, fetched_at, keys, items:{key:{name,symbol,price,change_pct,high,low,source,as_of[,history]}},
+    ratios:{gold_silver,gold_oil,copper_oil}, unavailable, unknown_symbols}；
+    全部价格缺失 → blocked（fail-closed，不伪造）；无效品种键 → unknown_symbols。
+    """
+    d = ce.fetch_commodities(symbols=symbols, days=int(days or 0))
+    if d.get("status") == "blocked":
+        return _envelope({k: v for k, v in d.items() if k != "status"}, 0, 1)
+    keys = d.get("keys") or []
+    return _envelope(d, len(d.get("ok") or []), len(keys))
+
+
+@mcp.tool()
+def ai_tech(papers: int = 15, repos: int = 10, chip_papers: int = 8, chip_news: int = 8) -> dict:
+    """科技前沿（确定性客观抓取，非 LLM）：arxiv 论文（AI + 芯片硬件分组）+ GitHub 热门仓库 + 芯片动态。
+
+    papers/chip_papers/chip_news 上限 30/15/15，repos 上限 20。返回 {status, source, as_of,
+    papers_ai, papers_chip, repos, chip_news}；单子项失败降级（其余子项仍返回），
+    全失败 → blocked（fail-closed）。
+    """
+    d = ce.fetch_tech_frontier(papers=int(papers or 15), repos=int(repos or 10),
+                               chip_papers=int(chip_papers or 8), chip_news=int(chip_news or 8))
+    if d.get("status") == "blocked":
+        return _envelope({k: v for k, v in d.items() if k != "status"}, 0, 1)
+    parts = sum(1 for k in ("papers_ai", "papers_chip", "repos", "chip_news") if d.get(k))
+    return _envelope(d, parts, 4)
+
+
+@mcp.tool()
+def macro_calendar(days: int = 7, impact: str = "", limit: int = 60) -> dict:
+    """宏观数据日历（ForexFactory 本周 + macro_events 落库，确定性非 LLM）。
+
+    days: 未来天数（1-31）；impact: 高影响过滤（high/medium/low，空=全部）；limit 上限 100。
+    返回 {status, days, impact, count, events:[{time,currency,impact,title,forecast,previous}]}；
+    forecast 公布后为实际值（FF 惯例）；空/不可达 → blocked（fail-closed）。
+    """
+    return ce.fetch_macro_calendar(days=int(days or 7), impact=str(impact or ""),
+                                   limit=int(limit or 60))
+
+
+@mcp.tool()
+def credit_liquidity() -> dict:
+    """信用/流动性深度（FRED 免 key CSV，确定性非 LLM）。
+
+    HY OAS BAMLH0A0HYM2（20 日变化 / 5 年分位 / state tight|neutral|wide）+ SOFR
+    + 美债曲线利差（10Y-3M / 10Y-2Y / 30Y-10Y）。HY 利差取不到 → blocked（fail-closed，不估算）。
+    """
+    return ce.fetch_credit_liquidity()
+
+
+@mcp.tool()
+def ai_models(refresh: bool = False, sort: str = "strong") -> dict:
+    """AI 前沿模型榜（只取更新的数据源，确定性非 LLM）。
+
+    OpenRouter 内嵌评测（LMArena 设计竞技场 Elo/胜率 + Artificial Analysis 智能指数，
+    每日同步）+ HF 源 UGI-Leaderboard（通用智能指数 UGI，测试日期到当日；huggingface.co
+    直连优先，不可达回退 hf-mirror.com）。sort：strong（最强，按分数）/ latest（最新，按日期）。
+    不限制数量（全量）；单源失败降级（其余仍返回）；全部失败 → blocked（fail-closed）。
+    返回 {status, sources:[{id,name,as_of,count,models}], degraded, count, latest}。
+    """
+    return ce.fetch_ai_models(refresh=bool(refresh), sort=sort or "strong")
+
+
+@mcp.tool()
 def fund(codes: str = "") -> dict:
     """基金行情。codes=基金代码(逗号分隔，带 sh/sz 前缀按场内 ETF 处理，
     裸 6 位代码按场外净值处理)；留空用默认 ETF+场外组合。"""
@@ -473,20 +541,35 @@ def vibe_preview(topic: str = "gold_rate", moments: str = "", out_dir: str = "")
 
 @mcp.tool()
 def vibe_render(topic: str = "gold_rate", duration: int = 0, fps: int = 60,
-                bgm: str = "", bgm_db: float = -8.0, sfx: int = 1, out: str = "") -> dict:
+                bgm: str = "", bgm_db: float = -8.0, sfx: int = 1, out: str = "",
+                voice: int = 0, speaker: int = 38, speed: float = 1.0,
+                voice_db: float = 0.0, sfx_db: float = -11.0, jobs: int = 4) -> dict:
     """提交数据短视频后台渲染任务（确定性，画面数字=只读真值）。
 
-    topic: 预设主题（当前 gold_rate）。duration: 目标时长秒（0=按内容自适应；10 秒起）。
-    fps: 30|60（默认 60，其它值归一到 30/60）。bgm: BGM 路径（留空用默认 Experience.mp3）。
-    bgm_db: BGM 音量 dB（默认 -8，clamp [-24,0]）。sfx: 1=加音效（默认），0=纯 BGM。
+    topic: 预设主题（当前 gold_rate / daily_report / news_digest）。duration: 目标时长秒（0=按内容自适应；10 秒起；配音版由配音时长决定）。
+    fps: 30|60（默认 60，其它值归一到 30/60）。bgm: BGM 路径（留空：无声版用默认 Experience.mp3，配音版默认不加 BGM）。
+    bgm_db: BGM 音量 dB（默认 -8，clamp [-24,0]）。sfx: 1=加音效（默认），0=纯 BGM/旁白。
+    voice: 1=本地自动配音（Kokoro WASM，TTS 时间轴驱动），0=不加旁白（默认）。
+    speaker: 说话人 sid（Kokoro 0-102；默认 38 中文女声；clamp [0,102]）。
+    speed: 语速倍数（clamp [0.8,1.4]，默认 1.0）。voice_db: 旁白音量 dB（clamp [-12,0]，默认 0）。
+    sfx_db: 音效音量 dB（clamp [-24,0]，默认 -11）。jobs: TTS 并行进程数（clamp [1,16]，默认 4；aarch64+WASM 单进程推理，提升 jobs 无收益，同文本同 sid 建议缓存 wav）。
     out: 输出路径（留空 vibe/outputs/<topic>_<时间戳>_final.mp4，不覆盖旧成品）。立即返回 {task_id}，用 vibe_status 查询。
+    配音版失败（无模型/无字幕/TTS 合成异常）→ 任务 failed（fail-closed）。
     """
     fps = 60 if int(fps) >= 60 else 30
     db = max(-24.0, min(0.0, float(bgm_db)))
+    spk = max(0, min(102, int(speaker)))
+    spd = max(0.8, min(1.4, float(speed)))
+    vdb = max(-12.0, min(0.0, float(voice_db)))
+    sdb = max(-24.0, min(0.0, float(sfx_db)))
+    jb = max(1, min(16, int(jobs)))
     task_id = _vibe_pipeline().submit(topic=topic, duration=int(duration), fps=fps,
-                                      bgm=bgm, bgm_db=db, sfx=int(sfx), out=out)
+                                      bgm=bgm, bgm_db=db, sfx=int(sfx), out=out,
+                                      voice=int(voice), speaker=spk, speed=spd,
+                                      voice_db=vdb, sfx_db=sdb, jobs=jb)
     return _envelope({"task_id": task_id, "topic": topic, "fps": fps, "bgm_db": db,
-                      "note": "任务后台运行，用 vibe_status 查询"}, 1, 1)
+                      "voice": int(voice), "speaker": spk, "speed": spd,
+                      "voice_db": vdb, "note": "任务后台运行，用 vibe_status 查询"}, 1, 1)
 
 
 @mcp.tool()

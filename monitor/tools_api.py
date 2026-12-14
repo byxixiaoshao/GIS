@@ -1044,30 +1044,50 @@ def get_commodities_history(code, days=30):
         return []
 
 
+# T68 优化：yfinance 在本容器被墙/限流（每品种试 ~1.3s × 10 ≈ 13s 浪费）。
+# 连续失败后 600s 内直连新浪（回退源可靠，境内可达），避免每轮调用重复付 yfinance 超时；
+# 600s 后自动重试 yfinance（限流恢复则回归首选）。
+_YF_FAIL_UNTIL = 0.0
+_YF_RETRY_AFTER = 600
+
+
+def _yf_available():
+    return time.time() >= _YF_FAIL_UNTIL
+
+
+def _mark_yf_failed():
+    global _YF_FAIL_UNTIL
+    _YF_FAIL_UNTIL = time.time() + _YF_RETRY_AFTER
+
+
 def _fetch_one_commodity(meta):
-    """取单个商品：先 yfinance，限流/失败则回退新浪。返回 dict 或 {error}。"""
+    """取单个商品：先 yfinance（限流失败期直连新浪），失败则回退新浪。返回 dict 或 {error}。"""
     sym, sina, name = meta["symbol"], meta["sina"], meta["name"]
-    try:
-        import yfinance as yf
-        fi = yf.Ticker(sym).fast_info
-        price = float(fi["last_price"])
-        prev = float(fi["previous_close"])
-        if price and prev:
-            def _fi(k):
-                try:
-                    return fi[k]
-                except Exception:
-                    return None
-            hi, lo = _fi("day_high"), _fi("day_low")
-            return {"symbol": sym, "name": name, "price": round(price, 3),
-                    "prev": round(prev, 3),
-                    "change": round(price - prev, 3),
-                    "change_pct": round((price - prev) / prev * 100, 2),
-                    "high": round(hi, 3) if hi else None,
-                    "low": round(lo, 3) if lo else None,
-                    "source": "yfinance"}
-    except Exception as e:
-        log.info("商品 %s yfinance 失败，回退新浪: %s", sym, type(e).__name__)
+    global _YF_FAIL_UNTIL
+    if _yf_available():
+        try:
+            import yfinance as yf
+            fi = yf.Ticker(sym).fast_info
+            price = float(fi["last_price"])
+            prev = float(fi["previous_close"])
+            if price and prev:
+                def _fi(k):
+                    try:
+                        return fi[k]
+                    except Exception:
+                        return None
+                hi, lo = _fi("day_high"), _fi("day_low")
+                _YF_FAIL_UNTIL = 0.0  # 成功：限流已过，恢复正常首选
+                return {"symbol": sym, "name": name, "price": round(price, 3),
+                        "prev": round(prev, 3),
+                        "change": round(price - prev, 3),
+                        "change_pct": round((price - prev) / prev * 100, 2),
+                        "high": round(hi, 3) if hi else None,
+                        "low": round(lo, 3) if lo else None,
+                        "source": "yfinance"}
+        except Exception as e:
+            log.info("商品 %s yfinance 失败，回退新浪: %s", sym, type(e).__name__)
+            _mark_yf_failed()
     return _fetch_commodity_sina(meta)
 
 
@@ -1740,15 +1760,23 @@ def get_tech_sector_data():
         lst = []
         for it in items:
             q = quotes.get(it["symbol"]) or {}
-            price, prev = q.get("last"), q.get("prev")
+            price, prev, src = q.get("last"), q.get("prev"), "yfinance"
+            if not (price and prev):
+                # yfinance 限流/缺失：回退新浪美股（gb_ 接口，个股与 ETF 同通道）
+                try:
+                    r = _sina_us_quote(it["symbol"])
+                except Exception:
+                    r = None
+                if r:
+                    price, prev, src = r[0], r[1], "sina"
             if price and prev:
                 chg = round((price - prev) / prev * 100, 2)
                 lst.append({"symbol": it["symbol"], "name": it["name"],
                             "price": round(price, 2), "change_pct": chg,
-                            "source": "yfinance"})
+                            "source": src})
             else:
-                # 单标的失败：降级为 null（不抛、不阻塞），保留占位保证结构稳定
-                log.warning("科技标的 %s 行情缺失（限流/无数据）", it["symbol"])
+                # 双源皆失败：降级为 null（不抛、不阻塞），保留占位保证结构稳定
+                log.warning("科技标的 %s 行情缺失（yfinance 与新浪均失败）", it["symbol"])
                 lst.append({"symbol": it["symbol"], "name": it["name"],
                             "price": None, "change_pct": None, "source": "error"})
         out[sec] = lst
@@ -2852,6 +2880,13 @@ def quant_cycle_phase(economies=None):
                            "cn": _ser("CN_CPI_YOY"), "de": _ser("DE_CPI_YOY"),
                            "uk": _ser("GB_CPI_YOY"), "fr": _ser("FR_CPI_YOY")}}
     res = cycle_calc.compute_snapshot(econ, aux=aux)
+    # T68 大宗商品因子旁路（金银比/铜油比/商品广度）：商品日K 窗口不足以做长周期滤波，
+    # 故不喂 cycle_phase，作为独立短周期因子附带返回；fail-closed 不估算。
+    try:
+        import commodity_factors as _cf
+        res["commodity"] = _cf.snapshot()
+    except Exception:
+        res["commodity"] = {"status": "blocked", "reason": "商品因子计算失败"}
     return json.dumps(res, ensure_ascii=False)
 
 

@@ -50,9 +50,12 @@ bash ~/workspace/start_all.sh
 |---|---|---|
 | 首页概览 | `/` | 市场总览、关键指数、新闻情绪 |
 | 股票 / ETF | `/stocks` | 自选清单 **161 只**（`monitor/stocks_defs.json` 数据文件，非硬编码；境内无美股/港股全量列表源，不伪造全量）：美股 82（ETF/科技/金融/能源/消费/医疗/工业/通讯）+ A股 22 + 港股 35（腾讯/阿里/美团/小米/京东/网易/百度/比亚迪/中芯/港交所/友邦/汇丰/建行/工行/中行/中移动/中海油/快手/药明/恒生银行/长和/新地/领展/金沙/银河/吉利/安踏/李宁/海底捞/联想/舜宇/华润置地/泡泡玛特/理想/小鹏）+ 日股 4 + 欧股 7 + 亚太 7 + 美洲 4（美股 ADR 代表）+ A股全量 5588（新浪快照），市场下拉可筛选，行内技术指标 |
-| 汇率 | `/fx` | 38 个币种任意互换（基础/报价币种下拉 + ⇄ 反向按钮）；日频历史 1 天–3000 天（可追溯到 2014-08，约 12 年），8 个区间按钮（1m/3m/6m/1y/3y/5y/10y/全部） |
+| 汇率 | `/fx` | 38 个币种任意互换（基础/报价币种下拉 + ⇄ 反向按钮）；日频历史 1 天–3000 天（实测最早 2015-06，约 11 年），8 个区间按钮（1m/3m/6m/1y/3y/5y/10y/全部） |
 | 基金 | `/funds` | 场内 ETF + 场外基金 |
 | 金价走势 | `/trends` | 黄金现货 + 技术指标图表 |
+| 大宗商品 | `/commodities` | 9 商品联动（能源/金属/农产品/另类）+ 地缘风险/DXY + 商品与黄金对照图 |
+| 模拟盘 | `/sim-trade` | 双轨制模拟交易（无限资金/高压生存）+ 一次性唤醒任务 |
+| AI 交易日记 | `/trade-journal` | 交易决策链复盘（全屏图谱/总结弹窗/标签防重叠） |
 | 高影响事件 | `/events` | 政策事件 + 影响区间 / 相关性 / 可信度 |
 | 新闻 | `/news` | 新闻列表（关键词搜索 / 时间窗口 / 分页） |
 | 政策 | `/policies` | 全球官方宏观政策（按国家/地区细分筛选） |
@@ -60,6 +63,9 @@ bash ~/workspace/start_all.sh
 | 多因子雷达 | `/factors` | 6 因子（宏观/行业/流动性/波动/供需/事件）+ Tab3「关系与传导」：传导链图 / 规则 A/B/C / 流动性状态 / 监控标的（动态加入/移除）/ 黄金-纳指相关性 |
 | 标的详情 | `/detail` | 个股 / 基金走势图 + 相关新闻（前 10 条 + 手动翻页） |
 | 宏观周期 | `/macro-cycle` | 多周期相位快照（康波/基钦/朱格拉/库兹涅茨 + 达利欧债务周期/普林格阶段，共 16 国有数据）+ GDP 对比（**18 经济体多选**，默认核心 9 国）+ 相位雷达 + 300 DPI 大图 + 历史关键节点 |
+| AI 模型榜 | `/ai-models` | 最新模型评测（OpenRouter + HF UGI 双源 Tab，最强/最新排序，全量不截断） |
+| 科技前沿 | `/ai-tech` | arXiv 论文（AI + 芯片）、GitHub 热门仓库、芯片动态 |
+| 宏观日历 | `/macro-calendar` | ForexFactory 本周 + macro_events 落库（高影响过滤，未来 1–31 天） |
 | 性能监控 | `/perf` | 抓取速度 / DB 写入速度 / 系统资源 / 守护进程（5s 刷新） |
 | 数据源健康 | `/sources` | 全部信息源的成功 / 失败 / 失败原因 / 最后更新时间 + 顶部统计（正常/异常/陈旧/未确认告警），失败行标红（5s 刷新） |
 | 服务端设置 | `/settings` | 服务端运行时参数在线编辑（告警/守护间隔/LLM 预算/缓存 TTL），保存即热生效；写 `config.yml`，白名单 + 范围校验 |
@@ -90,7 +96,7 @@ bash ~/workspace/start_all.sh
 
 ## 三、MCP 配置（AI 工具接入）
 
-MCP server 提供 5 个金融工具，让 AI 助手直接查询行情/新闻/政策。
+MCP server 提供 **24 个**工具（行情/新闻/政策/宏观/推演/模拟盘/视频/健康），让 AI 助手直接查询。
 
 ### 1. 配置文件
 
@@ -113,13 +119,38 @@ MCP server 提供 5 个金融工具，让 AI 助手直接查询行情/新闻/政
 | 工具 | 参数 | 说明 |
 |---|---|---|
 | `news` | keywords, max_per_source, summarize | 财经新闻标题（客观抓取；summarize=1 附客观总结） |
-| `stock` | symbols（美股，如 nvda,aapl）, codes（A股，如 sh600519） | 股票 / ETF 实时行情 |
+| `stock` | symbols（美股，如 nvda,aapl）, codes（A股，如 sh600519）, hk（港股/指数，如 00700,HSI） | 股票 / ETF 实时行情 |
 | `gold` | — | 黄金现货价 + 国内黄金ETF 实时行情 |
 | `fund` | codes | 基金行情（默认 ETF+场外组合） |
 | `policy_events` | keywords, hours, max_per_source, analyze | 宏观政策事件；analyze=1 附 PolicyAgent 结构化解读（鹰鸽倾向/影响资产/传导逻辑） |
-| `fx` | base, quote, days | 任意货币对汇率与日频历史（rate = 1 base = ? quote，美元中介三角换算）；days 上限 3000 天（约 12 年） |
+| `fx` | base, quote, days | 任意货币对汇率与日频历史（rate = 1 base = ? quote，美元中介三角换算）；days 上限 3000 天（实测最早 2015-06，约 11 年） |
 | `fx_currencies` | — | 可换算币种清单（usable / all / pairs 中文表 / names 中文名） |
 | `relationship_matrix` | hours, watched | 跨资产关系矩阵（流动性状态 + 规则 A/B/C 触发 + 传导链图 + 监控标的 + 黄金/纳指相关性；watched 逗号分隔标的覆盖默认监控组合） |
+
+### 2.3 数据源与推演工具（新增模块）
+
+| 工具 | 参数 | 说明 |
+|---|---|---|
+| `commodities` | symbols, days | 大宗商品（原油/天然气/黄金/白银/铜/玉米/小麦/比特币 + 金银比/金油比；days>0 附近 N 日新浪外盘日K） |
+| `ai_tech` | papers, chip_papers, chip_news, repos | 科技前沿（arXiv 论文 + GitHub 仓库 + 芯片动态） |
+| `macro_calendar` | days, impact, limit | 宏观数据日历（ForexFactory 本周 + macro_events 落库，高影响过滤） |
+| `credit_liquidity` | — | 信用/流动性深度（HY OAS / SOFR / 美债曲线利差，FRED CSV） |
+| `ai_models` | refresh, sort | AI 模型评测榜（OpenRouter + HF UGI 双源，最强/最新排序，全量不截断） |
+| `monte_carlo` | asset, days, ... | 概率推演（GBM/OU、FedWatch 参与、目标价首触、跳跃/GARCH 可选） |
+| `cme_fedwatch` | — | CME FedWatch 加息概率真值 |
+| `employment` | country, spark_points | 就业指标快照（11 国/地区） |
+| `macro_cycle` | economies, with_curves, render_chart | 多周期相位（康波/基钦/朱格拉/库兹涅茨/达利欧/普林格） |
+
+### 2.4 视频 / 经验图谱 / 健康
+
+| 工具 | 参数 | 说明 |
+|---|---|---|
+| `vibe_preview` | topic, moments, out_dir | 数据短视频抽帧预览（秒级，不渲染全片） |
+| `vibe_render` | topic, duration, fps, voice, speaker, speed, voice_db, sfx, sfx_db, bgm, bgm_db, jobs, out | 后台渲染任务（配音版 Kokoro WASM） |
+| `vibe_status` | task_id | 查询渲染进度/结果 |
+| `mcp_save_experience_graph` | event_title, graph_json | 保存经验微图（模拟盘复盘因果链，写入 trade.db） |
+| `mcp_get_relevant_graphs` | keyword, limit | 按关键词检索经验微图 |
+| `health` | — | 数据源健康快照（与 WebUI `/sources` 同源） |
 
 ### 2.5 模拟盘交易与唤醒（sim_trade 统一入口，action 分发）
 
@@ -127,7 +158,7 @@ AI 可用 MCP 工具设定一个**一次性**唤醒任务（到指定时间或�
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `sim_trade` | action（open/close/summary/detail/sim_round_step/wake_soon/wake_fire/wake_list/wake_due/wake_cancel/wake_condition）+ mode/symbol/side/qty/leverage/profit_target_ratio/position_id/close_all/instruction/in_seconds/trigger_at/condition/title/poll_interval/timeout_sec/status/task_id | 模拟盘**统一入口**（双轨制）：交易（open/close/summary/detail/sim_round_step）+ 一次性唤醒（wake_soon/wake_fire/wake_list/wake_due/wake_cancel/wake_condition），按 action 分发，单一 MCP 工具 |
+| `sim_trade` | action（open/close/summary/detail/sim_round_step/wake_soon/wake_fire/wake_list/wake_due/wake_cancel/wake_condition/wake_relaunch）+ mode/symbol/side/qty/leverage/profit_target_ratio/sl_price/tp_price/position_id/close_all/instruction/in_seconds/trigger_at/condition/title/poll_interval/timeout_sec/timeout_action/status/task_id | 模拟盘**统一入口**（双轨制）：交易（open/close/summary/detail/sim_round_step）+ 一次性唤醒（wake_soon/wake_fire/wake_list/wake_due/wake_cancel/wake_condition/wake_relaunch），按 action 分发，单一 MCP 工具 |
 
 **唤醒机制（重要）**：MCP 服务端**不能**主动唤醒 AI（协议约束，服务端只能响应客户端调用）。因此调用 `sim_trade(action="wake_soon", ...)` 后，AI 需再用**内置 terminal 工具**起一个后台任务：`terminal action=start、notify=true、command="sleep <sleep_seconds>"、title="wake-<task_id>"`。任务结束时 AiCode 自动通知 AI 会话（即**唤醒一次**）→ AI 执行 `instruction` → 调 `sim_trade(action="wake_fire", task_id=...)` 标记。**一次性**：到点触发一次即完成；多个任务各自独立。若后台任务因进程重启丢失，AI 启动 / 轮询时调 `sim_trade(action="wake_due")` 补触发。
 
@@ -140,6 +171,53 @@ AI 可用 MCP 工具设定一个**一次性**唤醒任务（到指定时间或�
 - 项目级 MCP 已配置在 `.aicode/mcp.json`；新增/移除 server 用 `manageMcp`（scope=project）或直接编辑该文件，改后新开会话生效。
 
 ---
+
+## 对外 API（HTTP，供外界程序化调用）
+
+独立服务，仅暴露 `/api/v1/*`（鉴权）；内部 WebUI（8000）不受影响。端点实现在 `monitor/webapp/api_v1.py`（`router = APIRouter(prefix="/api/v1")`），启动文件 `monitor/webapp/api_server.py`。
+
+### 启动
+
+```bash
+cd ~/workspace && /root/monitor-venv/bin/python -m uvicorn api_server:app \
+  --host 0.0.0.0 --port 8080 --app-dir monitor/webapp
+```
+
+监听/开关/Key 见 api.yml `[api]`（enabled/bind/port/api_key）。
+
+### 鉴权
+
+Header `X-API-Key: <key>` 或 `?key=<key>`，匹配 `[api].api_key`（空则回退环境变量 `API_V1_KEY`；两者皆空 → 503 未启用，fail-closed）；无/错 key → 401。
+
+### 端点（全功能，复用 MCP 工具，确定性）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/health` | 数据源健康 |
+| GET | `/api/v1/stock?symbols=&codes=&hk=` | 股票/ETF 行情 |
+| GET | `/api/v1/gold` | 黄金现货+ETF |
+| GET | `/api/v1/fund?codes=` | 基金 |
+| GET | `/api/v1/fx?base=&quote=&days=` | 汇率（含历史） |
+| GET | `/api/v1/fx-currencies` | 全量货币 |
+| GET | `/api/v1/relationship-matrix?hours=&watched=` | 传导矩阵 |
+| GET | `/api/v1/monte-carlo?asset=&days=...` | 概率推演 |
+| GET | `/api/v1/cme-fedwatch` | 美联储加息概率 |
+| GET | `/api/v1/employment?country=` | 就业指标 |
+| GET | `/api/v1/macro-cycle?economies=` | 多周期相位 |
+| GET | `/api/v1/macro-calendar?days=&impact=` | 宏观日历 |
+| GET | `/api/v1/credit-liquidity` | 信用/流动性深度 |
+| GET | `/api/v1/commodities?symbols=&days=` | 大宗商品（含金银比/金油比） |
+| GET | `/api/v1/ai-tech?papers=&chip_papers=&chip_news=&repos=` | 科技前沿（arXiv + GitHub + 芯片） |
+| GET | `/api/v1/ai-models?refresh=&sort=` | AI 模型评测榜（OpenRouter + HF UGI） |
+| GET | `/api/v1/policy-events?keywords=&hours=&analyze=` | 政策事件 |
+| GET | `/api/v1/news?keywords=&summarize=` | 财经新闻 |
+| GET | `/api/v1/vibe-preview` / `/api/v1/vibe-status` | vibe 预览/状态 |
+| GET | `/api/v1/experience-graphs/search?keyword=` | 经验图谱检索 |
+| POST | `/api/v1/sim-trade` | 模拟盘（body 同 MCP 参数） |
+| POST | `/api/v1/vibe-render` | vibe 渲染 |
+| POST | `/api/v1/experience-graphs` | 保存经验图谱 |
+
+交互文档：`http://<host>:8080/api/v1/docs`（Swagger UI）。数据不足/休市 → `blocked`（fail-closed，不估算）。
 
 ## 四、配置（api.yml + config.yml）
 
@@ -329,3 +407,23 @@ cd ~/workspace/monitor
 | 集成方案与 9 条产品线映射 | `AGENT/VibeVideo集成方案.md` |
 | 沙盒工程（分镜 / 分镜表 / 音频） | `.sandbox/films/gold2026/` |
 | 首片成品 | `vibe/outputs/gold2026_final.mp4` |
+
+**自动配音管线**（`vibe-voice-pipeline`）：本地 WASM（sherpa-onnx + Kokoro TTS），子句合成 / T0 对齐 / 发音规范化 / BGM 桥；`vibe_render` 参数 voice / speaker / speed / voice_db / sfx_db / jobs；主题 gold_rate / daily_report / news_digest。
+
+**MCP 工具**：`vibe_preview`（抽帧预览）/ `vibe_render`（后台渲染）/ `vibe_status`（进度/结果）。
+
+**铁律**：画面数字只读真值（LLM 只写文案不写数字）；`data/` 只读，试验代码只写 `.sandbox/`。
+
+## 十、WebUI 全局字体（BicySans）
+
+WebUI 全局使用程序化字体 **BicySans**（三档 Regular 400 / Medium 500 / Bold 700，`font-display: swap`），`--font` 与 `--font-num` 统一指向 BicySans；控件 `button/input/select/textarea{font-family:inherit}` 根除 WebView UA 默认 Arial；ECharts 全部 `setOption` 顶层 `textStyle.fontFamily='BicySans'`（坐标轴/图例/tooltip 统一）。
+
+| 项 | 说明 |
+|---|---|
+| 字体文件 | `monitor/webapp/static/fonts/BicySans-{Regular,Medium,Bold}.ttf`（`--font` 首位；数字经 `--font-num` 一并指向 BicySans，数字非等宽） |
+| 源文件 | `.font/output/BicySans-{Regular,Medium,Bold}.ttf`（构建脚本见 `.font/`） |
+| 声明 | `OFL.txt`（上游许可全文）+ `NOTICE.txt`（衍生声明）随字体分发于 `static/fonts/`；TTF `name` 表含 OFL-1.1 版权/许可描述与许可 URL |
+| 来源 | BicySans 是 **ZCOOL 青稞黄油（ZCOOL QingKe HuangYou）** 的 OFL-1.1 衍生作品 |
+| 例外 | `<code>` 与 `.apiconfig-textarea`（API 配置粘贴框）保留等宽，便于阅读命令/YAML |
+
+> 上传：`.font/output/` 与 `static/fonts/` 均入 git（`.font` 整体被 `.gitignore` 的 `.*` 忽略，上传需 `git add -f`）。

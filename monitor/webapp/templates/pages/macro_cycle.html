@@ -108,6 +108,7 @@ document.addEventListener('DOMContentLoaded', function () {
       series.push({ name: NAMES[eid], type: 'line', showSymbol: false, sampling: 'lttb', data: data });
     }
     gdpChart.setOption({
+      textStyle: { fontFamily: 'BicySans' },
       tooltip: { trigger: 'axis' }, legend: {}, grid: { left: 48, right: 16, bottom: 28 },
       xAxis: { type: 'time' }, yAxis: { type: 'value', name: '同比折年率 %' },
       series: series
@@ -170,6 +171,7 @@ document.addEventListener('DOMContentLoaded', function () {
     }
     if (rseries.length) {
       echarts.init(radarEl).setOption({
+        textStyle: { fontFamily: 'BicySans' },
         tooltip: {}, legend: { data: legend, type: 'scroll', top: 0 },
         radar: { indicator: inds, radius: '60%', center: ['50%', '56%'] },
         series: [{ type: 'radar', data: rseries }]

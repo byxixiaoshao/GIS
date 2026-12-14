@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+{% block content %}
+{% if data.status != 'ok' %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-empty"/></svg>
+  科技前沿暂不可用（{{ data.reason or '数据不足' }}）
+</div>
+{% else %}
+<div class="cards cards--row">
+  <div class="card">
+    <div class="card-label">AI 论文</div>
+    <div class="card-value">{{ data.papers_ai|length }}</div>
+    <div class="card-sub">arxiv AI/LG/CL/CV</div>
+  </div>
+  <div class="card">
+    <div class="card-label">芯片论文</div>
+    <div class="card-value">{{ data.papers_chip|length }}</div>
+    <div class="card-sub">arxiv cs.AR / eess.SY</div>
+  </div>
+  <div class="card">
+    <div class="card-label">GitHub 本周</div>
+    <div class="card-value">{{ data.repos|length }}</div>
+    <div class="card-sub">近 30 天新 AI 仓库</div>
+  </div>
+  <div class="card">
+    <div class="card-label">芯片动态</div>
+    <div class="card-value">{{ data.chip_news|length }}</div>
+    <div class="card-sub">IT之家</div>
+  </div>
+</div>
+{% if data.degraded %}<p class="note dim">部分数据源降级：{{ data.degraded }}（将自动重试）</p>{% endif %}
+{% if data.papers_ai %}
+<h2 class="sec">最新 AI 论文（arxiv）</h2>
+<div class="table-wrap">
+  <table class="dt">
+    <thead><tr><th>论文</th><th>作者</th><th>日期</th></tr></thead>
+    <tbody>
+      {% for p in data.papers_ai %}
+      <tr>
+        <td class="wrap cell-main"><a class="ext" href="{{ p.url }}" target="_blank" rel="noopener noreferrer">{{ p.title }}</a><div class="dim note">{{ p.summary[:160] }}</div></td>
+        <td class="dim">{{ (p.authors[0] if p.authors else '?') }}</td>
+        <td class="dim">{{ p.published }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% if data.papers_chip %}
+<h2 class="sec">芯片与硬件论文（arxiv cs.AR / eess.SY）</h2>
+<div class="table-wrap">
+  <table class="dt">
+    <thead><tr><th>论文</th><th>作者</th><th>日期</th></tr></thead>
+    <tbody>
+      {% for p in data.papers_chip %}
+      <tr>
+        <td class="wrap cell-main"><a class="ext" href="{{ p.url }}" target="_blank" rel="noopener noreferrer">{{ p.title }}</a><div class="dim note">{{ p.summary[:160] }}</div></td>
+        <td class="dim">{{ (p.authors[0] if p.authors else '?') }}</td>
+        <td class="dim">{{ p.published }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% if data.repos %}
+<h2 class="sec">GitHub 本周热门（AI 仓库）</h2>
+<div class="table-wrap">
+  <table class="dt">
+    <thead><tr><th>仓库</th><th>描述</th><th>star</th><th>语言</th></tr></thead>
+    <tbody>
+      {% for r in data.repos %}
+      <tr>
+        <td class="wrap cell-main"><a class="ext" href="{{ r.url }}" target="_blank" rel="noopener noreferrer">{{ r.repo }}</a></td>
+        <td class="dim wrap">{{ r.desc }}</td>
+        <td class="up">{{ r.stars }}</td>
+        <td class="dim">{{ r.lang }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% if data.chip_news %}
+<h2 class="sec">芯片与半导体动态（IT之家）</h2>
+<div class="table-wrap">
+  <table class="dt">
+    <thead><tr><th>动态</th><th>日期</th></tr></thead>
+    <tbody>
+      {% for n in data.chip_news %}
+      <tr>
+        <td class="wrap cell-main"><a class="ext" href="{{ n.url }}" target="_blank" rel="noopener noreferrer">{{ n.title }}</a></td>
+        <td class="dim">{{ n.date }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+<p class="note">数据：arxiv（AI + 芯片硬件，最新提交）+ GitHub API（近 30 天新 AI 仓库，按 star）+ IT之家（芯片/半导体）· 只读展示，不构成投资建议</p>
+{% endif %}
+{% endblock %}

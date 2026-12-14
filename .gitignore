@@ -34,6 +34,9 @@ cache/
 # vibe 数据短视频（本地工程：BGM/成品/分镜，与公共仓库无关，不入库）
 vibe/
 
+# WebUI 截图（本地调试产物，不入库）
+monitor/webapp/shots/
+
 # 本地测试 / AI 记忆 prompt / 手写方案与周报（公共仓库不需要）
 test/
 graph_memory_prompt.md

@@ -214,6 +214,55 @@ def policy_sources(policies):
 
 # ---- 汇率（多国货币实时行情，独立大板块）----
 
+def tech_sector():
+    """科技产业行情（NVDA/MSFT/AAPL + SOXX/BOTZ，yfinance→新浪回退）。SWR 10 分钟。"""
+    import tools_api
+    return cached_slow("tech_sector", tools_api.get_tech_sector_data)
+
+
+def tech_news(limit=10):
+    """科技新闻（Hacker News 入库 + 库内科技分类）。SWR 10 分钟。"""
+    import tools_api
+    return cached_slow("tech_news_%d" % int(limit), tools_api.get_tech_news, int(limit))
+
+
+def macro_calendar(days=7, impact="high"):
+    """宏观数据日历（ForexFactory 本周 + macro_events），SWR 10 分钟。"""
+    import core_engine
+    return cached_slow("macro_cal_%d_%s" % (int(days), impact),
+                       core_engine.fetch_macro_calendar, int(days), impact or "high")
+
+
+def credit_liquidity():
+    """信用/流动性深度（FRED CSV：HY OAS + SOFR + 美债曲线），SWR 10 分钟。"""
+    import core_engine
+    return cached_slow("credit_liquidity", core_engine.fetch_credit_liquidity)
+
+
+def _warm_credit():
+    """后台预热信用数据（首次 FRED 冷算约 26s，预热后页面不阻塞）。"""
+    try:
+        credit_liquidity()
+    except Exception:
+        pass
+
+
+threading.Thread(target=_warm_credit, daemon=True).start()
+
+
+def tech_frontier(papers=15, repos=10, chip_papers=8, chip_news=8):
+    """科技前沿（arxiv AI/芯片论文 + GitHub 热门仓库 + 芯片动态）。SWR 10 分钟。"""
+    import core_engine
+    return cached_slow("tech_frontier_%d_%d_%d_%d" % (papers, repos, chip_papers, chip_news),
+                       core_engine.fetch_tech_frontier, papers, repos, chip_papers, chip_news)
+
+
+def ai_models():
+    """AI 前沿模型榜（OpenCompass CompassBench），SWR 10 分钟。"""
+    import core_engine
+    return cached_slow("ai_models", core_engine.fetch_ai_models)
+
+
 def forex():
     """核心汇率对实时行情（美元指数 + 中美 + 欧/日/英/澳/加/瑞等主要货币）。
 

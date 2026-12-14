@@ -155,6 +155,7 @@
     }
 
     return {
+      textStyle: { fontFamily: "BicySans" },
       animation: !REDUCED,
       animationDuration: 320,
       grid: {
@@ -272,6 +273,7 @@
       if (spec.height) canvas.style.height = spec.height + "px"; else canvas.style.height = "";
       var chart = echarts.init(canvas);
       chart.setOption({
+        textStyle: { fontFamily: "BicySans" },
         backgroundColor: "transparent",
         tooltip: { show: true, textStyle: { color: T.text, fontSize: 12 } },
         series: [{
@@ -468,7 +470,71 @@
         });
       return;
     }
+    var sbc = e.target.closest('[data-action="sim-buy-confirm"]');
+    if (sbc) { e.stopPropagation(); doSimBuy(sbc.closest(".modal-card").querySelector(".sim-buy-sym").textContent); return; }
   });
+
+  // 捕获阶段处理「买入」：阻止冒泡到 .clickable 行（行跳转详情），并打开模态框
+  document.addEventListener("click", function (e) {
+    var b = e.target.closest('[data-action="sim-buy"]');
+    if (b) { e.preventDefault(); e.stopPropagation(); openSimBuy(b.getAttribute("data-symbol")); }
+  }, true);
+
+  function simBuyModal() {
+    var m = document.getElementById("sim-buy-modal");
+    if (m) return m;
+    m = document.createElement("div");
+    m.className = "modal"; m.id = "sim-buy-modal";
+    m.innerHTML = '<div class="modal-card">'
+      + '<div class="modal-title">买入 <b class="sim-buy-sym"></b></div>'
+      + '<div class="modal-sub">模拟盘（模拟资金，非真实交易）</div>'
+      + '<div class="modal-field"><label>数量</label><input type="number" class="input" id="sim-buy-qty" value="1" min="0.01" step="any"></div>'
+      + '<div class="modal-field"><label>轨道</label><select class="select" id="sim-buy-tab"><option value="unlimited">无限轨（现货）</option><option value="high_pressure">高压生存轨</option></select></div>'
+      + '<div class="modal-field"><label>止损价（可选，留空=ATR 自动）</label><input type="number" class="input" id="sim-buy-sl" step="any"></div>'
+      + '<div class="modal-field"><label>止盈价（可选）</label><input type="number" class="input" id="sim-buy-tp" step="any"></div>'
+      + '<div class="modal-msg" id="sim-buy-msg"></div>'
+      + '<div class="modal-actions"><button type="button" class="btn btn--ghost" data-action="sim-buy-cancel">取消</button>'
+      + '<button type="button" class="btn btn--primary" data-action="sim-buy-confirm">买入</button></div>'
+      + '</div>';
+    document.body.appendChild(m);
+    return m;
+  }
+  function openSimBuy(symbol) {
+    var m = simBuyModal();
+    m.querySelector(".sim-buy-sym").textContent = symbol || "";
+    m.querySelector("#sim-buy-qty").value = "1";
+    m.querySelector("#sim-buy-sl").value = "";
+    m.querySelector("#sim-buy-tp").value = "";
+    var msg = m.querySelector("#sim-buy-msg");
+    msg.className = "modal-msg"; msg.textContent = "";
+    m.style.display = "flex";
+    m.querySelector("#sim-buy-qty").focus();
+  }
+  function closeSimBuy() { var m = document.getElementById("sim-buy-modal"); if (m) m.style.display = "none"; }
+  function doSimBuy(symbol) {
+    var m = simBuyModal();
+    var qty = parseFloat(m.querySelector("#sim-buy-qty").value);
+    var tab = m.querySelector("#sim-buy-tab").value;
+    var sl = m.querySelector("#sim-buy-sl").value;
+    var tp = m.querySelector("#sim-buy-tp").value;
+    var msg = m.querySelector("#sim-buy-msg");
+    if (!(qty > 0)) { msg.className = "modal-msg err"; msg.textContent = "请输入正数量"; return; }
+    var btn = m.querySelector('[data-action="sim-buy-confirm"]');
+    btn.disabled = true; msg.className = "modal-msg"; msg.textContent = "提交中…";
+    fetch("/api/sim-trade/buy-json", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ symbol: symbol, qty: qty, tab: tab, sl_price: sl || null, tp_price: tp || null }) })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d && d.status === "ok") {
+          msg.className = "modal-msg ok"; msg.textContent = d.message || "已买入";
+          setTimeout(closeSimBuy, 900);
+        } else {
+          msg.className = "modal-msg err"; msg.textContent = (d && d.error) || "买入失败";
+        }
+      })
+      .catch(function () { msg.className = "modal-msg err"; msg.textContent = "网络错误"; })
+      .finally(function () { btn.disabled = false; });
+  }
   document.addEventListener("keydown", function (e) { if (e.key === "Escape") setNav(false); });
   window.addEventListener("resize", function () { if (window.innerWidth > 900) setNav(false); });
   if (side) {
@@ -551,9 +617,9 @@
       } else {
         // ok 级为「已恢复」通知：用绿色文案与故障告警区分。
         var hasErr = lastAlerts.some(function (a) { return a.level !== "ok"; });
-        alertEl.textContent = hasErr
-          ? "⚠ 服务端告警 " + lastAlerts.length + " 条"
-          : "✅ 部分数据源已恢复";
+        alertEl.innerHTML = hasErr
+          ? '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-warn"/></svg> 服务端告警 ' + lastAlerts.length + ' 条'
+          : '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#i-check"/></svg> 部分数据源已恢复';
         alertEl.classList.toggle("is-alert", hasErr);
         alertEl.classList.toggle("is-ok", !hasErr);
       }
@@ -583,7 +649,7 @@
           '<div class="alert-item__time"></div>' +
         '</div>' +
         '<button class="alert-item__close" type="button" data-action="alert-close" data-id="' +
-        a.id + '" aria-label="确认该条">✕</button>';
+        a.id + '" aria-label="确认该条"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><use href="#i-close"/></svg></button>';
       t.querySelector(".alert-item__tag").textContent = a.source;
       t.querySelector(".alert-item__msg").textContent = a.message;
       t.querySelector(".alert-item__time").textContent = fmtAlertTime(a.ts);

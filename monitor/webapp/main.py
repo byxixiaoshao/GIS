@@ -885,6 +885,29 @@ def policies_page(request: Request):
                    sources=sources)
 
 
+@app.get("/ai-models", response_class=HTMLResponse)
+def ai_models_page(request: Request):
+    """AI 前沿模型榜：OpenCompass CompassBench（模型 + 能力评分）。"""
+    d = deps.ai_models()
+    return _render(request, "pages/ai-models.html", title="AI 前沿模型榜",
+                   active="ai-models", data=d)
+
+
+@app.get("/ai-tech", response_class=HTMLResponse)
+def ai_tech_page(request: Request):
+    """科技前沿：arxiv 最新 AI 论文 + GitHub 热门 AI 仓库（非股市+新闻）。"""
+    d = deps.tech_frontier()
+    return _render(request, "pages/ai-tech.html", title="科技前沿", active="ai-tech", data=d)
+
+
+@app.get("/macro-calendar", response_class=HTMLResponse)
+def macro_calendar_page(request: Request):
+    """宏观数据日历：ForexFactory 本周（未来 7 天高影响事件 + 前值/预期）。"""
+    cal = deps.macro_calendar(days=7, impact="high")
+    return _render(request, "pages/macro-calendar.html", title="宏观数据日历",
+                   active="macro-calendar", cal=cal)
+
+
 @app.get("/partials/policies-table", response_class=HTMLResponse)
 def policies_table(request: Request,
                    kw: str = Query(""),
@@ -1333,6 +1356,13 @@ def factors_macro(request: Request, hours: int = Query(24)):
                    title="宏观传导", **_relationship_ctx(hours))
 
 
+@app.get("/partials/factors-credit", response_class=HTMLResponse)
+def factors_credit(request: Request):
+    """Tab 4 局部：信用与流动性深度（HY OAS + SOFR + 美债曲线，FRED）。"""
+    return _render(request, "partials/factors_credit.html",
+                   title="信用与流动性", credit=deps.credit_liquidity())
+
+
 @app.get("/api/relationship_matrix")
 def api_relationship_matrix(hours: int = Query(24)):
     """关系矩阵 JSON：传导链网络图 + 规则 A/B/C + 流动性状态。确定性，非 LLM。"""
@@ -1587,7 +1617,13 @@ def _sim_block_msg(r):
         nxt = d.get("next_open") or ""
         return "市场闭市 · %s%s" % (d.get("label") or d.get("session") or "",
                                  ("，%s" % nxt) if nxt else "")
-    return reason
+    m = {"no_quote": "取不到当前价格（数据源不可用或该标的不支持）",
+         "no_atr": "风控价补全失败：取不到该标的历史波动率（数据源限流），请显式填写止损/止盈价",
+         "invalid_sl_tp": "止损/止盈价非法",
+         "insufficient_margin": "现金/保证金不足",
+         "account_not_found": "无活跃账户",
+         "market_not_supported": "该市场暂不支持"}
+    return m.get(reason, reason)
 
 
 def _trade_journal_ctx():
@@ -1715,6 +1751,50 @@ async def sim_trade_buy(request: Request, symbol: str = Form(...), qty: float = 
     if r.get("status") != "ok":
         return _render_sim_panel(request, tab, error="买入失败：%s" % _sim_block_msg(r))
     return _render_sim_panel(request, tab)
+
+
+@app.post("/api/sim-trade/buy-json")
+async def sim_trade_buy_json(body: dict):
+    """模拟盘买入（JSON）：供股票/商品/详情页「买入」按钮调用。
+
+    body：symbol/qty 必填，side（默认 buy）/leverage/tab/sl_price/tp_price 可选。
+    sl_price/tp_price 留空则按 ATR 默认风控价（T60 补全）；仍缺边且无显式价时
+    open_position 返回 no_atr（fail-closed）。周末休市 → blocked market_closed。
+    """
+    import trade_engine as te
+    sym = str(body.get("symbol") or "").strip().upper()
+    try:
+        qty = float(body.get("qty") or 0)
+    except (TypeError, ValueError):
+        qty = 0.0
+    tab = body.get("tab") or "unlimited"
+    if not sym or qty <= 0:
+        return {"status": "blocked", "error": "请填写标的与正数量。"}
+
+    def _num(v):
+        try:
+            return float(v) if v not in (None, "") else None
+        except (TypeError, ValueError):
+            return None
+
+    acc = te.get_active_account(tab)
+    if not acc:
+        if tab != "unlimited":
+            return {"status": "blocked", "error": "高压生存轨暂无活跃局，请先开局。"}
+        te.start_round("unlimited")
+        acc = te.get_active_account("unlimited")
+    r = te.open_position(acc["id"], sym, "buy", qty,
+                         leverage=_num(body.get("leverage")),
+                         sl_price=_num(body.get("sl_price")),
+                         tp_price=_num(body.get("tp_price")))
+    if r.get("status") != "ok":
+        return {"status": r.get("status", "blocked"), "error": _sim_block_msg(r)}
+    p = r.get("position") or {}
+    return {"status": "ok",
+            "message": "已买入（模拟盘）：%s ×%.4f" % (sym, qty),
+            "position": {"id": p.get("id"), "symbol": p.get("symbol"),
+                         "entry_price": p.get("entry_price"),
+                         "sl_price": p.get("sl_price"), "tp_price": p.get("tp_price")}}
 
 
 @app.post("/api/sim-trade/sell", response_class=HTMLResponse)

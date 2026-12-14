@@ -2,7 +2,10 @@
 <div class="sec">
   <h2>{{ meta.name or code }}</h2>
   <span class="sec-note">{{ code }}</span>
-  <button type="button" class="btn btn--ghost watch-rm" data-action="watch-add-symbol" data-symbol="{{ code }}">加入监控</button>
+  <div class="row-actions">
+    <button type="button" class="btn btn--primary" data-action="sim-buy" data-symbol="{{ code }}">买入</button>
+    <button type="button" class="btn btn--ghost watch-rm" data-action="watch-add-symbol" data-symbol="{{ code }}">监控</button>
+  </div>
 </div>
 {% set _mst = mkt_status(code) %}
 {% if _mst %}<div class="mst-row">{{ _mst | safe }}</div>{% endif %}

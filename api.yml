@@ -194,3 +194,9 @@ policy:
 # 新闻/关联数据保留期（天）：已处理新闻与关联到期清理，分析结果永久保留。
 analyzer:
   news_retention_days: 7
+# 对外 API（供外界调用；api_key 提交公共仓库前须清空，同 llm.api_key 约定）
+api:
+  enabled: true
+  bind: "0.0.0.0"
+  port: 8080
+  api_key: ""

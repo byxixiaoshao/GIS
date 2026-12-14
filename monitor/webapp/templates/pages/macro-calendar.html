@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="table-wrap">
+  <table class="dt">
+    <thead>
+      <tr><th>时间</th><th>国家</th><th>指标</th><th>前值</th><th>预期</th></tr>
+    </thead>
+    <tbody>
+      {% for e in cal.events %}
+      <tr>
+        <td class="dim">{{ e.time[:16] }}</td>
+        <td>{{ e.currency }}</td>
+        <td class="wrap cell-main">{{ e.title }}</td>
+        <td class="dim">{{ e.previous or '—' }}</td>
+        <td class="dim">{{ e.forecast or '—' }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="dim">未来 7 天暂无高影响宏观数据（ForexFactory 不可达或未入库）</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<p class="note">数据：ForexFactory 本周日历（免登录公开源），未来 7 天高影响事件。预期公布后该列更新为实际值。只读，不构成投资建议。</p>
+{% endblock %}

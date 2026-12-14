@@ -25,6 +25,7 @@ import logging
 import os
 import re
 import sqlite3
+import time
 import threading
 
 import feedparser
@@ -661,6 +662,642 @@ def fetch_gold(spot_symbol="XAU", etf="sh518880"):
         log.warning("gold etf 失败: %s", e)
         _record_health("gold-etf-sina", False, e)
     return res
+
+
+# ================= 商品域 =================
+
+# T68 大宗：tools_api 在 monitor/ 下，按路径惰性加载（与 _fx_commodity_series 同款），
+# 加载失败返回 None → fail-closed 不估算。加载后缓存，避免重复 exec_module。
+_TOOLS_API_CACHE = {"mod": None, "tried": False}
+_MACRO_DATA_CACHE = {"mod": None, "tried": False}
+_MACRO_CAL_LAST = {"ts": 0.0}
+
+
+def _load_tools_api():
+    """惰性加载 monitor/tools_api.py（模块对象）；失败返回 None。"""
+    if _TOOLS_API_CACHE["mod"] is not None:
+        return _TOOLS_API_CACHE["mod"]
+    if _TOOLS_API_CACHE["tried"]:
+        return None
+    _TOOLS_API_CACHE["tried"] = True
+    try:
+        import importlib.util as _ilu
+        import sys as _sys
+        _tp = os.path.join(ROOT, "monitor", "tools_api.py")
+        if not os.path.exists(_tp):
+            log.warning("tools_api.py 不存在: %s", _tp)
+            return None
+        _mon = os.path.join(ROOT, "monitor")
+        if _mon not in _sys.path:
+            _sys.path.insert(0, _mon)  # tools_api 内部 plain import（activity/monte_carlo）
+        _spec = _ilu.spec_from_file_location("_tools_api_comm", _tp)
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        _TOOLS_API_CACHE["mod"] = _mod
+        return _mod
+    except Exception as e:
+        log.warning("tools_api 加载失败: %s", e)
+        return None
+
+
+def _load_macro_data():
+    """惰性加载 monitor/macro_data.py（模块对象）；失败返回 None。"""
+    if _MACRO_DATA_CACHE["mod"] is not None:
+        return _MACRO_DATA_CACHE["mod"]
+    if _MACRO_DATA_CACHE["tried"]:
+        return None
+    _MACRO_DATA_CACHE["tried"] = True
+    try:
+        import importlib.util as _ilu
+        import sys as _sys
+        _mp = os.path.join(ROOT, "monitor", "macro_data.py")
+        if not os.path.exists(_mp):
+            log.warning("macro_data.py 不存在: %s", _mp)
+            return None
+        _mon = os.path.join(ROOT, "monitor")
+        if _mon not in _sys.path:
+            _sys.path.insert(0, _mon)
+        _spec = _ilu.spec_from_file_location("_macro_data_comm", _mp)
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        _MACRO_DATA_CACHE["mod"] = _mod
+        return _mod
+    except Exception as e:
+        log.warning("macro_data 加载失败: %s", e)
+        return None
+
+
+def _round_or_none(v, nd=3):
+    try:
+        if v is None:
+            return None
+        return round(float(v), nd)
+    except Exception:
+        return None
+
+
+def fetch_commodities(symbols="", days=0):
+    """大宗商品行情（复用 monitor/tools_api 已有商品能力，MCP commodities 工具的数据层）。
+
+    品种键（tools_api._COMMODITY_SINA）：crude_oil/brent/natgas/gold/gold_spot/silver/
+    copper/corn/wheat/bitcoin；symbols 逗号分隔过滤，留空=全部。
+    days>0 时对每个品种附近 N 日历史（新浪外盘日K，逐个请求较慢）。
+    ratios：gold_silver（金银比，单位一致）/gold_oil/copper_oil（惯例直接比价的相对强度）；
+    任一价缺失 → null，不估算（fail-closed）。价格缺失的品种列在 unavailable。
+    """
+    _ta = _load_tools_api()
+    if _ta is None:
+        return {"status": "blocked", "reason": "tools_api 加载失败，取价不可用（fail-closed）"}
+    req = [k.strip().lower() for k in str(symbols or "").split(",") if k.strip()]
+    try:
+        raw = json.loads(_ta.get_commodities())
+    except Exception as e:
+        log.warning("get_commodities 失败: %s", e)
+        return {"status": "blocked", "reason": "商品实时行情取不到: %s" % e}
+    if not isinstance(raw, dict) or not raw:
+        return {"status": "blocked", "reason": "get_commodities 返回空，不伪造"}
+    unknown = sorted(set(req) - set(raw.keys()))
+    keys = [k for k in req if k in raw] if req else list(raw.keys())
+    if not keys:
+        return {"status": "blocked", "reason": "无有效品种（unknown=%s）" % ",".join(unknown or ["-"]),
+                "unknown_symbols": unknown}
+    days = max(0, min(int(days or 0), 500))
+    # days>0：历史为逐品种请求（新浪外盘日K）较慢，并发取；clamp 上限避免超大窗口
+    hist_map = {}
+    if days and keys:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _h(k):
+            try:
+                return k, [(d, float(c)) for d, c in (_ta.get_commodities_history(k, days=days) or [])
+                          if c is not None][-days:]
+            except Exception as e:
+                log.warning("商品历史 %s 失败: %s", k, e)
+                return k, []
+
+        with ThreadPoolExecutor(max_workers=min(5, len(keys))) as ex:
+            hist_map = dict(ex.map(_h, keys))
+    items = {}
+    for k in keys:
+        it = dict(raw.get(k) or {})
+        it["key"] = k
+        if it.get("time"):
+            it["as_of"] = it["time"]
+        if days:
+            it["history"] = hist_map.get(k, [])
+        items[k] = it
+    def _price(k):
+        return _round_or_none((items.get(k) or {}).get("price"))
+    def _ratio(name, num, den, note):
+        a, b = _price(num), _price(den)
+        if not a or not b:
+            return {"numerator": num, "denominator": den, "value": None, "note": note + "（数据缺失，不估算）"}
+        return {"numerator": num, "denominator": den, "value": round(a / b, 3), "note": note}
+    ratios = {
+        "gold_silver": _ratio("gold_silver", "gold", "silver",
+                              "金银比=GC=F/SI=F，两者同为美元/金衡盎司，单位一致可直接比"),
+        "gold_oil": _ratio("gold_oil", "gold", "crude_oil",
+                           "金油比=GC=F/CL=F（美元/盎司 ÷ 美元/桶），惯例相对强度指标，非严格量纲可比"),
+        "copper_oil": _ratio("copper_oil", "copper", "crude_oil",
+                             "铜油比=HG=F/CL=F（美元/磅 ÷ 美元/桶），惯例相对强度指标，非严格量纲可比"),
+    }
+    ok = [k for k in keys if _price(k) is not None]
+    return {"keys": keys, "ok": sorted(ok), "items": items, "ratios": ratios,
+            "unavailable": sorted(set(keys) - set(ok)),
+            "unknown_symbols": unknown,
+            "as_of_note": "价格为主源实时/最近成交（周末休市为最近收盘价）；休市旧价不做交易依据"}
+
+
+def fetch_ai_tech(limit=10):
+    """AI/科技叙事（确定性客观抓取，非 LLM）：科技产业行情（NVDA/MSFT/AAPL/SOXX/BOTZ）
+    + 科技新闻（Hacker News 入库）。复用 monitor/tools_api；单部分失败降级 null 不伪造。
+    """
+    _ta = _load_tools_api()
+    if _ta is None:
+        return {"status": "blocked", "reason": "tools_api 加载失败"}
+    try:
+        sector = _ta.get_tech_sector_data()
+    except Exception as e:
+        sector = None
+        log.warning("科技行情失败: %s", e)
+    try:
+        news = _ta.get_tech_news(limit=limit)
+    except Exception as e:
+        news = None
+        log.warning("科技新闻失败: %s", e)
+    if sector is None and news is None:
+        return {"status": "blocked", "reason": "科技数据全取不到（fail-closed）"}
+    return {"status": "ok", "sector": sector, "news": news,
+            "as_of": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+
+
+def fetch_macro_calendar(days=7, impact="", limit=60, refresh=False):
+    """宏观数据日历（ForexFactory 本周 + macro_events 落库，确定性非 LLM）。
+
+    days: 未来天数（1-31）；impact: 高影响过滤（high/medium/low，空=全部）；
+    limit 上限 100。events=[{time,currency,impact,title,forecast,previous}]；
+    forecast 在公布后为实际值（FF 惯例）。空/不可达 → blocked（fail-closed）。
+    """
+    _md = _load_macro_data()
+    if _md is None:
+        return {"status": "blocked", "reason": "macro_data 加载失败"}
+    try:
+        if refresh or (time.time() - _MACRO_CAL_LAST["ts"] > 3600):
+            _md.ingest_macro_calendar()  # 只抓 FF 本周日历（FRED/VIX 慢，不在此链）
+            _MACRO_CAL_LAST["ts"] = time.time()
+    except Exception as e:
+        log.warning("宏观日历 ingest 失败: %s", e)
+    try:
+        _days = max(1, min(int(days or 7), 31))
+        d = _md.get_macro_calendar(days=_days,
+                                   impact=(str(impact or "").strip() or None),
+                                   limit=max(1, min(int(limit or 60), 100)))
+        events = d.get("events") or []
+        if not events:
+            return {"status": "blocked", "reason": "宏观日历为空（FF 不可达/未入库）",
+                    "days": _days, "events": []}
+        return {"status": "ok", "days": _days, "impact": impact or "all",
+                "count": len(events), "events": events,
+                "as_of": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    except Exception as e:
+        return {"status": "blocked", "reason": str(e)[:120]}
+
+
+_CREDIT_FRED_SIDS = ["BAMLH0A0HYM2", "SOFR", "DGS10", "DGS30", "DGS3MO", "DGS2"]
+_CREDIT_CACHE = {"ts": 0.0, "data": None}
+
+
+def _fred_csv_tail(sid, n=1300):
+    """FRED 免 key CSV 最近 n 行 [(date, value)]；限流 600ms 间隔 + 重试。失败返回 []。"""
+    url = str(_apiconfig().get("macro", "fred_csv",
+                               "https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}")).format(sid=sid)
+    for _attempt in range(2):
+        try:
+            r = creq.get(url, timeout=15, impersonate="chrome")
+            vals = []
+            for row in r.text.strip().split("\n")[1:]:
+                parts = row.split(",")
+                if len(parts) >= 2 and parts[1] not in ("", "."):
+                    try:
+                        vals.append((parts[0], float(parts[1])))
+                    except ValueError:
+                        pass
+            if vals:
+                return vals[-n:]  # CSV 旧→新，取尾部最近 n 行
+        except Exception:
+            pass
+        time.sleep(0.7)
+    return []
+
+
+def fetch_credit_liquidity():
+    """信用/流动性深度（FRED 免 key CSV，确定性非 LLM）。
+
+    HY OAS BAMLH0A0HYM2（20 日变化 / 5 年分位 / state tight|neutral|wide）+ SOFR
+    + 美债曲线利差（10Y-3M / 10Y-2Y / 30Y-10Y）。5 分钟 TTL 缓存；
+    HY 利差取不到 → blocked（fail-closed，不估算）。
+    """
+    now = time.time()
+    if _CREDIT_CACHE["data"] is not None and (now - _CREDIT_CACHE["ts"]) < 300:
+        return _CREDIT_CACHE["data"]
+    series = {}
+    for sid in _CREDIT_FRED_SIDS:
+        series[sid] = _fred_csv_tail(sid)
+        time.sleep(0.55)
+    hy = series.get("BAMLH0A0HYM2") or []
+    if not hy:
+        return {"status": "blocked", "reason": "HY 利差取不到（fail-closed）"}
+    hy_val = hy[-1][1]
+    hy_20d = round(hy_val - hy[-21][1], 2) if len(hy) > 21 else None
+    hist = [v for _, v in hy][-1250:]
+    pct = round(sum(1 for v in hist if v <= hy_val) / len(hist) * 100, 1) if hist else None
+    if hy_val > 4.0 or (hy_20d is not None and hy_20d > 0.4):
+        state = "wide"
+    elif hy_val < 2.5:
+        state = "tight"
+    else:
+        state = "neutral"
+
+    def _last(s):
+        return s[-1][1] if s else None
+
+    d10, d30, d3, d2 = (_last(series.get(k)) for k in ("DGS10", "DGS30", "DGS3MO", "DGS2"))
+
+    def _spread(a, b):
+        return round(a - b, 2) if (a is not None and b is not None) else None
+
+    sofr = series.get("SOFR")
+    sofr_val = _last(sofr)
+    out = {"status": "ok", "as_of": hy[-1][0],
+           "hy_oas": {"value": round(hy_val, 2), "change_20d": hy_20d,
+                       "pct_5y": pct, "state": state},
+           "sofr": {"value": round(sofr_val, 2) if sofr_val is not None else None},
+           "curve": {"dgs10": d10, "dgs30": d30, "dgs3mo": d3, "dgs2": d2,
+                     "spread_10y_3m": _spread(d10, d3), "spread_10y_2y": _spread(d10, d2),
+                     "spread_30y_10y": _spread(d30, d10)},
+           "source": "fred_csv"}
+    _CREDIT_CACHE.update({"ts": now, "data": out})
+    return out
+
+
+_AI_MODELS_CACHE = {"ts": 0.0, "data": None}
+
+
+_OPENAI_RSS = "https://openai.com/news/rss.xml"
+_MODEL_NEWS_CACHE = {"ts": 0.0, "data": None}
+
+
+def _fetch_model_news(refresh=False):
+    """官方最新模型/产品发布动态（OpenAI News RSS，确定性非 LLM）。
+
+    抓取 OpenAI 官方 News 的近期条目（GPT/Introducing/模型发布相关），12h 缓存；
+    失败 → 空列表（调用方降级，不编造）。
+    """
+    import re as _re
+    now = time.time()
+    if not refresh and _MODEL_NEWS_CACHE["data"] is not None and (now - _MODEL_NEWS_CACHE["ts"]) < 43200:
+        return _MODEL_NEWS_CACHE["data"]
+    items = []
+    try:
+        r = creq.get(_OPENAI_RSS, timeout=20, impersonate="chrome")
+        if r.status_code == 200:
+            x = r.text
+            for it in _re.findall(r'<item>(.*?)</item>', x, _re.S)[:25]:
+                t = _re.search(r'<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>', it, _re.S)
+                d = _re.search(r'<pubDate>(.*?)</pubDate>', it, _re.S)
+                lnk = _re.search(r'<link>(.*?)</link>', it, _re.S)
+                ti = (t.group(1).strip() if t else "")
+                if ti and _re.search(r'GPT|Introducing|model|Model|发布', ti):
+                    items.append({"title": ti, "date": (d.group(1)[:16] if d else ""),
+                                  "url": (lnk.group(1).strip() if lnk else "")})
+    except Exception:
+        pass
+    _MODEL_NEWS_CACHE.update({"ts": now, "data": items})
+    return items[:12]
+
+
+_OPENROUTER_MODELS = "https://openrouter.ai/api/v1/models"
+# HF 源：huggingface.co 直连优先，不可达回退 hf-mirror.com（同一 UGI-Leaderboard space）
+_UGI_URLS = [
+    "https://huggingface.co/spaces/DontPlanToEnd/UGI-Leaderboard/resolve/main/ugi-leaderboard-data.csv",
+    "https://hf-mirror.com/spaces/DontPlanToEnd/UGI-Leaderboard/resolve/main/ugi-leaderboard-data.csv",
+]
+
+
+def _fetch_openrouter_benchmarks():
+    """OpenRouter 模型目录内嵌的最新评测（LMArena 设计竞技场 elo + Artificial Analysis 指数）。
+
+    /api/v1/models 返回 466 模型，275 含 benchmarks（OpenRouter 每日同步，最新）；
+    失败 → None（调用方降级）。
+    """
+    try:
+        r = creq.get(_OPENROUTER_MODELS, timeout=25, impersonate="chrome")
+        if r.status_code != 200:
+            return None
+        d = r.json()
+    except Exception:
+        return None
+    seen = {}
+    for m in (d.get("data") or []):
+        mid = m.get("id") or ""
+        base = mid.split(":")[0]  # 去 batch/nitro 等变体
+        if base in seen:
+            continue
+        b = m.get("benchmarks") or {}
+        aa = b.get("artificial_analysis") or {}
+        da = b.get("design_arena") or []
+        elo = win_rate = rank = cat = ""
+        if da:
+            best = max(da, key=lambda x: x.get("elo") or 0)
+            elo = best.get("elo")
+            win_rate = best.get("win_rate")
+            rank = best.get("rank")
+            cat = (best.get("arena") or "") + "·" + (best.get("category") or "")
+        ai = aa.get("intelligence_index")
+        if ai is None and not da:
+            continue  # 无任何评测分
+        name = m.get("name") or mid
+        disp = name.split(": ", 1)[-1] if ": " in name else name
+        c = m.get("created")
+        created = datetime.datetime.utcfromtimestamp(c).strftime("%Y-%m-%d") if isinstance(c, int) else ""
+        seen[base] = {"model": disp, "org": mid.split("/")[0],
+                      "elo": elo, "win_rate": win_rate, "rank": rank,
+                      "category": cat, "ai_index": ai,
+                      "created": created}
+    rows = [v for v in seen.values() if v["ai_index"] is not None or v["elo"] != ""]
+    rows.sort(key=lambda x: (x["ai_index"] is not None, x["ai_index"] or 0,
+                             x["elo"] or 0), reverse=True)
+    return rows
+
+
+def _fetch_ugi():
+    """HF 镜像 UGI-Leaderboard（通用智能指数，确定性非 LLM）。
+
+    1420 行，Test Date 更新到当日；UGI 总分/写作/自然智能/参数/发布日期。
+    按测试日期倒序 + UGI 降序，同模型多 template 去重，取前 40；失败 → None。
+    """
+    import csv as _csv
+    import io as _io
+    import datetime as _dt
+    txt = None
+    for u in _UGI_URLS:
+        try:
+            r = creq.get(u, timeout=40, impersonate="chrome")
+            if r.status_code == 200:
+                txt = r.text.lstrip(chr(0xfeff))
+                break
+        except Exception:
+            continue
+    if txt is None:
+        return None
+    try:
+        rows = list(_csv.reader(_io.StringIO(txt)))
+    except Exception:
+        return None
+    if not rows or len(rows[0]) < 25:
+        return None
+    out = []
+    for row in rows[1:]:
+        if len(row) < 25:
+            continue
+
+        def f(i):
+            try:
+                return float(row[i])
+            except Exception:
+                return None
+
+        ugi = f(12)
+        if ugi is None:
+            continue
+        model = (row[0] or "").strip()
+        if not model:
+            continue
+        out.append({"model": model,
+                    "org": model.split("/")[0] if "/" in model else "",
+                    "release": row[2].strip(), "test": row[3].strip(),
+                    "params": f(6), "ugi": ugi,
+                    "writing": f(11), "natint": f(20),
+                    "thinking": row[48].strip() if len(row) > 48 else "",
+                    "url": row[1].strip()})
+    if not out:
+        return None
+
+    def _k(x):
+        try:
+            d = _dt.datetime.strptime(x["test"], "%m/%d/%Y").toordinal()
+        except Exception:
+            d = 0
+        return (d, x["ugi"] or 0)
+
+    out.sort(key=_k, reverse=True)
+    import re as _re
+    seen = set()
+    uniq = []
+    for x in out:
+        # 同一基础模型有多个 reasoning 模板变体，只留最新测试的一条
+        base = _re.sub(r"\s*\(reasoning=.*?\)$", "", x["model"])
+        if base in seen:
+            continue
+        seen.add(base)
+        uniq.append(x)
+    return uniq
+
+
+def _date_key(s):
+    """日期字符串转可比较整数：M/D/YYYY 或 YYYY-MM-DD → YYYYMMDD。"""
+    s = (s or "").strip()
+    if "/" in s:
+        p = s.split("/")
+        if len(p) == 3:
+            try:
+                return int(p[2]) * 10000 + int(p[0]) * 100 + int(p[1])
+            except Exception:
+                return 0
+    try:
+        return int(s.replace("-", "")) if s else 0
+    except Exception:
+        return 0
+
+
+def _sort_models(src_id, models, sort):
+    """按最强（分数）或最新（日期）排序。"""
+
+    def strong(m):
+        if src_id == "hf_ugi":
+            return m.get("ugi") or 0
+        # 有 AA 智能指数的优先，其次按 Elo（量纲不同，不能直接混比）
+        if m.get("ai_index") is not None:
+            return (1, m["ai_index"])
+        return (0, m.get("elo") or 0)
+
+    if sort == "latest":
+        return sorted(models, key=lambda m: (_date_key(
+            m.get("test") if src_id == "hf_ugi" else m.get("created")), strong(m)), reverse=True)
+    return sorted(models, key=strong, reverse=True)
+
+
+def _apply_sort(out, sort):
+    """对已抓取结果按 sort 排序（不改缓存原始数据）。"""
+    if sort not in ("strong", "latest"):
+        sort = "strong"
+    out2 = dict(out)
+    out2["sources"] = [dict(s, models=_sort_models(s["id"], s["models"], sort)) for s in out["sources"]]
+    return out2
+
+
+def fetch_ai_models(refresh=False, sort="strong"):
+    """AI 前沿模型榜（只取更新的数据源，确定性非 LLM）。
+
+    OpenRouter（LMArena 设计竞技场 Elo + Artificial Analysis 智能指数，每日同步）
+    + HF 源 UGI-Leaderboard（通用智能指数，测试日期到当日；huggingface.co 直连优先，
+    不可达回退 hf-mirror.com）。sort：strong（最强，按分数）/ latest（最新，按日期）。
+    不限制数量（全量）；单源失败降级（其余仍返回）；全部失败 → blocked（fail-closed）。
+    """
+    now = time.time()
+    if not refresh and _AI_MODELS_CACHE["data"] is not None and (now - _AI_MODELS_CACHE["ts"]) < 21600:
+        return _apply_sort(_AI_MODELS_CACHE["data"], sort)
+    sources = []
+    degraded = []
+
+    # --- OpenRouter（每日同步，最新） ---
+    or_rows = _fetch_openrouter_benchmarks()
+    if or_rows:
+        sources.append({"id": "openrouter",
+                        "name": "OpenRouter",
+                        "as_of": datetime.datetime.now().strftime("%Y-%m-%d"),
+                        "count": len(or_rows), "models": or_rows})
+    else:
+        degraded.append("OpenRouter")
+
+    # --- HF 源 UGI-Leaderboard（直连优先，镜像回退，当日测试） ---
+    ugi_rows = _fetch_ugi()
+    if ugi_rows:
+        tests = [x["test"] for x in ugi_rows if x.get("test")]
+        sources.append({"id": "hf_ugi",
+                        "name": "HF UGI",
+                        "as_of": max(tests, key=_date_key) if tests else "",
+                        "count": len(ugi_rows), "models": ugi_rows})
+    else:
+        degraded.append("HF UGI")
+
+    if not sources:
+        return {"status": "blocked", "reason": "评测源全部不可达：" + "、".join(degraded)}
+    out = {"status": "ok", "as_of": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+           "sources": sources, "count": sum(s["count"] for s in sources),
+           "degraded": degraded, "latest": _fetch_model_news()}
+    _AI_MODELS_CACHE.update({"ts": now, "data": out})
+    return _apply_sort(out, sort)
+
+_ARXIV_Q = "cat:cs.AI OR cat:cs.LG OR cat:cs.CL OR cat:cs.CV"
+_ARXIV_CHIP_Q = "cat:cs.AR OR cat:eess.SY"
+_ITHOME_RSS = "https://www.ithome.com/rss/"
+_CHIP_KW = r"芯片|半导体|制程|EUV|光刻|晶圆|晶片|NVIDIA|英伟达|AMD|台积电|TSMC|处理器|算力|GPU|HBM|封装|晶圆厂"
+_TECH_CACHE = {"ts": 0.0, "data": None}
+
+
+def _arxiv_papers(query, n):
+    """arxiv 最新论文（按 query），失败 → []。"""
+    import urllib.parse as _up
+    import xml.etree.ElementTree as ET
+    try:
+        url = ("https://export.arxiv.org/api/query?search_query=%s&start=0&max_results=%d"
+               "&sortBy=submittedDate&sortOrder=descending" % (_up.quote(query), n))
+        r = creq.get(url, timeout=20, impersonate="chrome")
+        if r.status_code != 200:
+            return []
+        root = ET.fromstring(r.text)
+        ns = {"a": "http://www.w3.org/2005/Atom"}
+        out = []
+        for e in root.findall("a:entry", ns):
+            eid = (e.findtext("a:id", "", ns) or "").rsplit("/abs/", 1)[-1]
+            auths = [x.findtext("a:name", "", ns) or "" for x in e.findall("a:author", ns)]
+            out.append({"title": (e.findtext("a:title", "", ns) or "").strip().replace("\n", " "),
+                        "id": eid, "url": e.findtext("a:id", "", ns) or "",
+                        "authors": auths[:4],
+                        "published": (e.findtext("a:published", "", ns) or "")[:10],
+                        "summary": (e.findtext("a:summary", "", ns) or "").strip()[:400]})
+        return out
+    except Exception:
+        return []
+
+
+def _fetch_chip_news(limit=8):
+    """芯片/半导体动态（IT之家 RSS，关键词过滤），失败 → []。"""
+    import re as _re
+    items = []
+    try:
+        r = creq.get(_ITHOME_RSS, timeout=20, impersonate="chrome")
+        if r.status_code == 200:
+            for it in _re.findall(r'<item>(.*?)</item>', r.text, _re.S)[:80]:
+                t = _re.search(r'<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>', it, _re.S)
+                d = _re.search(r'<pubDate>(.*?)</pubDate>', it, _re.S)
+                lnk = _re.search(r'<link>(.*?)</link>', it, _re.S)
+                ti = (t.group(1).strip() if t else "")
+                if ti and _re.search(_CHIP_KW, ti):
+                    items.append({"title": ti, "date": (d.group(1)[:16] if d else ""),
+                                  "url": (lnk.group(1).strip() if lnk else "")})
+    except Exception:
+        pass
+    return items[:limit]
+
+
+def fetch_tech_frontier(refresh=False, papers=15, repos=10, chip_papers=8, chip_news=8):
+    """科技前沿（确定性非 LLM）：arxiv 论文（AI + 芯片硬件分组）+ GitHub 热门仓库 + 芯片动态。
+
+    papers/repos/chip_papers/chip_news 控制条数（上限 30/20/15/15）；任一子项失败降级
+    （其余子项仍返回）；全失败 → blocked（fail-closed）。1h 缓存。
+    """
+    import re as _re
+    now = time.time()
+    if not refresh and _TECH_CACHE["data"] is not None and (now - _TECH_CACHE["ts"]) < _TECH_CACHE.get("ttl", 3600):
+        return _TECH_CACHE["data"]
+    papers = max(1, min(papers, 30))
+    repos = max(1, min(repos, 20))
+    chip_papers = max(1, min(chip_papers, 15))
+    chip_news = max(1, min(chip_news, 15))
+    out = {"status": "ok", "source": "arxiv + GitHub + IT之家",
+           "as_of": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+           "papers_ai": [], "papers_chip": [], "repos": [], "chip_news": []}
+    errors = []
+    pa = _arxiv_papers(_ARXIV_Q, papers)
+    if pa:
+        out["papers_ai"] = pa
+    else:
+        errors.append("arxiv AI")
+    pc = _arxiv_papers(_ARXIV_CHIP_Q, chip_papers)
+    if pc:
+        out["papers_chip"] = pc
+    else:
+        errors.append("arxiv 芯片")
+    try:
+        since = (datetime.datetime.utcnow() - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
+        gurl = ("https://api.github.com/search/repositories?q=topic:ai+created:>%s"
+                "&sort=stars&order=desc&per_page=%d" % (since, repos))
+        r = creq.get(gurl, timeout=20, impersonate="chrome",
+                     headers={"Accept": "application/vnd.github+json"})
+        if r.status_code == 200:
+            for it in (r.json().get("items") or [])[:repos]:
+                out["repos"].append({"repo": it.get("full_name", ""),
+                    "url": it.get("html_url", ""),
+                    "desc": (it.get("description") or "")[:160],
+                    "stars": it.get("stargazers_count", ""),
+                    "lang": it.get("language") or ""})
+        else:
+            errors.append("github HTTP %s" % r.status_code)
+    except Exception as e:
+        errors.append("github: %s" % str(e)[:80])
+    cn = _fetch_chip_news(chip_news)
+    if cn:
+        out["chip_news"] = cn
+    else:
+        errors.append("芯片动态")
+    if not (out["papers_ai"] or out["papers_chip"] or out["repos"] or out["chip_news"]):
+        return {"status": "blocked", "reason": "科技前沿数据不可达（%s）" % "; ".join(errors[:2])}
+    if errors:
+        out["degraded"] = "; ".join(errors[:2])
+    _TECH_CACHE.update({"ts": now, "data": out, "ttl": 300 if errors else 3600})
+    return out
 
 
 # ================= 基金域 =================
