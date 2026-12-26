@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block page_actions %}
+<button class="btn" type="button" data-action="refresh">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#i-refresh"/></svg>
+  立即刷新
+</button>
+{% endblock %}
+{% block content %}
+<div class="newsroom-page newsroom-page--sources">
+<div class="toolbar newsroom-toolbar">
+  <span class="note">每 5 秒自动更新 · 状态由守护进程抓取时登记（source_health），陈旧记录（超过 24 小时未更新）会被淡化显示</span>
+</div>
+
+<div id="sources-refresh" data-poll="{{ front_config().sources_poll_ms // 1000 }}" data-poll-url="/partials/sources-refresh">
+  <div class="loading">加载中…</div>
+</div>
+</div>
+{% endblock %}

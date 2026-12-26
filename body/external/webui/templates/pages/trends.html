@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="editorial-page editorial-page--trends">
+<section class="editorial-controls editorial-controls--trends" aria-label="走势筛选">
+<form class="toolbar"
+      hx-get="/partials/trends-chart"
+      hx-target="#trends-chart"
+      hx-trigger="change from:input[type=checkbox], change from:select"
+      hx-include="closest form">
+  {% for n in names %}
+  <label class="chip">
+    <input type="checkbox" name="sel" value="{{ n }}" {{ 'checked' if n in selected else '' }}>
+    <span class="chip-dot"></span>
+    <span class="chip-text">{{ n }}</span>
+  </label>
+  {% endfor %}
+  <select class="select" name="gran" aria-label="数据粒度">
+    <option value="daily" {{ 'selected' if gran == 'daily' else '' }}>日线 · 全历史</option>
+    <option value="min1" {{ 'selected' if gran == 'min1' else '' }}>分时 · 当日（1分钟）</option>
+    <option value="min5" {{ 'selected' if gran == 'min5' else '' }}>分时 · 近5日（5分钟）</option>
+    <option value="min60" {{ 'selected' if gran == 'min60' else '' }}>分时 · 近1月（小时线）</option>
+  </select>
+</form>
+</section>
+
+<section class="editorial-market editorial-market--trend-chart" aria-label="市场走势">
+<div id="trends-chart"
+     hx-get="/partials/trends-chart"
+     hx-trigger="load"
+     hx-include=".editorial-controls--trends .toolbar"
+     hx-swap="innerHTML" data-refresh-target>
+  <div class="loading">加载中…</div>
+</div>
+</section>
+</section>
+<script>
+(function () {
+  // 分时/日线 + 标的选择持久化到 URL：刷新后恢复（不回日线/初始），根治"硬刷新回初始"
+  function syncUrl() {
+    var form = document.querySelector('.editorial-controls--trends .toolbar');
+    if (!form) return;
+    var params = new URLSearchParams();
+    var g = form.querySelector('select[name=gran]');
+    if (g && g.value && g.value !== 'daily') params.set('gran', g.value);
+    form.querySelectorAll('input[name=sel]:checked').forEach(function (c) { params.append('sel', c.value); });
+    var qs = params.toString();
+    history.replaceState(null, '', location.pathname + (qs ? '?' + qs : ''));
+  }
+  document.addEventListener('change', function (e) {
+    if (e.target.closest('.editorial-controls--trends')) syncUrl();
+  });
+  syncUrl();
+})();
+</script>
+{% endblock %}

@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="editorial-page editorial-page--agriculture">
+<p class="page-sub editorial-section-title">USDA 基本面报告日历 · 产量 / 库存 / 播种意向 / 种植面积</p>
+<div class="table-wrap editorial-table-wrap">
+  <table class="dt editorial-table">
+    <thead><tr><th>日期</th><th>类型</th><th>报告</th><th>数据</th></tr></thead>
+    <tbody>
+      {% for r in fund['items'] %}
+      <tr>
+        <td class="dim">{{ r.date }}</td>
+        <td>{{ r.type }}</td>
+        <td class="wrap cell-main"><a href="{{ r.url }}" target="_blank" rel="noopener">{{ r.title }}</a></td>
+        <td>
+          {% if r.pdf %}<a href="{{ r.pdf }}" target="_blank" rel="noopener">PDF</a>{% endif %}
+          {% if r.data %}<a href="{{ r.data }}" target="_blank" rel="noopener">数据</a>{% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="dim">{% if fund['status'] == 'blocked' %}USDA 基本面报告暂不可用{% else %}暂无报告{% endif %}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<p class="page-sub editorial-section-title">美国主要作物产量 / 面积 / 单产（USDA Crop Production 解析）</p>
+<div class="table-wrap editorial-table-wrap">
+  <table class="dt editorial-table">
+    <thead><tr><th>作物</th><th>收获面积 25/26</th><th>单产 25/26</th><th>产量 26</th></tr></thead>
+    <tbody>
+      {% for c in cropf['items'] %}
+      <tr>
+        <td class="wrap cell-main">{{ c.crop }}</td>
+        <td class="num">{{ c.area_harvested_2025 if c.area_harvested_2025 is not none else '—' }} / {{ c.area_harvested_2026 if c.area_harvested_2026 is not none else '—' }}</td>
+        <td class="num">{{ c.yield_2025 if c.yield_2025 is not none else '—' }} / {{ c.yield_2026 if c.yield_2026 is not none else '—' }} {{ c.yield_unit }}</td>
+        <td class="num">{{ c.production_2026 if c.production_2026 is not none else '—' }} {{ c.yield_unit }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="dim">{% if cropf['status'] == 'blocked' %}Crop Production 数值解析暂不可用{% else %}暂无数据{% endif %}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<p class="page-sub editorial-section-title">美国农业部 NASS 今日 / 近期发布</p>
+<div class="table-wrap editorial-table-wrap">
+  <table class="dt editorial-table">
+    <thead><tr><th>日期</th><th>报告</th></tr></thead>
+    <tbody>
+      {% for r in nass['items'] %}
+      <tr>
+        <td class="dim">{{ r.date }}</td>
+        <td class="wrap cell-main">{% if r.url %}<a href="{{ r.url }}" target="_blank" rel="noopener">{{ r.title }}</a>{% else %}{{ r.title }}{% endif %}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="2" class="dim">{% if nass['status'] == 'blocked' %}NASS 暂不可用{% else %}今日暂无发布{% endif %}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<p class="page-sub editorial-section-title">中国农业农村部 政策与要闻</p>
+<div class="table-wrap editorial-table-wrap">
+  <table class="dt editorial-table">
+    <thead><tr><th>日期</th><th>标题</th></tr></thead>
+    <tbody>
+      {% for r in moa['items'] %}
+      <tr><td class="dim">{{ r.date }}</td><td class="wrap cell-main"><a href="{{ r.url }}" target="_blank" rel="noopener">{{ r.title }}</a></td></tr>
+      {% else %}
+      <tr><td colspan="2" class="dim">{% if moa['status'] == 'blocked' %}农业农村部暂不可用{% else %}暂无条目{% endif %}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<p class="note">基本面报告来自 USDA 官方数字库（产量/库存/播种意向/种植面积，含主要作物面积/单产/产量解析）；NASS 为发布日程；农业农村部为政策与要闻。农业新闻见「新闻」页。农产品行情与比价见「大宗商品」页。只读，不构成投资建议。</p>
+</section>
+{% endblock %}

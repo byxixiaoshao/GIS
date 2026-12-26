@@ -1,0 +1,23 @@
+# 高考高校数据模块配置
+province: hebei            # 数据目录省份键（hf-mirror 路径）
+province_zh: 河北          # 中文省名（入库 province 列）
+years: [2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025]
+
+mirror: "https://hf-mirror.com/datasets/choucsan/Gaokao-Compass-11M/resolve/main"
+db: "db/gaokao.db"
+
+# 表文件映射（GaokaoCompass 文件名 -> 目标表）
+tables:
+  score: school-admission
+  major_score: major-admission
+  plan: enrollment-plan
+  score_range: score-range
+
+# 增量（掌上高考 static-data.gaokao.cn，无 auth）
+incr_base: "https://static-data.gaokao.cn/www/2.0"
+
+# 第二步：目标高校（公告抓取；当前留空）
+target_universities: []
+
+# 官方名单（教育部）——双一流
+lists_dir: "data/lists"

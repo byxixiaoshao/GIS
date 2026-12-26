@@ -34,8 +34,11 @@ cache/
 # vibe 数据短视频（本地工程：BGM/成品/分镜，与公共仓库无关，不入库）
 vibe/
 
-# WebUI 截图（本地调试产物，不入库）
-monitor/webapp/shots/
+# 字体输出（本地字体，不入库）
+.font/
+
+# WebUI 截图（本地调试产物，不入库；body 化后路径）
+body/external/webui/shots/
 
 # 本地测试 / AI 记忆 prompt / 手写方案与周报（公共仓库不需要）
 test/
@@ -43,3 +46,6 @@ graph_memory_prompt.md
 AGENT/MCP工具优化建议.md
 AGENT/VibeVideo集成方案.md
 AGENT/周报-*.md
+AGENT/日报-*.md
+AGENT/晚报-*.md
+AGENT/情报研判-*.md

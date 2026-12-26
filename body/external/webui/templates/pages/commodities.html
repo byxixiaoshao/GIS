@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="editorial-page editorial-page--commodities">
+<section class="editorial-summary editorial-summary--commodities" aria-label="宏观摘要">
+<div class="cards cards--row">
+  <div class="card">
+    <div class="card-label">地缘风险指数</div>
+    <div class="card-value">{{ geo.score }}</div>
+    <div class="card-sub">近24h · {{ geo.hits }} 条驱动</div>
+  </div>
+  <div class="card">
+    <div class="card-label">美元指数 DXY</div>
+    <div class="card-value">{{ dxy.level if dxy else '—' }}</div>
+    <div class="card-sub">{{ dxy.change_pct }}% 当日</div>
+  </div>
+</div>
+</section>
+
+<section class="editorial-market editorial-market--commodities" aria-label="大宗商品行情">
+<div class="table-wrap">
+  <table class="dt">
+    <thead>
+      <tr><th>商品</th><th>交易状态</th><th>最新</th><th>当日</th><th>日内区间</th><th>近5日</th><th>近20日</th><th>操作</th></tr>
+    </thead>
+    <tbody>
+      {% for it in items %}
+      <tr>
+        <td class="commodity-cell">
+          <div class="commodity-name">{{ it.name }}</div>
+          <div class="commodity-cat">{{ it.cat }}</div>
+        </td>
+        <td>{{ mkt_pill(it.symbol) | safe }}</td>
+        <td class="num">{{ it.price }}</td>
+        <td class="{{ 'up' if (it.change_pct or 0) > 0 else 'down' if (it.change_pct or 0) < 0 else '' }}">
+          {% if it.change_pct is not none %}
+            {% if (it.change_pct or 0) > 0 %}▲{% elif (it.change_pct or 0) < 0 %}▼{% else %}—{% endif %} {{ it.change_pct }}%
+          {% else %}—{% endif %}
+        </td>
+        <td class="num dim">{{ it.high if it.high is not none else '—' }} / {{ it.low if it.low is not none else '—' }}</td>
+        <td class="{{ 'up' if (it.chg5 or 0) > 0 else 'down' if (it.chg5 or 0) < 0 else '' }}">{{ it.chg5 if it.chg5 is not none else '—' }}</td>
+        <td class="{{ 'up' if (it.chg20 or 0) > 0 else 'down' if (it.chg20 or 0) < 0 else '' }}">{{ it.chg20 if it.chg20 is not none else '—' }}</td>
+        <td><div class="row-actions">
+          <button type="button" class="btn btn--primary" data-action="sim-buy" data-symbol="{{ it.symbol }}">买入</button>
+          <button type="button" class="btn btn--ghost watch-rm" data-action="watch-add-symbol" data-symbol="{{ it.symbol }}">监控</button>
+        </div></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+</section>
+
+<section class="editorial-comparison" aria-label="商品联动对照">
+<p class="page-sub">联动对照（勾选商品，与黄金同图对比）</p>
+<form class="toolbar toolbar--chips"
+      hx-get="/partials/commodities-chart"
+      hx-target="#commodities-chart"
+      hx-trigger="change from:input[type=checkbox]"
+      hx-include="closest form">
+  {% for it in items %}
+  <label class="chip">
+    <input type="checkbox" name="sel" value="{{ it.key }}" {{ 'checked' if it.key in selected else '' }}>
+    <span class="chip-dot"></span>
+    <span class="chip-text">{{ it.name }}</span>
+  </label>
+  {% endfor %}
+</form>
+
+<div id="commodities-chart"
+     hx-get="/partials/commodities-chart"
+     hx-trigger="load"
+     hx-include=".toolbar"
+     hx-swap="innerHTML" data-refresh-target>
+  <div class="loading">加载中…</div>
+</div>
+</section>
+</section>
+{% endblock %}

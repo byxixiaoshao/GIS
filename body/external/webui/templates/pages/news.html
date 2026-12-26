@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="editorial-page editorial-page--news">
+<div class="filters editorial-filters"
+     hx-get="/partials/news-table"
+     hx-target="#news-table"
+     hx-trigger="change from:(.toolbar select), keyup delay:400ms from:(.search-row input[type=search]), submit"
+     hx-include="this">
+  <div class="search-row">
+    <input class="input" type="search" name="kw" placeholder="搜索标题关键词（如 黄金 / NVIDIA）" aria-label="搜索标题">
+  </div>
+  <div class="toolbar">
+    <select class="select" name="hours" aria-label="时间范围">
+      <option value="24">最近24小时</option>
+      <option value="72">最近3天</option>
+      <option value="168">最近7天</option>
+      <option value="0">全部历史</option>
+    </select>
+    <select class="select" name="source" aria-label="来源">
+      {% for s in sources %}<option value="{{ s }}">{{ '全部来源' if s == '全部' else s }}</option>{% endfor %}
+    </select>
+    <select class="select" name="sort" aria-label="排序">
+      <option value="最新">最新</option>
+      <option value="情绪高→低">情绪高→低</option>
+      <option value="情绪低→高">情绪低→高</option>
+    </select>
+  </div>
+</div>
+
+<section class="editorial-results" aria-live="polite">
+<div id="news-table" hx-get="/partials/news-table" hx-trigger="load" hx-swap="innerHTML" data-refresh-target>
+  <div class="loading">加载中…</div>
+</div>
+</section>
+</section>
+{% endblock %}

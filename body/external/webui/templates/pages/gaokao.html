@@ -1,0 +1,182 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="newsroom-page newsroom-page--gaokao">
+  <div class="sec newsroom-section">
+    <h2>高考高校</h2>
+    <span class="sec-note">移植模块 · 数据 refactor_workshop/data/gaokao.db</span>
+  </div>
+
+  {% if not ready %}
+  <div class="empty">高考模块不可用（gaokao_module_missing）——数据源未就绪或模块未移植。</div>
+  {% endif %}
+
+  <div class="sec newsroom-section"><h2>查询链</h2><span class="sec-note">学校 → 专业目录 → 选科 → 分数线/位次/计划/录取数</span></div>
+  <div class="panel">
+    <form id="gk-form" class="inline-form">
+      <input name="university" placeholder="学校名（如 北京大学）">
+      <input name="province" placeholder="省份（可选，如 北京）">
+      <input name="year" placeholder="年份（可选，如 2024）">
+      <button type="submit">查询</button>
+    </form>
+    <div id="gk-result"><p class="note">输入学校名查询；缺失项 blocked——fail-closed，不伪造。</p></div>
+  </div>
+  <p class="note">参考层未解锁（unlocked=False）：仅学校/专业/选科/分数查询，联合推荐保持 blocked。</p>
+</div>
+
+<script>
+const FIELD_ZH = {
+  university_name:'学校', province:'省份', nature:'办学性质', national_code:'国标代码', level_official:'办学层次',
+  tier:'层次', entity_status:'状态', code_status:'代码状态', official_url:'官网',
+  official_url_status:'官网状态', official_url_source:'官网来源', official_url_as_of:'官网截至', year:'年份', category:'科类', batch:'批次',
+  is_985:'985', is_211:'211', is_double_first_class:'双一流', school_type:'类型', affiliation:'隶属',
+  major_group:'专业组', major_code:'专业代码', major_name:'专业名', subject_req:'选科要求',
+  min_score:'最低分', min_rank:'最低位次', max_score:'最高分', avg_score:'平均分',
+  admit_count:'录取数', plan_count:'计划数', score_value:'院校线', rank_value:'位次',
+  control_score:'控制线', data_quality:'数据质量', evidence_id:'证据ID', as_of:'截至',
+  special_batch:'特殊批次', row:'行', field:'字段', value:'值', status:'状态',
+  reason:'原因', unlocked:'参考层', school:'学校', missing_count:'缺项数', coverage:'覆盖'
+};
+const PAGE_SIZE = 10;
+const gkTables = { schools: [], majors: [], scores: [], plans: [] };
+const gkPage = { schools: 1, majors: 1, scores: 1, plans: 1 };
+
+function zh(v) { return FIELD_ZH[v] || v; }
+
+function renderTable(rows) {
+  if (!rows.length) return '<div class="empty">无数据（缺项 blocked——fail-closed）</div>';
+  const keys = Object.keys(rows[0]);
+  let h = '<div class="tw newsroom-table-region"><table class="dt"><thead><tr>' +
+    keys.map(k => '<th>' + zh(k) + '</th>').join('') + '</tr></thead><tbody>';
+  rows.forEach(r => {
+    h += '<tr>' + keys.map(k => {
+      let v = r[k];
+      if (v === null || v === undefined) v = '—';
+      else if (typeof v === 'object') v = JSON.stringify(v);
+      if (k === 'university_name' && v !== '—') {
+        return '<td><a href="#" class="school-link" data-name="' + String(v).replace(/"/g,'&quot;') + '">' + String(v).replace(/</g,'&lt;') + '</a></td>';
+      }
+      return '<td>' + String(v).replace(/</g,'&lt;') + '</td>';
+    }).join('') + '</tr>';
+  });
+  h += '</tbody></table></div>';
+  return h;
+}
+
+function renderPager(key, total) {
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const cur = gkPage[key];
+  if (pages <= 1) return '<div class="pg"><span class="pg-info">共 ' + total + ' 条 · 每页 ' + PAGE_SIZE + ' 条</span></div>';
+  function btn(label, p, cls, dis) {
+    return '<button type="button"' + (cls ? ' class="' + cls + '"' : '') +
+      (dis ? ' disabled' : '') + ' data-k=' + key + ' data-p="' + p + '">' + label + '</button>';
+  }
+  let h = '<div class="pg">';
+  if (cur > 1) h += btn('上一页', cur - 1);
+  let win = [];
+  for (let p = Math.max(1, cur - 2); p <= Math.min(pages, cur + 2); p++) win.push(p);
+  if (win[0] > 1) { h += btn('1', 1); if (win[0] > 2) h += btn('…', 1, '', true); }
+  win.forEach(p => { h += btn(String(p), p, p === cur ? 'active' : '', p === cur); });
+  if (win[win.length - 1] < pages) { if (win[win.length - 1] < pages - 1) h += btn('…', pages, '', true); h += btn(String(pages), pages); }
+  if (cur < pages) h += btn('下一页', cur + 1);
+  h += '<span class="pg-info">共 ' + total + ' 条 · 第 ' + cur + '/' + pages + ' 页 · 每页 ' + PAGE_SIZE + ' 条</span></div>';
+  return h;
+}
+
+
+function drawTable(key, title) {
+  const rows = gkTables[key];
+  const total = rows.length;
+  const start = (gkPage[key] - 1) * PAGE_SIZE;
+  const pageRows = rows.slice(start, start + PAGE_SIZE);
+  return '<div class="sec newsroom-section"><h2>' + title + '</h2><span class="sec-note">共 ' + total +
+    ' 条 · 第 ' + gkPage[key] + '/' + Math.max(1, Math.ceil(total / PAGE_SIZE)) + ' 页</span></div>' +
+    renderTable(pageRows) + renderPager(key, total);
+}
+
+function draw() {
+  const el = document.getElementById('gk-tables');
+  if (!el) return;
+  let h = '';
+  if (gkTables.schools.length) h += drawTable('schools', '学校列表');
+  if (gkTables.majors.length) h += drawTable('majors', '专业目录与分数');
+  if (gkTables.scores.length) h += drawTable('scores', '院校线');
+  if (gkTables.plans.length) h += drawTable('plans', '招生计划');
+  if (!h) h = '<div class="empty">无数据（缺项 blocked——fail-closed，不伪造）</div>';
+  el.innerHTML = h;
+  el.querySelectorAll('.pg button:not(:disabled)').forEach(b => b.addEventListener('click', () => {
+    gkPage[b.dataset.k] = parseInt(b.dataset.p, 10); draw();
+  }));
+  el.querySelectorAll('.school-link').forEach(a => a.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    fetchSchoolDetail(a.dataset.name);
+  }));
+}
+
+function renderSchool(school) {
+  const keys = Object.keys(school);
+  let h = '<div class="sec newsroom-section"><h2>' + (school.university_name || '学校') + '</h2></div>';
+  h += '<div class="tw newsroom-table-region"><table class="dt"><tbody>';
+  keys.forEach(k => {
+    let v = school[k];
+    if (v === null || v === undefined) v = '—';
+    if (k === 'is_985' || k === 'is_211' || k === 'is_double_first_class') {
+      v = (v === 1 || v === '1' || v === true) ? '是' : (v === 0 || v === '0' || v === false) ? '否' : v;
+    }
+    if (k === 'official_url' && v !== '—') {
+      v = '<a href="' + v + '" target="_blank" rel="noopener noreferrer">' + v + '</a>';
+    }
+    h += '<tr><td>' + zh(k) + '</td><td>' + v + '</td></tr>';
+  });
+  h += '</tbody></table></div>';
+  return h;
+}
+
+async function queryGaokao(f) {
+  const el = document.getElementById('gk-result');
+  el.innerHTML = '<p class="note">加载中…</p>';
+  try {
+    const r = await fetch('/gaokao/api', {method:'POST', body:f});
+    const data = await r.json();
+    el.innerHTML = '';
+    if (data.status === 'blocked') {
+      const reasonZh = { school_not_found:'学校未找到', missing_chain:'查询链缺失（专业/院校线/计划缺项）',
+        missing_fields:'存在缺项', university_required:'请输入学校名' };
+      el.innerHTML = '<div class="empty">' + (reasonZh[data.reason] || data.reason || 'blocked') +
+        '（fail-closed，不伪造）</div>';
+    }
+    if (data.schools) {
+      gkTables.schools = data.schools || []; gkTables.majors = []; gkTables.scores = []; gkTables.plans = [];
+      gkPage.schools = 1;
+      el.innerHTML += '<div id="gk-tables"></div>';
+      draw();
+      return;
+    }
+    if (data.school) { gkTables.schools = []; el.innerHTML += renderSchool(data.school); }
+    // 表格渲染到独立容器，学校卡与缺项说明不被覆盖
+    el.innerHTML += '<div id="gk-tables"></div>';
+    gkTables.majors = data.majors || []; gkTables.scores = data.scores || []; gkTables.plans = data.plans || [];
+    gkPage.majors = gkPage.scores = gkPage.plans = 1;
+    // 有任一表数据即渲染列表（缺项 blocked 但数据存在时也展示，fail-closed 标注不补造）
+    if (gkTables.majors.length || gkTables.scores.length || gkTables.plans.length) draw();
+    if (data.missing_count) el.innerHTML += '<p class="note">缺项 ' + data.missing_count + ' 条（fail-closed 标注，不补造）</p>';
+  } catch (err) { el.innerHTML = '<p class="note">错误：' + err + '</p>'; }
+}
+
+// 点击学校名 → 查询该校详情（学校卡 + 专业/院校线/计划表）
+function fetchSchoolDetail(name) {
+  const f = new FormData();
+  f.append('university', name);
+  queryGaokao(f);
+}
+
+document.getElementById('gk-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  queryGaokao(new FormData(e.target));
+});
+
+// 初始自动查询：无学校名 → 学校列表（分页）
+window.addEventListener('DOMContentLoaded', () => {
+  document.getElementById('gk-form').requestSubmit();
+});
+</script>
+{% endblock %}

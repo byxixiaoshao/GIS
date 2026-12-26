@@ -1,0 +1,201 @@
+{% extends "base.html" %}
+{% block content %}
+{% set TABLE_LABELS = {
+  'evidence': '证据', 'policy_events': '政策事件', 'industry_trends': '行业趋势',
+  'occupation_skills': '职业能力', 'major_employment': '专业就业', 'major_catalog': '专业目录',
+  'major_outcome': '专业就业质量', 'occupation_major_map': '职业专业映射',
+  'recruitment_demand': '岗位需求', 'regional_industry': '区域产业',
+  'source_health': '数据源健康'
+} %}
+{% set QUALITY_LABELS = {
+  'major_outcome': '专业就业质量', 'occupation_skills': '职业能力',
+  'recruitment_demand': '岗位需求', 'college_reference': '高校参考层',
+  'recommendation_allowed': '联合推荐', 'note': '说明'
+} %}
+{% set QUALITY_SUBLABELS = {
+  'need_prov': '覆盖省份数', 'need_rate': '覆盖率', 'note': '说明',
+  'allowed': '是否允许', 'reason': '原因', 'gates': '门槛'
+} %}
+<div class="newsroom-page newsroom-page--employment">
+  <div class="sec newsroom-section">
+    <h2>就业情报</h2>
+    <span class="sec-note">移植模块 · 数据 refactor_workshop/data/jobs.db</span>
+  </div>
+
+  {% if error %}
+  <div class="empty">就业模块不可用（{{ error }}）</div>
+  {% endif %}
+
+  {% if summary %}
+  <div class="cards newsroom-cards">
+    {% for k, v in summary.tables.items() %}
+    <div class="card">
+      <div class="card-name">{{ TABLE_LABELS.get(k, k) }}</div>
+      <div class="card-price">{{ v }}</div>
+    </div>
+    {% endfor %}
+    <div class="card">
+      <div class="card-name">总行数</div>
+      <div class="card-price">{{ summary.total }}</div>
+    </div>
+  </div>
+
+  <div class="sec newsroom-section"><h2>质量门槛（推荐层解锁判定）</h2></div>
+  <div class="tw newsroom-table-region">
+    <table class="dt">
+      <thead><tr><th>指标</th><th>值</th></tr></thead>
+      <tbody>
+        {% for k, v in summary.quality_gate.items() %}
+        <tr><td>{{ QUALITY_LABELS.get(k, k) }}</td><td>
+          {%- if v is mapping -%}
+            {%- for kk, vv in v.items() %}
+            <div class="qg-sub">{{ QUALITY_SUBLABELS.get(kk, kk) }}：{{ vv | jsonstr }}</div>
+            {%- endfor -%}
+          {%- else -%}
+            {{ v | jsonstr }}
+          {%- endif -%}
+        </td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {% if summary.blocked %}
+  <div class="sec newsroom-section"><h2>blocked 源（fail-closed，不伪造）</h2></div>
+  <div class="tw newsroom-table-region">
+    <table class="dt">
+      <tbody>
+        {% for b in summary.blocked %}<tr><td>{{ b.source }}</td><td>{{ b.reason }}</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% endif %}
+
+  <div class="sec newsroom-section"><h2>查询</h2></div>
+  <div class="panel">
+    <form id="emp-form" class="inline-form">
+      <select name="kind">
+        <option value="summary">概览</option>
+        <option value="recruitment" selected>岗位明细</option>
+        <option value="major">专业就业质量</option>
+        <option value="industry">行业趋势</option>
+        <option value="occupation">职业</option>
+        <option value="policy">政策</option>
+        <option value="regional">区域产业</option>
+        <option value="link">联查（专业↔职业↔行业）</option>
+      </select>
+      <input name="keyword" placeholder="关键词（如 人工智能）">
+      <input name="region" placeholder="区域（可选）">
+      <button type="submit">查询</button>
+    </form>
+    <div id="emp-result"><p class="note">选择查询类型并输入关键词（可选），点“查询”查看列表（支持翻页）。</p></div>
+  </div>
+</div>
+
+<script>
+const FIELD_ZH = {
+  source:'来源', source_url:'来源链接', publish_date:'发布日期', as_of:'截至',
+  recruit_type:'招聘类型', region:'区域', category:'类别', industry:'行业',
+  occupation:'职业', positions:'岗位数', headcount:'招聘人数', statistic_scope:'统计范围',
+  summary:'摘要', status:'状态', data_quality:'数据质量', data_year:'数据年份',
+  major:'专业', major_type:'专业类型', university:'学校', metric:'指标', period:'周期',
+  value:'数值', unit:'单位', evidence_id:'证据ID', fetched_at:'抓取时间',
+  relation_type:'关系类型', name:'名称', count:'条数', note:'说明', total:'总计',
+  keyword:'关键词', matches:'匹配', limit:'条数上限'
+};
+const PAGE_SIZE = 10;
+let empRows = [], empPage = 1;
+
+function zh(v) { return FIELD_ZH[v] || v; }
+
+function renderTable(rows) {
+  if (!rows.length) return '<div class="empty">无结果（数据缺失或关键词无匹配）</div>';
+  const keys = Object.keys(rows[0]);
+  let h = '<div class="tw newsroom-table-region"><table class="dt"><thead><tr>' +
+    keys.map(k => '<th>' + zh(k) + '</th>').join('') + '</tr></thead><tbody>';
+  rows.forEach(r => {
+    h += '<tr>' + keys.map(k => {
+      let v = r[k];
+      if (v === null || v === undefined) v = '—';
+      else if (typeof v === 'object') v = JSON.stringify(v);
+      return '<td>' + String(v).replace(/</g,'&lt;') + '</td>';
+    }).join('') + '</tr>';
+  });
+  h += '</tbody></table></div>';
+  return h;
+}
+
+function renderObject(obj) {
+  const keys = Object.keys(obj);
+  let h = '<div class="tw newsroom-table-region"><table class="dt"><thead><tr><th>字段</th><th>值</th></tr></thead><tbody>';
+  keys.forEach(k => {
+    let v = obj[k];
+    if (v === null || v === undefined) v = '—';
+    else if (Array.isArray(v)) {
+      if (!v.length) v = '—';
+      else if (typeof v[0] === 'object') v = v.map((it, i) => '<div class="sec-note">[' + (i + 1) + ']</div>' + renderObject(it)).join('');
+      else v = '<div>' + v.map(x => String(x).replace(/</g, '&lt;')).join('<br>') + '</div>';
+    }
+    else if (typeof v === 'object') v = renderObject(v);
+    else v = String(v).replace(/</g, '&lt;');
+    h += '<tr><td>' + zh(k) + '</td><td>' + v + '</td></tr>';
+  });
+  h += '</tbody></table></div>';
+  return h;
+}
+
+function renderPager(total) {
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const cur = empPage;
+  if (pages <= 1) return '<div class="pg"><span class="pg-info">共 ' + total + ' 条 · 每页 ' + PAGE_SIZE + ' 条</span></div>';
+  function btn(label, p, cls, dis) {
+    return '<button type="button"' + (cls ? ' class="' + cls + '"' : '') +
+      (dis ? ' disabled' : '') + ' data-p="' + p + '">' + label + '</button>';
+  }
+  let h = '<div class="pg">';
+  if (cur > 1) h += btn('上一页', cur - 1);
+  let win = [];
+  for (let p = Math.max(1, cur - 2); p <= Math.min(pages, cur + 2); p++) win.push(p);
+  if (win[0] > 1) { h += btn('1', 1); if (win[0] > 2) h += btn('…', 1, '', true); }
+  win.forEach(p => { h += btn(String(p), p, p === cur ? 'active' : '', p === cur); });
+  if (win[win.length - 1] < pages) { if (win[win.length - 1] < pages - 1) h += btn('…', pages, '', true); h += btn(String(pages), pages); }
+  if (cur < pages) h += btn('下一页', cur + 1);
+  h += '<span class="pg-info">共 ' + total + ' 条 · 第 ' + cur + '/' + pages + ' 页 · 每页 ' + PAGE_SIZE + ' 条</span></div>';
+  return h;
+}
+
+
+function draw() {
+  const el = document.getElementById('emp-result');
+  const total = empRows.length;
+  const start = (empPage - 1) * PAGE_SIZE;
+  const pageRows = empRows.slice(start, start + PAGE_SIZE);
+  el.innerHTML = renderTable(pageRows) + renderPager(total);
+  el.querySelectorAll('.pg button:not(:disabled)').forEach(b => b.addEventListener('click', () => {
+    empPage = parseInt(b.dataset.p, 10); draw();
+  }));
+}
+
+document.getElementById('emp-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const el = document.getElementById('emp-result');
+  el.innerHTML = '<p class="note">加载中…</p>';
+  try {
+    const r = await fetch('/employment/api', {method:'POST', body:f});
+    const data = await r.json();
+    if (Array.isArray(data)) { empRows = data; empPage = 1; draw(); }
+    else {
+      empRows = []; empPage = 1;
+      el.innerHTML = renderObject(data);
+    }
+  } catch (err) { el.innerHTML = '<p class="note">错误：' + err + '</p>'; }
+});
+
+// 初始自动查询：默认岗位明细列表（分页）
+window.addEventListener('DOMContentLoaded', () => {
+  document.getElementById('emp-form').requestSubmit();
+});
+</script>
+{% endblock %}

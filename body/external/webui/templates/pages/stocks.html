@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="editorial-page editorial-page--stocks">
+<section class="editorial-controls editorial-controls--stocks" aria-label="股票筛选">
+<div class="filters"
+     hx-get="/partials/stocks-table"
+     hx-target="#stocks-table"
+     hx-trigger="change from:(.toolbar select), keyup delay:400ms from:(.search-row input[type=search]), submit"
+     hx-include="this">
+  <div class="search-row">
+    <input class="input" type="search" name="kw" placeholder="搜索代码/名称…" aria-label="搜索" value="{{ f_kw }}">
+  </div>
+  <div class="toolbar">
+    <select class="select" name="market" aria-label="市场">
+      {% for m in markets %}<option value="{{ m }}" {{ 'selected' if m == f_market else '' }}>{{ m }}</option>{% endfor %}
+    </select>
+    <select class="select" name="sort" aria-label="排序">
+      {% for s in sort_opts %}<option value="{{ s }}" {{ 'selected' if s == f_sort else '' }}>{{ s }}</option>{% endfor %}
+    </select>
+    <select class="select" name="tech" aria-label="技术形态">
+      {% for t in tech_opts %}<option value="{{ t }}" {{ 'selected' if t == f_tech else '' }}>{{ t }}</option>{% endfor %}
+    </select>
+  </div>
+</div>
+</section>
+
+<section class="editorial-market editorial-market--indices">
+  <div class="sec"><h2>全球指数</h2><span class="sec-note">恒生 / 日经 / 富时 / DAX / CAC / 道指 / 标普 / 纳指100</span></div>
+  <div id="global-indices" hx-get="/partials/global-indices" hx-trigger="load" hx-swap="innerHTML" data-refresh-target>
+    <div class="loading">加载中…</div>
+  </div>
+</section>
+
+<section class="editorial-market editorial-market--equities" aria-label="股票行情">
+  <div id="stocks-table" hx-get="/partials/stocks-table" hx-trigger="load" hx-swap="innerHTML"
+       hx-include=".filters"
+       data-incremental-url="/api/stocks-quotes" data-incremental="30">
+    <div class="loading">加载中…</div>
+  </div>
+</section>
+</section>
+<script>
+(function () {
+  // 筛选（市场/排序/技术形态/关键词）持久化到 URL：刷新后恢复，不回初始
+  function syncUrl() {
+    var f = document.querySelector('.editorial-controls--stocks .filters');
+    if (!f) return;
+    var p = new URLSearchParams();
+    ["kw", "market", "sort", "tech"].forEach(function (n) {
+      var e = f.querySelector('[name="' + n + '"]');
+      if (e && e.value) p.set(n, e.value);
+    });
+    var qs = p.toString();
+    history.replaceState(null, '', location.pathname + (qs ? '?' + qs : ''));
+  }
+  document.addEventListener('change', function (e) { if (e.target.closest('.editorial-controls--stocks')) syncUrl(); });
+  document.addEventListener('submit', function (e) { if (e.target.closest('.editorial-controls--stocks')) syncUrl(); });
+  syncUrl();
+})();
+</script>
+{% endblock %}

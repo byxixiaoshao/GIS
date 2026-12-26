@@ -39,6 +39,11 @@ analyzer:
   max_items_per_cycle: 10   # 每轮 LLM 预算（最多分析几条新闻）
   call_gap_sec: 1.5         # 相邻调用间隔，避免触发上游限流
   max_retry: 3              # 单条连续失败多少次后放弃（防坏新闻吃光预算）
+  max_threads: 3            # LLM 并发解析线程数（0=关闭 LLM 解析，新闻仅入库不分析）
+  max_tokens_per_item: 6144 # 单条新闻 LLM 最大输出 token（推理模型需大额度）
+  retry_backoff: 1.0        # 429/5xx 首次重试退避秒数（指数退避 ×2^n）
+  token_mode: full          # token 模式：save（仅关键词+小额度）/ full（全量）/ quota（日配额）
+  daily_token_quota: 200000 # token_mode=quota 的每日估算 token 配额（次日重置）
   retention_days: 7         # 原始新闻保留天数
 
 # ---- 缓存 TTL（stale-while-revalidate，过期返旧值 + 后台刷新）-----
