@@ -65,17 +65,21 @@ main server（body/external/webui/main.py）统一对外服务（一个 server 8
 
 | 服务 | 端点 | 说明 |
 |---|---|---|
-| webui | / | FastAPI + htmx 前端 |
-| api_v1 | /api/v1/ | 43 routes——鉴权 401 |
-| mcp | /mcp/ | 29 工具（streamable_http） |
+| webui | / | FastAPI + htmx 前端（含 **/domestic 国内宏观**、**/livelihood 民生**、/macro_cycle、/sim_trade 等页） |
+| api_v1 | /api/v1/ | 43 routes——鉴权 401（含 /macro/domestic） |
+| mcp | /mcp/ | 29+ 工具（含 **domestic** 国内宏观、**livelihood** 民生、correction_review、monte_carlo） |
 
 ---
 
 ## 三、情报域（body/intel/）
 
-13 情报域：news / ai / geo / gold / stock / policy / fx / macro / agriculture / commodities / employment / gaokao / fund。
+14 情报域：news / ai / geo / gold / stock / policy / fx / macro / agriculture / commodities / employment / gaokao / fund / **livelihood（民生）**。
 
 每个域：多源抓取 → 本地 SQLite（data/）→ 页面浏览与 AI/CLI 查询。
+
+**livelihood（民生域）**：CPI / 食品批发价 / 农产品 / 居民收入 / 失业率 / 人口（出生·死亡·老龄化）/ 婚恋（结婚·离婚·性别比）/ 长春城市（GDP·房价·租金·OSM 商圈）——民生与人口婚恋一手数据。
+
+**macro 域·domestic（国内宏观）**：**433 序列**——GDP（含分行业·分季度）/ 货币 / 财政（含土地出让·专项债）/ 投资 / 外贸 / 地产（70 城房价）/ 消费 / 能源 / 物流 / 税收 / 储蓄 / 工业分行业 / 失业率分年龄 / **31 省区域省级**（GDP·财政·人口·社零）/ **民意**（消费者信心·社会情绪）——确定性抓取，fail-closed，无硬编码。
 
 **就业双轨（互补，不冲突）**：
 - `employment`（宏观域）：11 国/地区官方就业指标（失业率/非农/时薪/初请等）→ macro.db，用于经济周期与就业强弱分析。
@@ -101,6 +105,11 @@ main server（body/external/webui/main.py）统一对外服务（一个 server 8
 
 - **AGENT/**（AGENT.md + SKILL.md + system_prompt.md）——Agent 文档。
 - **数据源配置**：api.yml（llm / trade.whitelist / 数据源）。
+- **分析文档**（信息栈一手，fail-closed）：
+  - `国内局势总成.md`——经济/就业/婚姻/人口 8 章总成（GDP·工业20行业·失业率·收入·民意·31省·长春）。
+  - `长春摆摊选址分析.md`——长春商圈（OSM POI）·产品·成本·风险。
+  - `行业全国分析_By_GIS.md`——行业景气榜·婚恋市场·好干不好干。
+  - `银企直联AI黑客攻击_影响分析.md`——银企直联 AI 攻击四维度影响。
 
 ---
 
