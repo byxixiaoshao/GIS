@@ -60,7 +60,4 @@ douyin-interact-bridge-cli-logs-*.zip
 vibecoding-video/
 # SuperCollider 源码（外部依赖，不入库）
 supercollider-src/
-# 保留 .github CI（被上方 .* 忽略，此处逐级反选恢复）
-!.github/
-!.github/workflows/
-!.github/workflows/*.yml
+# .github/CI 本地保留（GitHub App 无 workflows 权限，不提交）
