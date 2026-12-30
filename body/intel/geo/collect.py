@@ -3,6 +3,7 @@
 从 finance_macro/core_engine.py 迁入 calculate_geopolitical_risk。
 采集辅助暂委托 core_engine（S1 共享层下沉时迁 _shared）。
 """
+# ruff: noqa: F821  # globals().update(vars(ce)) 动态注入 os/ROOT/log/datetime 等，ruff 静态分析不可见（运行时已解析）
 import body.core.data_engine.core_engine as ce
 import json, logging
 globals().update({k: v for k, v in vars(ce).items() if not k.startswith("__")})

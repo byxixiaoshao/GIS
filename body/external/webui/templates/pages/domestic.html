@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="newsroom-page newsroom-page--domestic">
+  <h2 class="page-heading">国内宏观补充</h2>
+  <p class="note">财政 / 固定资产投资 / 外贸 / 房地产（macro 域 CN_* 序列）。官方源（财政部/统计局）优先，akshare 辅助；源不通该序列缺失（不伪造）。只读，不构成投资建议。</p>
+
+  {% for gkey, gtitle in [('fiscal','财政'), ('fai','固定资产投资'), ('trade','外贸'), ('house','房地产'), ('bond','专项债/地方债'), ('retail','消费'), ('energy','能源'), ('logistics','物流交通'), ('capital','资本市场'), ('tax','税收'), ('saving','居民储蓄'), ('industry','工业'), ('gdp','GDP'), ('employment','就业'), ('income','居民收入'), ('region','区域省级(31省)'), ('city','城市微观(长春)'), ('sentiment','舆情民意')] %}
+  <section class="panel">
+    <h3>{{ gtitle }}</h3>
+    <table class="dt">
+      <thead><tr><th>指标</th><th>最新值</th><th>单位</th><th>日期</th><th>较前值</th></tr></thead>
+      <tbody>
+        {% set g = groups.get(gkey, {}) %}
+        {% for sid, e in g.items() %}
+        <tr>
+          <td class="wrap cell-main">{{ e.name }}</td>
+          <td class="num">{{ '{:,.2f}'.format(e.latest) }}</td>
+          <td class="dim">{{ e.unit }}</td>
+          <td class="dim">{{ e.date[:7] }}</td>
+          <td class="num dim">{{ e.delta if e.delta is defined else '—' }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="5" class="dim">暂无数据</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+  {% endfor %}
+</div>
+{% endblock %}

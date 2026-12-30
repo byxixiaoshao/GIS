@@ -3,9 +3,22 @@
 从 finance_macro/core_engine.py 迁入 fetch_policy_events。
 采集辅助暂委托 core_engine（S1 共享层下沉时迁 _shared）。
 """
+# ruff: noqa: F821  # globals().update(vars(ce)) 动态注入 os/ROOT/log/datetime 等，ruff 静态分析不可见（运行时已解析）
 import body.core.data_engine.core_engine as ce
 import json, logging
 globals().update({k: v for k, v in vars(ce).items() if not k.startswith("__")})
+
+# 中国国家会议词（政治局/中央经济工作/两会/国常会/中央农村/全会等）——用于 meeting 打标
+MEETING_KEYWORDS = ["政治局会议", "中央经济工作会议", "中央经济工作", "两会",
+                    "国常会", "国务院常务会议", "中央农村工作会议", "中央农村工作",
+                    "全会", "全国人大", "全国政协", "中央政治局", "国务院会议",
+                    "中央金融工作会议", "中央财经委员会"]
+
+
+def _is_meeting(title):
+    """命中中国国家会议词（子串匹配，大小写不敏感）。"""
+    t = (title or "").lower()
+    return any(kw.lower() in t for kw in MEETING_KEYWORDS)
 
 def _collect_policy_source(spec, max_per_source, terms, filter_official):
     """抓取单个政策源并做关键词过滤/地区打标，返回本源贡献条目（≤max_per_source）。
@@ -33,7 +46,7 @@ def _collect_policy_source(spec, max_per_source, terms, filter_official):
         elif kind == "sina724":
             raw = _sina724_items(max_per_source * 2)
         elif kind == "jin10":
-            raw = _jin10_items(max_per_source * 2)
+            raw = _jin10_items(None, max_per_source * 2)
         elif kind == "us_treasury":
             raw = ce._us_treasury_items(max_per_source * 2)
         else:
@@ -50,6 +63,10 @@ def _collect_policy_source(spec, max_per_source, terms, filter_official):
             # 先按内容自动打标，无命中再用源站 home 兑底（央行源 home 可信）
             r = detect_region(i["title"])
             i["region"] = r if r != "OT" else spec.get("home", "OT")
+            # 中国国家会议打标（政治局/中央经济工作/两会/国常会等）
+            if _is_meeting(i.get("title", "")):
+                i["meeting"] = True
+                i["policy_type"] = "会议"
         log.info("policy %s: 取 %d 命中 %d", spec["name"], len(raw), len(kept))
         _record_health(spec["name"], True)
         return kept[:max_per_source]

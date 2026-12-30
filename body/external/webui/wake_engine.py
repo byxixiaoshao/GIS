@@ -16,7 +16,11 @@ import os
 import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(HERE)), "data")
+# ROOT = workspace（body 包父目录）
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+# WAKE_CACHE_DIR = cache/wake（body 外独立 cache——wake 脚本不污染 body/data）
+WAKE_CACHE_DIR = os.path.join(ROOT, "cache", "wake")
+DATA_DIR = os.path.join(ROOT, "body", "data")  # 保留：trade.db 等库目录
 
 
 def _num(v):
@@ -198,14 +202,15 @@ def wake_poll_script(task_id, condition, poll_interval=60, timeout_sec=0,
     AI 用 terminal notify=true 跑此脚本，按输出文本（WAKED / TIMEOUT）与退出码判断是否 fire。
     timeout_action="silent"（默认）：超时不唤醒，避免空转一轮；"notify"：超时也 exit 1 唤醒。
     """
-    data_dir = data_dir or DATA_DIR
+    data_dir = data_dir or WAKE_CACHE_DIR
     os.makedirs(data_dir, exist_ok=True)
     path = os.path.join(data_dir, "wake_%d.py" % task_id)
     cond_json = json.dumps(condition, ensure_ascii=False) if isinstance(condition, (dict, list)) else str(condition)
     exit_timeout = "1" if str(timeout_action) == "notify" else "0"
     script = (
         "import json, os, sys, time\n"
-        "sys.path.insert(0, %r)\n"
+        "sys.path.insert(0, %r)\n"  # ROOT（body 包父目录，import body.* 必需）
+        "sys.path.insert(0, %r)\n"  # HERE（wake_engine.py 所在）
         "import wake_engine as we\n"
         "cond = json.loads(%r)\n"
         "interval = max(1, int(%r))\n"
@@ -226,7 +231,7 @@ def wake_poll_script(task_id, condition, poll_interval=60, timeout_sec=0,
         "        print('TIMEOUT no trigger in ' + str(timeout) + 's')\n"
         "        sys.exit(exit_timeout)\n"
         "    time.sleep(interval)\n"
-    ) % (HERE, cond_json, int(poll_interval), float(timeout_sec), exit_timeout)
+    ) % (ROOT, HERE, cond_json, int(poll_interval), float(timeout_sec), exit_timeout)
     with open(path, "w", encoding="utf-8") as f:
         f.write(script)
     return path

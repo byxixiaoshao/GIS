@@ -1,30 +1,31 @@
-# 金融监控系统依赖。
-# 参考环境：容器内 /root/monitor-venv（已装好）；本文件供 Windows 本地重建环境用。
-# 未锁版本：以容器内现有版本为准；本地安装建议 python -m venv 后 pip install -r requirements.txt。
+# 金融监控系统依赖（版本锁定：以当前 /root/monitor-venv 安装版本 == pin，防漂移）。
+# 参考环境：容器内 /root/monitor-venv（已装好）；本文件供重建环境用。
+# 更新依赖后运行 `pip freeze | grep -iE '<pkg>'` 同步 pin。
 
 # 数据抓取
-akshare          # tools_api 全量新闻/股票/基金
-yfinance         # finance_macro 美股/流动性行情
-feedparser       # RSS 解析（news_engine / core_engine）
-curl_cffi        # 带 TLS 指纹的 HTTP（Google News RSS 反爬）
-pandas           # GDELT timeline / K线指标计算
+akshare==1.20.74       # tools_api 全量新闻/股票/基金
+yfinance==1.8.0        # finance_macro 美股/流动性行情
+feedparser==6.0.14     # RSS 解析（news_engine / core_engine）
+feedparser-sgmllib==2.1.0   # feedparser 依赖
+curl_cffi==0.17.0      # 带 TLS 指纹的 HTTP（Google News RSS 反爬）
+pandas==3.1.2          # GDELT timeline / K线指标计算
 
 # LLM / MCP
-openai           # 商汤 sensenova 兼容端点客户端
-mcp              # MCP server（stdio）
+openai==2.54.0         # 商汤 sensenova 兼容端点客户端
+mcp==1.30.0            # MCP server（stdio）
 
 # Web 前端（FastAPI + htmx 版，monitor/webapp）
-fastapi
-uvicorn
-jinja2
-cachetools       # webapp/deps.py TTL 缓存
+fastapi==0.165.2
+uvicorn==0.55.0
+jinja2==3.1.6
+cachetools==8.0.5      # webapp/deps.py TTL 缓存
 
 # 旧版 Streamlit UI（monitor/app.py，与 FastAPI 并行保留）
-streamlit
-plotly
+streamlit==1.68.0
+plotly==7.2.0
 
 # CLI 渲染
-rich             # finance_macro/main.py 终端表格
+rich==14.3.4           # finance_macro/main.py 终端表格
 
 # 配置
-pyyaml           # apiconfig.py 的 YAML 配置读取
+pyyaml==6.0.4          # apiconfig.py 的 YAML 配置读取

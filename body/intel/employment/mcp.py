@@ -6,6 +6,9 @@
 kind=summary|link|recruitment|major|industry|occupation|policy|regional|quality_gate；
 search_* 返回列表 → {items, count}；summary/link/quality_gate 返回 dict 原样。
 注意：与宏观域 employment（11 国就业指标快照）不同名，避免混淆。
+
+【微观情报维度】国内就业政策/行业趋势/职业技能/专业就业/岗位招聘/区域产业/就业质量，
+用于就业与高考/专业选择指导；与宏观指标 employment（11 国官方统计）互补，不重叠、不冲突。
 """
 from __future__ import annotations
 

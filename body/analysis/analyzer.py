@@ -28,6 +28,7 @@ from body.external.webui import alerts
 from body.external.webui import server_config
 from body.utils import timeutil
 from body.utils import apiconfig
+from body._shared.logger import get_logger
 
 # 代码位于工作区根下一级子目录，data/logs/api.yml/md 仍在工作区根
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -172,9 +173,7 @@ _PROMPT = ("你是一个顶级的宏观对冲基金经理，专注黄金（XAU�
 # 新闻标题送 LLM 前由 core_engine.sanitize_news 脱敏。
 PROMPT = _PROMPT
 
-logging.basicConfig(level=logging.INFO,
-                    format="%(asctime)s [%(levelname)s] %(message)s")
-log = logging.getLogger("analyzer")
+log = get_logger("analyzer")
 
 
 # ---------- SQLite ----------
@@ -532,11 +531,10 @@ def parse_result(text):
         raise ValueError("core_event 为空")
     if direction not in DIRECTIONS:
         raise ValueError(f"非法 direction: {direction!r}")
-    if not isinstance(assets, list) or not assets:
+    if not isinstance(assets, list):
         raise ValueError(f"affected_assets 非法: {assets!r}")
+    # 允许空列表（LLM 返回 [] = 新闻无明确受影响资产），清洗后可为空，normalize 为 [] 不跳过分析
     assets = [str(a).strip() for a in assets if str(a).strip()]
-    if not assets:
-        raise ValueError("affected_assets 为空")
     try:
         magnitude = int(round(float(d["magnitude"])))
     except (KeyError, TypeError, ValueError):

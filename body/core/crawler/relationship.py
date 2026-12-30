@@ -514,29 +514,16 @@ _CE_CACHE = {}
 
 
 def _load_core_engine():
-    """惰性加载 finance_macro/core_engine.py（进程内缓存）。"""
+    """惰性加载 core_engine（现为包 body/core/data_engine/core_engine/，进程内缓存）。"""
     if "mod" in _CE_CACHE:
         return _CE_CACHE["mod"]
     try:
-        import importlib.util as _ilu
         import os
         import sys
-        _p = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
-                           "finance_macro", "core_engine.py")
-        # BUG-6：spec 加载 core_engine.py 前，把 finance_macro 及其父目录加入 sys.path，
-        # 否则顶层 `from body._shared import review_framework` 与
-        # `from domains.macro.collect import` 失败 → credit 部分 blocked("core_engine 加载失败")。
-        _fin_macro_dir = os.path.dirname(_p)
-        for _d in (_fin_macro_dir, os.path.dirname(_fin_macro_dir)):
-            if _d and _d not in sys.path:
-                sys.path.insert(0, _d)
-        _spec = _ilu.spec_from_file_location("_ce_credit", _p)
-        _mod = _ilu.module_from_spec(_spec)
-        # BUG-6：spec 加载前先注册 sys.modules，否则 core_engine 末尾
-        # `_mod = _sys.modules[__name__]` 因 "_ce_credit" 未注册而 KeyError → credit blocked。
-        if "_ce_credit" not in sys.modules:
-            sys.modules["_ce_credit"] = _mod
-        _spec.loader.exec_module(_mod)
+        _mon = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
+        if _mon not in sys.path:
+            sys.path.insert(0, _mon)
+        from body.core.data_engine import core_engine as _mod
         _CE_CACHE["mod"] = _mod
         return _mod
     except Exception as e:

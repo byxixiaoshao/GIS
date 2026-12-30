@@ -25,7 +25,7 @@ from body.external.api_v1 import router
 
 app = FastAPI(
     title="finance-macro 对外 API",
-    description="金融宏观信息栈对外接口（全功能：行情/宏观/新闻/政策/模拟盘/vibe）。鉴权：X-API-Key 头或 ?key=。",
+    description="金融宏观信息栈对外接口（全功能：行情/宏观/新闻/政策/模拟盘）。鉴权：Authorization: Bearer <key> 头 / X-API-Key 头 / ?key=；未配置 api_key 放行。",
     version="1.0",
     docs_url="/api/v1/docs",
     openapi_url="/api/v1/openapi.json",

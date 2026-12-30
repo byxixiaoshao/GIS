@@ -1,0 +1,27 @@
+# 运行时依赖（主服务：WebUI + api_v1 + MCP + 数据引擎）。版本锁定（==，防漂移）。
+# 与 requirements.txt 相比省略 streamlit/plotly（旧版 Streamlit UI，主服务不依赖），
+# 以减小镜像体积与构建时间。其余与 requirements.txt 同版本（以 /root/monitor-venv 为参照）。
+#
+# 数据抓取
+akshare==1.20.74       # tools_api 全量新闻/股票/基金
+yfinance==1.8.0        # finance_macro 美股/流动性行情
+feedparser==6.0.14     # RSS 解析（news_engine / core_engine）
+feedparser-sgmllib==2.1.0   # feedparser 依赖
+curl_cffi==0.17.0      # 带 TLS 指纹的 HTTP（Google News RSS 反爬）
+pandas==3.1.2          # GDELT timeline / K线指标计算
+
+# LLM / MCP
+openai==2.54.0         # 商汤 sensenova 兼容端点客户端
+mcp==1.30.0            # MCP server（stdio）
+
+# Web 前端（FastAPI + htmx 版）
+fastapi==0.165.2
+uvicorn==0.55.0
+jinja2==3.1.6
+cachetools==8.0.5      # webapp/deps.py TTL 缓存
+
+# CLI 渲染
+rich==14.3.4           # finance_macro/main.py 终端表格
+
+# 配置
+pyyaml==6.0.4          # apiconfig.py 的 YAML 配置读取

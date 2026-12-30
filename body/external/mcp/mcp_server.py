@@ -8,7 +8,7 @@
 
 本文件只做**聚合**：创建 FastMCP 实例，调用各域 register_mcp(mcp) 注册工具。
 工具实现全部位于 monitor/domains/*/mcp.py（业务域）与 finance_macro/_shared/mcp_interface.py
-（共享接口层：monte_carlo/health/vibe），行为与聚合前完全一致。
+（共享接口层：monte_carlo/health），行为与聚合前完全一致。
 
 运行（stdio 传输）：
   python mcp_server.py
@@ -77,10 +77,11 @@ def _register_all() -> int:
     from body.strategy.sim_trade.mcp import register_mcp as _trading
     from body.intel.gaokao.mcp import register_mcp as _gaokao
     from body.intel.employment.mcp import register_mcp as _employment
+    from body.intel.livelihood.mcp import register_mcp as _livelihood
     for _reg in (_news, _policy, _stock, _gold, _commodities, _agriculture,
-                 _ai, _macro, _fund, _fx, _geo, _trading, _gaokao, _employment):
+                 _ai, _macro, _fund, _fx, _geo, _trading, _gaokao, _employment, _livelihood):
         total += _reg(mcp)
-    # 共享接口层（monte_carlo/health/vibe）
+    # 共享接口层（monte_carlo/health）
     from body._shared.mcp_interface import register_mcp as _interface
     total += _interface(mcp)
     return total
@@ -100,7 +101,7 @@ from body.intel.commodities.mcp import commodities  # noqa: E402
 from body.intel.agriculture.mcp import agriculture  # noqa: E402
 from body.intel.ai.mcp import ai_tech, ai_models  # noqa: E402
 from body.intel.macro.mcp import (  # noqa: E402
-    macro_calendar, credit_liquidity, cme_fedwatch, employment, macro_cycle)
+    macro_calendar, credit_liquidity, cme_fedwatch, employment, macro_cycle, domestic)
 from body.intel.fund.mcp import fund  # noqa: E402
 from body.intel.fx.mcp import fx, fx_currencies  # noqa: E402
 from body.intel.geo.mcp import relationship_matrix  # noqa: E402
@@ -109,8 +110,9 @@ from body.strategy.sim_trade.mcp import (  # noqa: E402
     mcp_save_experience_graph, mcp_get_relevant_graphs)
 from body.intel.gaokao.mcp import gaokao  # noqa: E402
 from body.intel.employment.mcp import employment_data  # noqa: E402
+from body.intel.livelihood.mcp import livelihood  # noqa: E402
 from body._shared.mcp_interface import (  # noqa: E402
-    monte_carlo, health, vibe_preview, vibe_render, vibe_status)
+    monte_carlo, health)
 
 
 if __name__ == "__main__":

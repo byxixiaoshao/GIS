@@ -1,6 +1,11 @@
 """只读联查 + 参考交付模板测试（缺口 fail-closed / 口径 / 特殊批次 / 免责声明 / 不含推荐结论）。"""
-from scripts.query_chain import query_chain
-from scripts.reference_template import gen_reference_html
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # .../gaokao
+
+from scripts.query_chain import query_chain  # noqa: E402
+from scripts.reference_template import gen_reference_html  # noqa: E402
 
 
 def test_school_not_found_blocked():

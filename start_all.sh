@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 PY=${PY:-/root/monitor-venv/bin/python}
 UVICORN=${UVICORN:-/root/monitor-venv/bin/uvicorn}
 PORT=${PORT:-8000}
-export PYTHONPATH=body   # body 完全独立（monitor/finance_macro 已清，无门面）
+export PYTHONPATH=/root/workspace   # 绝对路径：任意 cwd 启动守护进程均可 import body.*（原相对 body 仅 cd 到根时可用）
 mkdir -p logs data
 
 # LLM 配置统一在 api.yml [llm]（base_url/api_key/model）；无需环境变量。

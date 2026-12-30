@@ -14,6 +14,7 @@
 任何网络异常：打印日志并继续下一轮，不中断循环。
 """
 import hashlib
+import json
 import logging
 import os
 import re
@@ -39,6 +40,7 @@ from body.external.webui import server_config
 from body.external.webui import alerts
 from body.utils import timeutil
 from body.utils import apiconfig
+from body._shared.logger import get_logger
 
 # 代码位于工作区根下一级子目录，data/logs/api.yml/md 仍在工作区根
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -142,9 +144,7 @@ FEEDS = [
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/122.0 Safari/537.36")
 
-logging.basicConfig(level=logging.INFO,
-                    format="%(asctime)s [%(levelname)s] %(message)s")
-log = logging.getLogger("news_engine")
+log = get_logger("news_engine")
 
 
 # ---------- 429/限流自适应重试（AIMD） ----------
@@ -521,6 +521,67 @@ def _wscn_items(limit):
         return []
 
 
+def _jin10_items(url, limit):
+    """金十快讯（JSONP 非 RSS）；URL 来自 api.yml [news].feeds（缺省回退配置 jin10_url）。
+
+    返回 [{title,url,source,published}]；source 固定'金十数据'（中文快讯，keywords 过滤留空走）。
+    """
+    url = url or str(apiconfig.get("news", "jin10_url", "https://www.jin10.com/flash_newest.js"))
+    r = creq.get(url,
+                 headers={"User-Agent": UA,
+                          "Referer": str(apiconfig.get("news", "jin10_home_url", "https://www.jin10.com/"))},
+                 impersonate="chrome", timeout=20)
+    m = re.search(r"\[.*\]", r.text, re.S)  # 去掉 JSONP 包裹
+    if not m:
+        return []
+    data = json.loads(m.group(0))
+    out = []
+    for it in data:
+        payload = it.get("data") or {}
+        content = payload.get("content") or payload.get("title") or ""
+        content = re.sub(r"<[^>]+>", "", content).strip()  # 去 HTML 标签
+        content = re.sub(r"\s+", " ", content)
+        if not content:
+            continue
+        out.append({"title": content[:90],
+                    "url": it.get("uri") or "",
+                    "source": "金十数据",
+                    "published": (it.get("time") or "").strip()})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _dongcai_items(url, limit):
+    """东财 7x24 快讯（JSON 非 RSS，无反爬 UA 即可）；URL 来自 api.yml [news].feeds。
+
+    title 取 title，空则用 summary 前 50 字（去 HTML）；返回 [{title,url,source,published}]。
+    """
+    try:
+        r = creq.get(url, headers={"User-Agent": UA}, impersonate="chrome", timeout=20)
+        data = r.json()
+        items = (data.get("data") or {}).get("fastNewsList") or []
+    except Exception as e:
+        log.warning("dongcai 快讯拉取/解析失败: %s", e)
+        return []
+    out = []
+    for it in items:
+        title = (it.get("title") or "").strip()
+        if not title:
+            summary = re.sub(r"<[^>]+>", "", it.get("summary") or "")
+            summary = re.sub(r"\s+", " ", summary).strip()
+            title = summary[:50].strip()
+        if not title:
+            continue
+        out.append({"title": title,
+                    "url": "",
+                    "source": "东财快讯",
+                    "published": (it.get("showTime") or "").strip()})
+        if len(out) >= limit:
+            break
+    return out
+
+
 _RSS_COND = {}  # {feed名: {"etag":..., "lm":...}} 内存条件头（跨轮 304 省流量；重启后首轮全量再存）
 
 
@@ -570,6 +631,8 @@ def fetch_feeds():
             raw = (_sina724_items(limit) if kind == "sina724"
                    else _wscn_items(limit) if kind == "wscn"
                    else _sina_global_items(limit) if kind == "sina_global"
+                   else _jin10_items(spec["url"], limit) if kind == "jin10"
+                   else _dongcai_items(spec["url"], limit) if kind == "dongcai"
                    else _rss_items(spec["url"], limit, name))
             if raw is None:
                 # 304 未变化：源无新增，保留旧数据，跳过本轮（省流量）

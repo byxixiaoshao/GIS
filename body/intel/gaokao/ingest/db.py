@@ -2,8 +2,8 @@
 import os
 import sqlite3
 
-BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_ROOT = os.path.dirname(os.path.dirname(BASE))  # refactor_workshop（数据在 refactor_workshop/data/）
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # body/intel/gaokao
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(BASE)))  # = workspace/（数据在 <workspace>/data/）
 DB_PATH = os.path.join(_ROOT, "data", "gaokao.db")
 SCHEMA_PATH = os.path.join(BASE, "schema.sql")
 

@@ -33,6 +33,7 @@ from body.external.webui import source_health
 from body.utils import apiconfig
 from body.core.crawler import quant_calc as qc
 from body.utils import timeutil
+from body._shared.logger import get_logger
 
 # 代码位于工作区根下一级子目录，data/logs/api.yml/md 仍在工作区根
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -76,9 +77,7 @@ def _load_stocks_defs():
 STOCKS = _load_stocks_defs()
 
 
-logging.basicConfig(level=logging.INFO,
-                    format="%(asctime)s [%(levelname)s] %(message)s")
-log = logging.getLogger("stock_engine")
+log = get_logger("stock_engine")
 
 
 # ---------- HTTP ----------
@@ -286,9 +285,17 @@ def get_conn(db_path=DB_PATH):
         ma_state TEXT, macd_state TEXT, signal TEXT,
         bars INTEGER, updated_at TEXT
     )""")
-    # 历史行 updated_at 为 ISO 带 'T'，统一替换为空格口径（幂等）
-    conn.execute("UPDATE stock_latest SET updated_at=REPLACE(updated_at,'T',' ') "
-                 "WHERE updated_at LIKE '____-__-__T%:%'")
+    # 历史行 updated_at 为 ISO 带 'T'，统一替换为空格口径（幂等，best-effort 有限重试，避免锁扩散）
+    for _attempt in range(3):
+        try:
+            conn.execute("UPDATE stock_latest SET updated_at=REPLACE(updated_at,'T',' ') "
+                         "WHERE updated_at LIKE '____-__-__T%:%'")
+            break
+        except sqlite3.OperationalError as _e:
+            if "locked" not in str(_e).lower() or _attempt == 2:
+                log.debug("stock_latest updated_at 迁移跳过（best-effort）: %s", _e)
+                break
+            time.sleep(0.3)
     return conn
 
 

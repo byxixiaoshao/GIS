@@ -3,6 +3,7 @@
 从 monitor/tools_api.py 迁入 get_event_tag_counts。
 tools_api 辅助暂委托（S1 下沉时迁 _shared）。
 """
+# ruff: noqa: F821  # globals().update(vars(ta)) 动态注入 get_conn/_news_row_to_json 等，ruff 静态分析不可见
 from body.core.data_engine import tools_api as ta
 import json, logging
 log = logging.getLogger("domains.geo")

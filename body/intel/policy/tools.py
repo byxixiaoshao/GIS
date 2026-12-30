@@ -3,6 +3,7 @@
 从 monitor/tools_api.py 迁入 get_latest_policies, search_policy。
 tools_api 辅助暂委托（S1 下沉时迁 _shared）。
 """
+# ruff: noqa: F821  # globals().update(vars(ce)) 动态注入 os/ROOT/log/datetime 等，ruff 静态分析不可见（运行时已解析）
 from body.core.data_engine import tools_api as ta
 import json, logging
 log = logging.getLogger("domains.policy")

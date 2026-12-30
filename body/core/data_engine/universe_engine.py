@@ -58,9 +58,8 @@ def ingest_stock_universe_cn(db_path=STOCK_DB):
         rows.append((sym, d.get("名称") or sym, "A股", float(price), float(prev or 0),
                      float(chg) if chg == chg else None,
                      float(chg_pct) if chg_pct == chg_pct else None, None, now))
-    conn = sqlite3.connect(db_path)
+    conn = se.get_conn(db_path)  # WAL + busy_timeout 30s，避免与守护写锁竞争
     try:
-        se.get_conn(db_path)  # 确保表存在
         total = 0
         for part in _chunk(rows):
             conn.executemany(
@@ -97,9 +96,8 @@ def ingest_fund_universe_etf(db_path=FUND_DB):
         rows.append((code, d.get("名称") or code, "etf", float(price),
                      float(chg_pct) if chg_pct == chg_pct else None,
                      d.get("成交量"), d.get("成交额"), now))
-    conn = sqlite3.connect(db_path)
+    conn = fe.get_conn(db_path)  # WAL + busy_timeout 30s，避免与守护写锁竞争
     try:
-        fe.get_conn(db_path)  # 确保表存在
         total = 0
         for part in _chunk(rows):
             conn.executemany(
@@ -125,9 +123,8 @@ def repair_misaligned_columns(db_path=STOCK_DB):
     把 bars 里的时间串搬到 updated_at（'T' → 空格统一口径），bars 置 NULL。
     幂等：条件只命中仍未修复的行。
     """
-    conn = sqlite3.connect(db_path)
+    conn = se.get_conn(db_path)  # WAL + busy_timeout 30s，避免与守护写锁竞争
     try:
-        se.get_conn(db_path)
         cur = conn.execute(
             "UPDATE stock_latest SET updated_at=REPLACE(bars,'T',' '), bars=NULL "
             "WHERE updated_at='0' AND bars LIKE '____-__-__T%:%'")
@@ -159,9 +156,8 @@ def ingest_us_universe(db_path=STOCK_DB, max_rows=2000):
                      float(prev or 0), None,
                      float(chg_pct) if chg_pct == chg_pct else None,
                      None, now))
-    conn = sqlite3.connect(db_path)
+    conn = se.get_conn(db_path)  # WAL + busy_timeout 30s，避免与守护写锁竞争
     try:
-        se.get_conn(db_path)  # 确保表存在
         total = 0
         for part in _chunk(rows):
             conn.executemany(
@@ -336,9 +332,8 @@ def sync_global_stocks(db_path=STOCK_DB, tools_db=TOOLS_DB):
         payload.append((sym, name or sym, market or "全球", float(price), prev,
                         chg, float(chg_pct) if chg_pct is not None else None,
                         None, now))
-    conn = sqlite3.connect(db_path)
+    conn = se.get_conn(db_path)  # WAL + busy_timeout 30s，避免与守护写锁竞争
     try:
-        se.get_conn(db_path)
         total = 0
         for part in _chunk(payload):
             conn.executemany(
@@ -487,9 +482,8 @@ def compute_global_indicators(db_path=STOCK_DB, only_markets=("港股", "日股"
     返回 {updated:n, skipped:n}。
     """
     import pandas as pd
-    conn = sqlite3.connect(db_path)
+    conn = se.get_conn(db_path)  # WAL + busy_timeout 30s，避免与守护写锁竞争
     try:
-        se.get_conn(db_path)
         q = "SELECT symbol FROM stock_latest WHERE market IN (%s)" % \
             ",".join("?" * len(only_markets))
         syms = [r[0] for r in conn.execute(q, only_markets).fetchall()]
@@ -512,8 +506,8 @@ def compute_global_indicators(db_path=STOCK_DB, only_markets=("港股", "日股"
                  ind["macd_signal"], ind["macd_hist"], ind["ma_state"],
                  ind["macd_state"], ind["signal"], ind["bars"],
                  timeutil.now_local(), sym))
+            conn.commit()  # 每标的一次短事务，释放写锁（不跨网络调用长持锁）
             updated += 1
-        conn.commit()
         log.info("[global-ind] 全球标的指标更新 %d，跳过(无日K源) %d", updated, skipped)
         return {"updated": updated, "skipped": skipped}
     finally:

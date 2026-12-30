@@ -1,0 +1,13 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+extend-exclude = ["data/", "finance_macro/", "*.tar.gz", "*.zip"]
+
+[tool.ruff.lint]
+# 关键告警：E（pycodestyle 语法/风格）+ F（pyflakes 未定义/未用/重复）。
+# 不追求全量 0：P/S/B/R/I/Z 等意见性规则默认不启用（不强制全量，聚焦会出错/影响运行的）。
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# 包 __init__.py 是 re-export 门面（from .x import Y 供外部 from pkg import Y），非 unused import。
+"**/__init__.py" = ["F401"]

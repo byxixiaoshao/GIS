@@ -171,7 +171,7 @@ def test_mcp_fx_days_clamped(monkeypatch, mock_series):
 
 def test_deps_fx_pair_chart_spec(monkeypatch, mock_series):
     """WebUI 图表规格：xType=time + 单序列 + 区间统计。"""
-    sys.path.insert(0, os.path.join(_HERE, "..", "webapp"))
+    sys.path.insert(0, os.path.join(_HERE, "..", "external", "webui"))
     import deps
     deps._cache.clear()
     d = deps.fx_pair_chart("EUR", "JPY", days=10)

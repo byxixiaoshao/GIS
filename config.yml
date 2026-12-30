@@ -18,6 +18,14 @@ alerts:
   alert_poll_ms: 4000       # WebUI 前端轮询 /api/alerts 间隔
   sources_poll_ms: 5000     # WebUI 数据源健康看板轮询间隔
 
+# ---- 全局日志（body/_shared/logger.py）-----------------------------
+# 统一格式：2026-12-26 21:00:00.123 [INFO] gis.<模块> - 消息
+logging:
+  level: INFO                # 日志级别：DEBUG / INFO / WARNING / ERROR / CRITICAL
+  file:
+    max_bytes: 10485760      # 单文件轮转上限（默认 10MB）
+    backup_count: 5          # 轮转保留文件数
+
 # ---- 守护进程轮询间隔 --------------------------------------------
 news_engine:
   interval_sec: 300         # 新闻采集轮询间隔

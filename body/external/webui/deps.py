@@ -255,7 +255,7 @@ def gold_intraday(klt=5):
 def source_warnings():
     """当前不可达的数据源列表（供顶部黄牌告警）。短 TTL 缓存。"""
     from body.external.webui import source_health
-    return cached_slow("source_warnings", snapshot)
+    return cached_slow("source_warnings", source_health.snapshot)
 
 
 def stock_snapshot():
@@ -330,11 +330,21 @@ def load_policies(limit=2000):
     from body.core.data_engine.tools_api import get_conn
     conn = get_conn("policy")
     try:
-        rows = conn.execute(
-            "SELECT id, title, source, publish_time, region, content, url "
-            "FROM policies ORDER BY publish_time DESC, id DESC LIMIT ?",
-            (limit,)).fetchall()
-        return [dict(r) for r in rows]
+        try:
+            rows = conn.execute(
+                "SELECT id, title, source, publish_time, region, content, url, meeting "
+                "FROM policies ORDER BY publish_time DESC, id DESC LIMIT ?",
+                (limit,)).fetchall()
+        except sqlite3.OperationalError:
+            # 旧表无 meeting 列（未跑新版 fetch_policies）→ 回退不含 meeting
+            rows = conn.execute(
+                "SELECT id, title, source, publish_time, region, content, url "
+                "FROM policies ORDER BY publish_time DESC, id DESC LIMIT ?",
+                (limit,)).fetchall()
+        out = [dict(r) for r in rows]
+        for r in out:
+            r.setdefault("meeting", 0)
+        return out
     except sqlite3.OperationalError:
         # 表不存在（未运行 fetch_policies.py）时返回空
         return []

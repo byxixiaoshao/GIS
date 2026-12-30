@@ -40,10 +40,3 @@ def _trade_envelope(data):
             "fetched_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             **(data if isinstance(data, dict) else {"error": str(data)[:160]})}
 
-
-def _vibe_pipeline():
-    """延迟导入 vibe/engine/pipeline：MCP 宿主以绝对路径启动本脚本，工作区根目录需先入 sys.path。"""
-    if _ROOT not in sys.path:
-        sys.path.insert(0, _ROOT)
-    import vibe.engine.pipeline as _pipe
-    return _pipe

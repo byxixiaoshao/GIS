@@ -21,6 +21,7 @@ import re
 import sys
 import threading
 import time
+
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 
@@ -47,6 +48,7 @@ def _inject_review_deps():
     runner 用 lambda（延迟求值 CorrectionAgent，模块加载后才可调用）；
     wake_register 函数内 import trade_engine（延迟，避免模块级循环）。"""
     try:
+        from body.strategy.sim_trade.decision.agent import CorrectionAgent  # 延迟 import（避免模块级循环）
         _rf.set_review_runner(lambda ctx: CorrectionAgent().review(ctx))
     except Exception as e:
         log.warning("set_review_runner 失败: %s", e)
@@ -57,10 +59,6 @@ def _inject_review_deps():
         _rf.set_wake_register(_wake_register)
     except Exception as e:
         log.warning("set_wake_register 失败: %s", e)
-
-
-_inject_review_deps()
-
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -217,7 +215,26 @@ from body.intel.agriculture.agent import AgricultureAgent
 from body.strategy.sim_trade.agent import SimTradeAgent, ReflectionAgent
 
 
+def run_daily_reflection(instruction=None):
+    """每日复盘：触发 ReflectionAgent（只读采集账户/持仓/近期事件 → LLM 因果链图谱 → 落库）。
 
+    body 化迁移丢失的入口函数，专项恢复：等价于直接运行 ReflectionAgent.run()。
+    返回 agent 运行结果（含 save 字段，main_server 记录用）；fail-open：异常返回 dict 不抛。
+    注意：仅只读 + 落库经验图谱（fail-closed，非法/无图不入库），不触交易写接口。
+    """
+    try:
+        agent = ReflectionAgent()
+        ins = instruction or (
+            "每日复盘：从今日模拟盘账户结果/持仓/近期事件，提炼一条因果链教训图谱，"
+            "标注触发事件、传导链与核心教训（is_hard_rule 若适用）。")
+        res = agent.run(ins)
+        if not isinstance(res, dict):
+            res = {"agent": "ReflectionAgent", "summary": str(res), "save": None}
+        log.info("每日复盘完成: %s", (res.get("save") or {}).get("id") if isinstance(res.get("save"), dict) else res.get("save"))
+        return res
+    except Exception as e:
+        log.warning("run_daily_reflection 失败（fail-open）: %s", e)
+        return {"agent": "ReflectionAgent", "summary": "复盘失败（fail-open）", "save": None, "error": str(e)}
 
 # 交易决策 prompt：LLM 只提方向/标的/数量（Agents propose），
 # 价格/保证金/净值/强平由 trade_engine typed code 计算（Typed code computes）。
@@ -599,6 +616,10 @@ _DECISION_REEXPORTS = {
     "run_sim_round", "_sim_route", "ALL_AGENTS",
     "_extract_graph_keywords", "_format_graph_lesson",
 }
+
+
+# 模块定义全就绪后注入审查依赖（此时 log/CORRECTION_PROMPT 均已定义，延迟 import CorrectionAgent 无循环）。
+_inject_review_deps()
 
 
 def __getattr__(name):

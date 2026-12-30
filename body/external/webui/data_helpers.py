@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import os
 
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # noqa: F841 (保留供兼容，实际未用)
 # 注意：不把 body/external 插入 sys.path（body/external/mcp 会遮蔽真正 mcp 库，
 # 导致 `from mcp.server.fastmcp import FastMCP` 失败）。用 body.* 绝对路径即可。
 

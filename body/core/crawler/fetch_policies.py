@@ -221,6 +221,11 @@ def save_policies(rows):
     if not rows:
         return 0
     now = timeutil.now_local()
+    # 会议打标（政治局/中央经济工作/两会/国常会/人大/政协）——复用 policy 域规则
+    try:
+        from body.intel.policy.collect import _is_meeting
+    except Exception:
+        _is_meeting = lambda t: False
     prepared = []
     seen = set()
     for (title, content, url, source, region, pub) in rows:
@@ -233,14 +238,20 @@ def save_policies(rows):
         if key in seen:
             continue
         seen.add(key)
-        prepared.append((title, source, pub_n, region, content or "", url or "", now))
+        meeting = 1 if _is_meeting(title) else 0
+        prepared.append((title, source, pub_n, region, content or "", url or "", now, meeting))
     conn = ta.get_conn("policy")
     try:
+        # 兼容旧表（无 meeting 列）：新增列
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(policies)").fetchall()]
+        if "meeting" not in cols:
+            conn.execute("ALTER TABLE policies ADD COLUMN meeting INTEGER DEFAULT 0")
+            conn.commit()
         before = conn.execute("SELECT COUNT(*) FROM policies").fetchone()[0]
         conn.executemany(
             "INSERT OR IGNORE INTO policies "
-            "(title,source,publish_time,region,content,url,created_at) "
-            "VALUES (?,?,?,?,?,?,?)", prepared)
+            "(title,source,publish_time,region,content,url,created_at,meeting) "
+            "VALUES (?,?,?,?,?,?,?,?)", prepared)
         conn.commit()
         after = conn.execute("SELECT COUNT(*) FROM policies").fetchone()[0]
         log.info("政策入库：%d 条提交，新增 %d 条", len(prepared), after - before)

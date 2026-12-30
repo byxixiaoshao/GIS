@@ -2,9 +2,9 @@
 import os
 import sqlite3
 
-_HERE = os.path.dirname(os.path.abspath(__file__))   # monitor/employment/ingest
-_MOD = os.path.dirname(_HERE)                        # monitor/employment
-_ROOT = os.path.dirname(os.path.dirname(_MOD))       # refactor_workshop（数据在 refactor_workshop/data/）
+_HERE = os.path.dirname(os.path.abspath(__file__))   # body/intel/employment/ingest
+_MOD = os.path.dirname(_HERE)                        # body/intel/employment
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(_MOD)))  # = workspace/（数据在 <workspace>/data/）
 DB_PATH = os.environ.get("JOBS_DB_PATH", os.path.join(_ROOT, "data", "jobs.db"))
 
 _SCHEMA = os.path.join(_MOD, "schema.sql")

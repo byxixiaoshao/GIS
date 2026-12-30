@@ -3,6 +3,7 @@
 从 finance_macro/core_engine.py 迁入 fetch_monte_carlo（纯计算概率推演）。
 取数辅助暂委托 core_engine（GBM/OU 全向量化模拟，数值由 typed code 计算，不伪造）。
 """
+# ruff: noqa: F821  # globals().update(vars(ce)) 动态注入 os/ROOT/log/datetime 等，ruff 静态分析不可见（运行时已解析）
 import body.core.data_engine.core_engine as ce
 import json, logging, math
 log = logging.getLogger("_shared.quant")
@@ -10,24 +11,28 @@ globals().update({k: v for k, v in vars(ce).items() if not k.startswith("__")})
 
 
 def _load_mc_modules():
-    """动态加载 monitor/monte_carlo.py 与 tools_api.py 为独立模块（供 fetch 调用）。
+    """动态加载 monitor/monte_carlo.py 与 tools_api 为独立模块（供 fetch 调用）。
 
-    tools_api.py 内部 plain import（activity/monte_carlo）需 monitor/ 在 sys.path；
+    tools_api 内部 plain import（activity/monte_carlo）需 monitor/ 在 sys.path；
     返回 (_mc, _tools)；加载失败抛异常，由调用方转 error。
     """
     import importlib.util as _ilu
     import sys as _sys
     _mp = os.path.join(ROOT, "body", "core", "crawler", "monte_carlo.py")
     _tp = os.path.join(ROOT, "body", "core", "data_engine", "tools_api.py")
+    _pkg = os.path.join(ROOT, "body", "core", "data_engine", "tools_api", "__init__.py")
     _mon_dir = os.path.join(ROOT, "body")
     if _mon_dir not in _sys.path:
-        _sys.path.insert(0, _mon_dir)  # tools_api.py 内部 plain import（activity/monte_carlo）
+        _sys.path.insert(0, _mon_dir)  # tools_api 内部 plain import（activity/monte_carlo）
     _spec = _ilu.spec_from_file_location("_monte_carlo", _mp)
     _mc = _ilu.module_from_spec(_spec)
     _spec.loader.exec_module(_mc)
-    _tspec = _ilu.spec_from_file_location("_tools_api", _tp)
-    _tools = _ilu.module_from_spec(_tspec)
-    _tspec.loader.exec_module(_tools)
+    if os.path.exists(_pkg):
+        import body.core.data_engine.tools_api as _tools
+    else:
+        _tspec = _ilu.spec_from_file_location("_tools_api", _tp)
+        _tools = _ilu.module_from_spec(_tspec)
+        _tspec.loader.exec_module(_tools)
     return _mc, _tools
 
 def _fetch_price(_tools, asset, current_price):
@@ -132,8 +137,9 @@ def fetch_monte_carlo(asset="GC=F", days=7, simulations=10000, current_price=Non
         reversion_band = None
     _mp = os.path.join(ROOT, "body", "core", "crawler", "monte_carlo.py")
     _tp = os.path.join(ROOT, "body", "core", "data_engine", "tools_api.py")
-    if not os.path.exists(_mp) or not os.path.exists(_tp):
-        return {"status": "error", "reason": "monitor/monte_carlo.py 或 tools_api.py 不存在"}
+    _pkg = os.path.join(ROOT, "body", "core", "data_engine", "tools_api", "__init__.py")
+    if not os.path.exists(_mp) or (not os.path.exists(_tp) and not os.path.exists(_pkg)):
+        return {"status": "error", "reason": "monitor/monte_carlo.py 或 tools_api 不存在"}
     try:
         _mc, _tools = _load_mc_modules()
     except Exception as e:

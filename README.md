@@ -77,6 +77,10 @@ main server（body/external/webui/main.py）统一对外服务（一个 server 8
 
 每个域：多源抓取 → 本地 SQLite（data/）→ 页面浏览与 AI/CLI 查询。
 
+**就业双轨（互补，不冲突）**：
+- `employment`（宏观域）：11 国/地区官方就业指标（失业率/非农/时薪/初请等）→ macro.db，用于经济周期与就业强弱分析。
+- `employment_data`（就业域）：国内就业情报（政策/行业趋势/职业技能/专业就业/岗位招聘/区域产业/就业质量）→ jobs.db，用于就业与高考/专业选择指导。
+
 ---
 
 ## 四、交易（body/strategy/）

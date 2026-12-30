@@ -16,6 +16,18 @@ import os
 import sqlite3
 import time
 
+
+def _clean_univ_name(s):
+    """清洗大学名：strip 前导常见脏符号（. / 。/ | / 、 / 〔 / 】 / · / • 等）与空白，
+    去重连续空白，trim 首尾。用于入库层 + 查询层兜底，消除脏名
+    （如 '.湖南工商大学'→'湖南工商大学'、'|上海建桥学院'→'上海建桥学院'）。"""
+    if not s:
+        return s
+    s = str(s).strip()
+    s = s.lstrip("|、〔〕【】·•.。，,()（）[]《「『\"'　 ").strip()
+    s = " ".join(s.split())
+    return s
+
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))  # 工作副本根
 
@@ -92,6 +104,7 @@ def build_major_and_patch_university(src, dst):
         )""").fetchall()
     nu = 0
     for (name,) in univ_src:
+        name = _clean_univ_name(name) or name
         eid = "patch-" + hashlib.sha256((name or "").encode()).hexdigest()[:16]
         dcur.execute(
             "INSERT OR IGNORE INTO university (university_name, tag_source, evidence_id, tag_as_of) "

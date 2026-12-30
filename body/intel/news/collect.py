@@ -48,9 +48,9 @@ def fetch_news(keywords=None, max_per_source=8):
     max_per_source = max_per_source or DEFAULT_QUERIES["news"]["max_per_source"]
     # 切词后剔除 "or"/"and" 等逻辑词（_build_terms 保证不混入字面量逻辑词）
     terms = _build_terms(keywords)
-    # RSS 源：api.yml [news].mcp_feeds 覆盖（sina724 固定保留）；留空用内置默认
+    # RSS 源：api.yml [news].feeds 覆盖（sina724 固定保留）；留空用内置默认
     feeds = [("sina724", "新浪财经7x24", None)]
-    _mcp = ce._cfg_feeds("news", "mcp_feeds")
+    _mcp = ce._cfg_feeds("news", "feeds")
     if _mcp:
         feeds += [(f.get("kind", "rss"), f.get("name"), f.get("url"))
                   for f in _mcp if isinstance(f, dict) and f.get("url")]
@@ -67,9 +67,20 @@ def fetch_news(keywords=None, max_per_source=8):
         """单 feed 抓取+关键词过滤，健康登记；失败 → 空列表（降级不抛）。"""
         kind, name, url = feed
         try:
-            raw = (ce._sina724_items(max_per_source) if kind == "sina724"
-                   else ce._rss_items(url, max_per_source))
-            kept = [i for i in raw if ce._hit(i["title"], terms)]
+            if kind == "sina724":
+                raw = ce._sina724_items(max_per_source)
+            elif kind == "dongcai":
+                raw = ce._dongcai_items(url, max_per_source)
+            elif kind == "jin10":
+                raw = ce._jin10_items(url, max_per_source)
+            else:
+                raw = ce._rss_items(url, max_per_source)
+            # 中文快讯（东财/金十）不按英文 keywords 过滤（否则被默认英文词全滤掉）；
+            # 英文 RSS 仍按 keywords 命中过滤。
+            if kind in ("dongcai", "jin10"):
+                kept = raw
+            else:
+                kept = [i for i in raw if ce._hit(i["title"], terms)]
             log.info("news %s: 取 %d 命中 %d", name, len(raw), len(kept))
             ce._record_health(name, True)
             return kept
@@ -105,7 +116,7 @@ def fetch_global_news(max_per_source=15):
             ce._record_health(spec["name"], False, e)
     # 国内全球快讯（本身含全球事件，不做中美过滤，按内容打 region）
     for kind, name, fetcher in (("sina724", "新浪财经7x24", _sina724_items),
-                                ("jin10", "金十快讯", _jin10_items)):
+                                ("jin10", "金十数据", lambda n: _jin10_items(None, n))):
         try:
             raw = fetcher(max_per_source)
             for i in raw:

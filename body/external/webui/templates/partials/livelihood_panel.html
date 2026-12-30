@@ -1,0 +1,143 @@
+<div class="newsroom-module newsroom-module--livelihood">
+{# 民生面板：中国民生（失业率4口径/CPI/收入/社零/食品价格），每指标最新值+前值变化+迷你走势。
+   由 /livelihood 页面渲染；数据源 livelihood.query.LIVELIHOOD_IDS。 #}
+{% if entries %}
+<div class="stats stats--macro newsroom-stats newsroom-stats--macro">
+  {% for e in entries %}
+  <div class="stat">
+    <div class="stat-val">{{ e.latest | macro_num }}</div>
+    <div class="stat-meta">
+      <span>{{ e.unit }}</span>
+      {%- if e.delta is defined and e.delta is not none and e.delta != 0 -%}
+        <span class="stat-delta {{ 'up' if e.delta > 0 else 'down' }}">{{ '▲' if e.delta > 0 else '▼' }} {{ '+' if e.delta > 0 else '' }}{{ e.delta | macro_num }}</span>
+      {%- endif -%}
+      <span>{{ e.date[:10] }}</span>
+    </div>
+    {% if e.spark and e.spark | length >= 2 %}
+    <div class="stat-spark">{{ sparkline(e.spark) | safe }}</div>
+    {% endif %}
+    <div class="stat-label" title="{{ e.name }}">{{ e.name }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><use href="#i-empty"/></svg>
+  中国民生数据尚未入库（后台入库后会自动出现；失业率/CPI/收入/社零/食品价格）
+</div>
+{% endif %}
+
+</div>
+
+{# 食品批发价卡（价格表 + 大宗 best-effort，元/kg） #}
+{% if food %}
+<div class="sec newsroom-section"><h2>食品批发价</h2>
+  <span class="sec-note">黑芝麻 / 花生 / 红枣 / 木糖醇 / 麦芽糖醇 / 麦芽糖浆 / 大米 / 小麦（元/kg）</span>
+</div>
+<div class="stats stats--macro newsroom-stats newsroom-stats--macro">
+  {% for f in food %}
+  <div class="stat">
+    <div class="stat-val">{{ f.price | macro_num }}</div>
+    <div class="stat-meta">
+      <span>{{ f.unit }}</span>
+      <span>{{ f.date[:10] }}</span>
+    </div>
+    <div class="stat-label" title="{{ f.name }}">{{ f.name }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+{# 中华粮网农产品价卡（玉米/粳稻/籼稻全国均价，元/吨）——独立于食品域 #}
+{% if agri %}
+<div class="sec newsroom-section"><h2>农产品（中华粮网）</h2>
+  <span class="sec-note">玉米 / 普通粳稻 / 普通中晚籼稻 / 早籼稻 · 全国均价（元/吨）</span>
+</div>
+<div class="stats stats--macro newsroom-stats newsroom-stats--macro">
+  {% for a in agri %}
+  <div class="stat">
+    <div class="stat-val">{{ a.price | macro_num }}</div>
+    <div class="stat-meta">
+      <span>{{ a.unit }}</span>
+      <span>{{ a.date[:10] }}</span>
+    </div>
+    <div class="stat-label" title="{{ a.name }}">{{ a.name }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+{# 人口卡（国家统计局 2025 统计公报/1%抽样/老龄公报，年度口径）——独立于食品/农产/POI #}
+{% if demo %}
+<div class="sec newsroom-section"><h2>人口</h2>
+  <span class="sec-note">国家统计局 2025 统计公报 · 出生/死亡/老龄化/城镇化/预期寿命（年度）</span>
+</div>
+<div class="stats stats--macro newsroom-stats newsroom-stats--macro">
+  {% for d in demo %}
+  <div class="stat">
+    <div class="stat-val">{{ d.value | macro_num }}</div>
+    <div class="stat-meta">
+      <span>{{ d.unit }}</span>
+      <span>{{ d.date[:10] }}</span>
+    </div>
+    <div class="stat-label" title="{{ d.name }}">{{ d.name }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+{# OSM POI 密度卡（商圈热度/摆摊选址，个/km²）——城市输入动态搜索 #}
+{% if poi %}
+<div class="sec newsroom-section"><h2>商圈 POI 密度</h2>
+  <span class="sec-note">OSM Overpass · 餐饮 / 零售 / 综合（个/km²，摆摊选址/商圈热度）</span>
+  <div class="poi-city-search">
+    <input id="poi-city-input" type="text" placeholder="输城市（如 长春/成都）" style="width:200px;padding:6px 10px;border:1px solid #ccc;border-radius:6px;">
+    <button id="poi-city-btn" onclick="searchPoiCity()" style="padding:6px 16px;border:1px solid #ccc;border-radius:6px;background:#f0f0f0;cursor:pointer;">搜索</button>
+    <span id="poi-city-loading" style="display:none;color:#888;margin-left:8px;">搜索中（Overpass 30-60s）…</span>
+  </div>
+</div>
+<div id="poi-city-result" style="margin:8px 0;"></div>
+<div class="stats stats--macro newsroom-stats newsroom-stats--macro">
+  {% for p in poi %}
+  <div class="stat">
+    <div class="stat-val">{{ p.value | macro_num }}</div>
+    <div class="stat-meta">
+      <span>{{ p.unit }}</span>
+      <span>{{ p.date[:10] }}</span>
+    </div>
+    <div class="stat-label" title="{{ p.name }}">{{ p.name }}</div>
+  </div>
+  {% endfor %}
+</div>
+<script>
+function searchPoiCity() {
+  var city = document.getElementById('poi-city-input').value.trim();
+  if (!city) { return; }
+  var btn = document.getElementById('poi-city-btn');
+  var loading = document.getElementById('poi-city-loading');
+  var res = document.getElementById('poi-city-result');
+  btn.disabled = true; loading.style.display = 'inline';
+  res.innerHTML = '';
+  fetch('/api/livelihood?kind=poi&city=' + encodeURIComponent(city))
+    .then(function(r) { return r.json(); })
+    .then(function(j) {
+      loading.style.display = 'none'; btn.disabled = false;
+      if (j.status !== 'ok' || !j.items || !j.items.length) {
+        res.innerHTML = '<div style="color:#a00;">搜索失败：' + (j.reason || '无结果') + '</div>';
+        return;
+      }
+      var h = '<div class="sec newsroom-section"><h3>' + (j.city || '搜索') + ' POI 密度</h3><span class="sec-note">center=' + (j.items[0].center ? j.items[0].center.join(',') : '') + '</span></div>';
+      h += '<div class="stats stats--macro newsroom-stats newsroom-stats--macro">';
+      j.items.forEach(function(it) {
+        h += '<div class="stat"><div class="stat-val">' + it.density + '</div><div class="stat-meta"><span>' + it.unit + '</span></div><div class="stat-label">' + it.name + '</div></div>';
+      });
+      h += '</div>';
+      res.innerHTML = h;
+    })
+    .catch(function(e) {
+      loading.style.display = 'none'; btn.disabled = false;
+      res.innerHTML = '<div style="color:#a00;">搜索失败：' + e + '</div>';
+    });
+}
+</script>
+{% endif %}

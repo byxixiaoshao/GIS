@@ -1,4 +1,4 @@
-"""mcp.py — 共享接口层 MCP 工具（monte_carlo, health, vibe_preview, vibe_render, vibe_status）。
+"""mcp.py — 共享接口层 MCP 工具（monte_carlo, health）。
 
 每域通过 register_mcp(mcp) 向 FastMCP 实例注册本域工具；
 工具签名/信封行为与聚合前完全一致（行为零改动）。
@@ -10,7 +10,7 @@ import sys
 from typing import Optional, Literal
 
 import body.core.data_engine.core_engine as ce
-from body._shared.mcp_common import _envelope, _vibe_pipeline, _ROOT
+from body._shared.mcp_common import _envelope, _ROOT
 
 
 def _parse_jump(jump):
@@ -115,63 +115,8 @@ def health() -> dict:
         return _envelope({"error": str(e)[:160]}, 0, 1)
 
 
-def vibe_preview(topic: str = "gold_rate", moments: str = "", out_dir: str = "") -> dict:
-    """数据短视频抽帧预览（秒级，不渲染全片）。
-
-    topic: 预设主题（当前 gold_rate：黄金 3729 与加息 80.4%）。moments: 逗号分隔的抽帧秒（留空自动取 10%/50%/90% 处）。
-    out_dir: 输出目录（留空 /tmp/vibe_preview）。返回 {status, topic, end, frames:[{t,path}], out_dir}。
-    画面数字来自只读真值；未知主题或数据不足 → blocked（fail-closed，不估算）。
-    """
-    out = _vibe_pipeline().preview(topic, moments, out_dir)
-    ok = 1 if out.get("status") == "ok" else 0
-    return _envelope(out, ok, 1)
-
-
-def vibe_render(topic: str = "gold_rate", duration: int = 0, fps: int = 60,
-                bgm: str = "", bgm_db: float = -8.0, sfx: int = 1, out: str = "",
-                voice: int = 0, speaker: int = 38, speed: float = 1.0,
-                voice_db: float = 0.0, sfx_db: float = -11.0, jobs: int = 4) -> dict:
-    """提交数据短视频后台渲染任务（确定性，画面数字=只读真值）。
-
-    topic: 预设主题（当前 gold_rate / daily_report / news_digest）。duration: 目标时长秒（0=按内容自适应；10 秒起；配音版由配音时长决定）。
-    fps: 30|60（默认 60，其它值归一到 30/60）。bgm: BGM 路径（留空：无声版用默认 Experience.mp3，配音版默认不加 BGM）。
-    bgm_db: BGM 音量 dB（默认 -8，clamp [-24,0]）。sfx: 1=加音效（默认），0=纯 BGM/旁白。
-    voice: 1=本地自动配音（Kokoro WASM，TTS 时间轴驱动），0=不加旁白（默认）。
-    speaker: 说话人 sid（Kokoro 0-102；默认 38 中文女声；clamp [0,102]）。
-    speed: 语速倍数（clamp [0.8,1.4]，默认 1.0）。voice_db: 旁白音量 dB（clamp [-12,0]，默认 0）。
-    sfx_db: 音效音量 dB（clamp [-24,0]，默认 -11）。jobs: TTS 并行进程数（clamp [1,16]，默认 4；aarch64+WASM 单进程推理，提升 jobs 无收益，同文本同 sid 建议缓存 wav）。
-    out: 输出路径（留空 vibe/outputs/<topic>_<时间戳>_final.mp4，不覆盖旧成品）。立即返回 {task_id}，用 vibe_status 查询。
-    配音版失败（无模型/无字幕/TTS 合成异常）→ 任务 failed（fail-closed）。
-    """
-    fps = 60 if int(fps) >= 60 else 30
-    db = max(-24.0, min(0.0, float(bgm_db)))
-    spk = max(0, min(102, int(speaker)))
-    spd = max(0.8, min(1.4, float(speed)))
-    vdb = max(-12.0, min(0.0, float(voice_db)))
-    sdb = max(-24.0, min(0.0, float(sfx_db)))
-    jb = max(1, min(16, int(jobs)))
-    task_id = _vibe_pipeline().submit(topic=topic, duration=int(duration), fps=fps,
-                                      bgm=bgm, bgm_db=db, sfx=int(sfx), out=out,
-                                      voice=int(voice), speaker=spk, speed=spd,
-                                      voice_db=vdb, sfx_db=sdb, jobs=jb)
-    return _envelope({"task_id": task_id, "topic": topic, "fps": fps, "bgm_db": db,
-                      "voice": int(voice), "speaker": spk, "speed": spd,
-                      "voice_db": vdb, "note": "任务后台运行，用 vibe_status 查询"}, 1, 1)
-
-
-def vibe_status(task_id: str = "") -> dict:
-    """查询 vibe 渲染任务状态。
-
-    task_id: 任务 id（留空列出全部任务）。返回 {status, tasks:{task_id:{status,progress,log,out,topic,elapsed,eta}}}；
-    task_id 不存在 → blocked。
-    """
-    out = _vibe_pipeline().status(task_id)
-    ok = 1 if out.get("status") == "ok" else 0
-    return _envelope(out, ok, 1)
-
-
 def register_mcp(mcp):
-    """向 FastMCP 实例注册 共享接口层 的 5 个 MCP 工具。"""
-    for _fn in (monte_carlo, health, vibe_preview, vibe_render, vibe_status):
+    """向 FastMCP 实例注册 共享接口层 的 2 个 MCP 工具。"""
+    for _fn in (monte_carlo, health):
         mcp.tool()(_fn)
-    return 5
+    return 2

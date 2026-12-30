@@ -1,11 +1,11 @@
 """对外 API v1（域分组）：供外界程序化调用。
 
 复用 finance_macro.mcp_server 的 MCP 工具函数（全功能：行情/宏观/新闻/政策/
-关系矩阵/周期/就业/美联储/模拟盘/经验图谱/vibe），不重复实现取数与判定逻辑。
+关系矩阵/周期/就业/美联储/模拟盘/经验图谱），不重复实现取数与判定逻辑。
 
 路径按域分组：``/api/v1/{domain}/{tool}``（market/macro/news/policy/geo/tech/agri/
 analysis）。域映射表 :data:`_PATH_MAP`（旧路径 → 新路径）；旧路径 301 重定向到新路径
-（向后兼容）。未列入域映射表的工具（health/vibe/experience-graphs/sim-trade）保留
+（向后兼容）。未列入域映射表的工具（health/experience-graphs/sim-trade）保留
 旧路径不重命名（2026-12-25 用户确认：减少破坏面）。
 
 响应统一：成功 ``{data, meta:{as_of,count}}``；MCP 返回 ``status=blocked`` → 
@@ -29,7 +29,7 @@ from fastapi.responses import RedirectResponse
 router = APIRouter(prefix="/api/v1")
 
 # 域映射表：旧路径 → 新路径（域分组）。
-# 2026-12-25：⑥ API 域分组。未列出的工具（health/vibe/experience-graphs/sim-trade）
+# 2026-12-25：⑥ API 域分组。未列出的工具（health/experience-graphs/sim-trade）
 # 保留旧路径不重命名（用户确认，减少破坏面）；edu/gaokao、edu/employment 暂未实现路由。
 _PATH_MAP = {
     "stock": "market/stock",
@@ -43,6 +43,7 @@ _PATH_MAP = {
     "cme-fedwatch": "macro/fedwatch",
     "employment": "macro/employment",
     "macro-cycle": "macro/cycle",
+    "domestic": "macro/domestic",
     "news": "news",
     "policy-events": "policy",
     "ai-tech": "tech/ai-tech",
@@ -75,13 +76,22 @@ def _cfg_api_key() -> str:
 
 def require_api_key(
     x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
     key: Optional[str] = Query(None),
 ) -> None:
-    """鉴权依赖：X-API-Key 头或 ?key= 查询参数。"""
+    """鉴权依赖：X-API-Key 头 / Authorization: Bearer <key> / ?key= 查询参数。
+
+    未配置 api_key → 放行（不阻断本地/未启用）；配置后缺 key 或错 key → 401。
+    """
     want = _cfg_api_key()
     if not want:
-        raise HTTPException(503, "对外 API 未启用：未配置 api_key")
+        return None  # 未配置 api_key：不阻断（保持本地可用）
     tok = (x_api_key or key or "").strip()
+    if not tok and authorization:
+        # Authorization: Bearer <key>（也兼容裸 key）
+        tok = authorization.strip()
+        if tok.lower().startswith("bearer "):
+            tok = tok[7:].strip()
     if not tok or tok != want:
         raise HTTPException(401, "invalid api key")
 
@@ -196,6 +206,12 @@ def api_macro_cycle(economies: str = "us,eu,jp,cn", with_curves: bool = False,
                                     render_chart=render_chart))
 
 
+@router.get("/macro/domestic")
+def api_macro_domestic(_: None = Depends(require_api_key)):
+    """GET /api/v1/macro/domestic → 国内宏观补充（财政/FAI/外贸/地产）。"""
+    return _resp(_mcp().domestic())
+
+
 @router.get("/news")
 def api_news(keywords: str = "", max_per_source: int = 8, summarize: bool = False,
              _: None = Depends(require_api_key)):
@@ -207,10 +223,15 @@ def api_news(keywords: str = "", max_per_source: int = 8, summarize: bool = Fals
 @router.get("/policy")
 def api_policy_events(keywords: str = "", hours: int = 24,
                       max_per_source: int = 12, analyze: bool = False,
+                      meeting: bool = False,
                       _: None = Depends(require_api_key)):
-    """GET /api/v1/policy → 宏观政策事件（国际+国内，analyze=附结构化解读）。"""
+    """GET /api/v1/policy → 宏观政策事件（国际+国内，analyze=附结构化解读）。
+
+    meeting=True 只筛中国国家会议条目（政治局/中央经济工作/两会/国常会/人大/政协）。
+    """
     return _resp(_mcp().policy_events(keywords=keywords, hours=hours,
-                                      max_per_source=max_per_source, analyze=analyze))
+                                      max_per_source=max_per_source, analyze=analyze,
+                                      meeting=meeting))
 
 
 @router.get("/geo")
@@ -299,19 +320,6 @@ def api_health(_: None = Depends(require_api_key)):
     return _resp(_mcp().health())
 
 
-@router.get("/vibe-preview")
-def api_vibe_preview(topic: str = "gold_rate", moments: str = "",
-                     out_dir: str = "", _: None = Depends(require_api_key)):
-    """GET /api/v1/vibe-preview → 数据短视频抽帧预览（不渲染全片）。"""
-    return _resp(_mcp().vibe_preview(topic=topic, moments=moments, out_dir=out_dir))
-
-
-@router.get("/vibe-status")
-def api_vibe_status(task_id: str = "", _: None = Depends(require_api_key)):
-    """GET /api/v1/vibe-status → 查询 vibe 渲染任务状态（留空列出全部）。"""
-    return _resp(_mcp().vibe_status(task_id=task_id))
-
-
 @router.get("/experience-graphs/search")
 def api_experience_graphs_search(keyword: str = "", limit: int = 10,
                                  _: None = Depends(require_api_key)):
@@ -325,12 +333,6 @@ def api_experience_graphs_search(keyword: str = "", limit: int = 10,
 def api_sim_trade(body: dict, _: None = Depends(require_api_key)):
     """POST /api/v1/sim-trade → 模拟盘动作（body 与 MCP sim_trade 参数同名）。"""
     return _resp(_mcp().sim_trade(**body))
-
-
-@router.post("/vibe-render")
-def api_vibe_render(body: dict, _: None = Depends(require_api_key)):
-    """POST /api/v1/vibe-render → 提交数据短视频渲染任务（返回 task_id）。"""
-    return _resp(_mcp().vibe_render(**body))
 
 
 @router.post("/experience-graphs")

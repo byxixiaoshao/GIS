@@ -6,8 +6,8 @@ import os
 import sqlite3
 import time
 
-BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_ROOT = os.path.dirname(os.path.dirname(BASE))  # refactor_workshop（数据在 refactor_workshop/data/）
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # body/intel/gaokao
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(BASE)))  # = workspace/
 DB = os.path.join(_ROOT, "data", "gaokao.db")
 
 # 优化前基线行数（迁移/优化前确认值）

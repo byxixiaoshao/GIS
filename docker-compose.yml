@@ -1,0 +1,26 @@
+services:
+  finance-macro:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: finance-macro:latest
+    container_name: finance-macro
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      # 数据持久化（行情/宏观/新闻/模拟盘等 SQLite）
+      - ./data:/app/data
+      # 日志持久化（可选，便于容器外查看）
+      - ./logs:/app/logs
+    environment:
+      - PYTHONPATH=/app
+      - PYTHONUNBUFFERED=1
+      # LLM/API 配置走 api.yml（镜像内已 COPY）；如需覆盖可在此注入
+      # - API_V1_KEY=
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/', timeout=5).status==200 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s

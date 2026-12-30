@@ -23,6 +23,7 @@ from body.external.webui import alerts
 from body.external.webui import server_config
 from body.utils import apiconfig
 from body.utils import timeutil
+from body._shared.logger import get_logger
 
 # 代码位于工作区根下一级子目录，data/logs/api.yml/md 仍在工作区根
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -93,9 +94,7 @@ OFFSITE = [
     {"code": "519066", "name": "汇添富蓝筹稳健"},
 ]
 
-logging.basicConfig(level=logging.INFO,
-                    format="%(asctime)s [%(levelname)s] %(message)s")
-log = logging.getLogger("fund_engine")
+log = get_logger("fund_engine")
 
 
 # ---------- 通用：带重试的请求 ----------
@@ -242,9 +241,17 @@ def get_conn(db_path=DB_PATH):
         updated_at TEXT
     )""")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_fund_data_code ON fund_data(code)")
-    # 历史行 updated_at 为 ISO 带 'T'，统一替换为空格口径（幂等）
-    conn.execute("UPDATE fund_data SET updated_at=REPLACE(updated_at,'T',' ') "
-                 "WHERE updated_at LIKE '____-__-__T%:%'")
+    # 历史行 updated_at 为 ISO 带 'T'，统一替换为空格口径（幂等，best-effort 有限重试，避免锁扩散）
+    for _attempt in range(3):
+        try:
+            conn.execute("UPDATE fund_data SET updated_at=REPLACE(updated_at,'T',' ') "
+                         "WHERE updated_at LIKE '____-__-__T%:%'")
+            break
+        except sqlite3.OperationalError as _e:
+            if "locked" not in str(_e).lower() or _attempt == 2:
+                log.debug("fund_data updated_at 迁移跳过（best-effort）: %s", _e)
+                break
+            time.sleep(0.3)
     # 历史净值表（场内 ETF 也用每日净值沉淀，供趋势图）
     conn.execute("""CREATE TABLE IF NOT EXISTS fund_nav (
         code TEXT NOT NULL,

@@ -13,16 +13,20 @@ from body._shared.mcp_common import _envelope
 
 
 def policy_events(keywords: str = "", hours: int = 24, max_per_source: int = 12,
-                  analyze: bool = False) -> dict:
+                  analyze: bool = False, meeting: bool = False) -> dict:
     """宏观政策事件（国际+国内）。
 
     keywords: 逗号分隔的政策关键词过滤（留空用默认中英文政策词表）。
     hours: 回溯小时数（默认24）。analyze: 是否附 PolicyAgent 结构化解读
     （policy_type/鹰鸽倾向/影响资产/影响力度/传导逻辑），默认 False。
+    meeting: 只筛中国国家会议条目（政治局/中央经济工作/两会/国常会/人大/政协，
+      字段 meeting=True / policy_type="会议"），默认 False（全部）。
     """
     kw = keywords or None
     events = ce.fetch_policy_events(keywords=kw, hours=hours,
                                     max_per_source=max_per_source)
+    if meeting:
+        events = [e for e in events if e.get("meeting") or e.get("policy_type") == "会议"]
     out = {"count": len(events), "events": events}
     if analyze and events:
         ans = sa.PolicyAgent().analyze_policy(events)

@@ -10,8 +10,8 @@ import os
 
 import yaml
 
-# 代码位于工作区根下一级子目录 monitor/，api.yml 在工作区根
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # body/utils → workspace
+# 代码位于工作区根下一级子目录 body/utils/，api.yml 在工作区根（dirname×3 → /root/workspace）
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CONFIG_PATH = os.path.join(ROOT, "api.yml")
 
 _cache = None

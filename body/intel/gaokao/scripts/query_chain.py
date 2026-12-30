@@ -12,8 +12,18 @@ import os
 import sqlite3
 import sys
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))  # refactor_workshop
+
+def _clean_name(s):
+    """查询层兜底：strip 前导常见脏符号（. / 。/ | / 、 / 〔 / 】 / · / • 等）与空白，
+    去重连续空白（与 ingest 层同口径）。"""
+    if not s:
+        return s
+    s = str(s).strip().lstrip("|、〔〕【】·•.。，,()（）[]《「『\"'　 ").strip()
+    return " ".join(s.split())
+
+
+_HERE = os.path.dirname(os.path.abspath(__file__))  # body/intel/gaokao/scripts
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(_HERE))))  # = workspace/
 BASE_DB = os.path.join(_ROOT, "data", "gaokao.db")
 
 
@@ -107,7 +117,7 @@ def query_chain(university_name, province=None, year=None):
     elif missing:
         reason = "missing_fields"
 
-    school = {"university_name": u["university_name"], "province": u["province"],
+    school = {"university_name": _clean_name(u["university_name"]), "province": u["province"],
               "nature": u["nature"], "is_985": u["is_985"], "is_211": u["is_211"],
               "is_double_first_class": u["is_double_first_class"],
               "affiliation": u["affiliation"], "school_type": u["school_type"],

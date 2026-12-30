@@ -56,6 +56,9 @@ def employment(country: str = "us", spark_points: int = 40) -> dict:
     返回指定国家/地区全部就业指标最新值+前值变化+近期走势：
     country 可选 us/cn/de/fr/eu/jp/gb/kr/au/ca/hk，非法值回退 us。
     与 WebUI 就业面板、PolicyAgent 同一来源（monitor/macro_data），不新建抓取。
+
+    【宏观统计维度】失业率/非农/初请/时薪等官方指标，用于经济周期与就业强弱分析；
+    与就业情报 employment_data（国内微观情报）互补，不重叠、不冲突。
     """
     try:
         d = ce.fetch_employment(country=country, spark_points=spark_points)
@@ -89,8 +92,24 @@ def macro_cycle(economies: str = "us,eu,jp,cn", with_curves: bool = False, rende
     return _envelope(d, ok, 1)
 
 
+def domestic() -> dict:
+    """国内宏观补充快照（财政/FAI/外贸/地产 → macro 域，确定性非 LLM）。
+
+    返回财政收支/专项债/固定资产投资/进出口/70城房价/房地产销售等最新值+前值变化；
+    官方源（财政部/统计局）优先，akshare 辅助；源不通 → 该序列缺失（不伪造）。
+    """
+    try:
+        from body.core.data_engine import macro_data as _md
+        d = _md.get_domestic_snapshot()
+    except Exception as e:
+        return _envelope({"error": str(e)[:160]}, 0, 1)
+    dom = d.get("domestic", {}) if isinstance(d, dict) else {}
+    ok = len(dom)
+    return _envelope(d, ok, 1)
+
+
 def register_mcp(mcp):
-    """向 FastMCP 实例注册 宏观域 的 5 个 MCP 工具。"""
-    for _fn in (macro_calendar, credit_liquidity, cme_fedwatch, employment, macro_cycle):
+    """向 FastMCP 实例注册 宏观域 的 MCP 工具。"""
+    for _fn in (macro_calendar, credit_liquidity, cme_fedwatch, employment, macro_cycle, domestic):
         mcp.tool()(_fn)
-    return 5
+    return 6

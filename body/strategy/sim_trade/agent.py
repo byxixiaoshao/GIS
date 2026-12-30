@@ -6,10 +6,14 @@
 from body._shared import agent_base as _ab
 from body._shared.agent_base import (
     BaseSubAgent, _chat, _clean, _build_report, SENSITIVE_IRON_RULE,
-    MC_INTENT_KEYWORDS, EVENT_SHOCK_PROMPT, _event_records)
+    MC_INTENT_KEYWORDS, EVENT_SHOCK_PROMPT, _event_records,
+    MC_ASSET, MC_DAYS)
 
 from body.core.data_engine import tools_api as tools  # noqa: E402
+import datetime
 import json
+import re
+log = _ab.log  # 复用 agent_base 统一日志（与 agent_tree 同源）
 
 import body.core.data_engine.core_engine as ce  # noqa: E402  san/reflect/macro_cycle（与 agent_tree 同源）
 

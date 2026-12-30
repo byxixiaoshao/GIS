@@ -3,6 +3,7 @@
 从 finance_macro/core_engine.py 迁入 fetch_macro_calendar, fetch_credit_liquidity, fetch_employment, fetch_macro_cycle。
 采集辅助暂委托 core_engine（S1 共享层下沉时迁 _shared）。
 """
+# ruff: noqa: F821  # globals().update(vars(ce)) 动态注入 os/ROOT/log/datetime 等，ruff 静态分析不可见（运行时已解析）
 import body.core.data_engine.core_engine as ce
 import json, logging
 globals().update({k: v for k, v in vars(ce).items() if not k.startswith("__")})
@@ -132,17 +133,21 @@ def fetch_employment(country="us", spark_points=40):
     无数据 status=blocked，绝不估算。
     """
     try:
-        import importlib.util as _ilu
         import sys as _sys
-        _tp = os.path.join(ROOT, "body", "core", "data_engine", "macro_data.py")
-        if not os.path.exists(_tp):
-            return {"status": "error", "reason": "monitor/macro_data.py 不存在"}
         _mon_dir = os.path.join(ROOT, "body")
         if _mon_dir not in _sys.path:
             _sys.path.insert(0, _mon_dir)
-        _spec = _ilu.spec_from_file_location("_macro_data", _tp)
-        _md = _ilu.module_from_spec(_spec)
-        _spec.loader.exec_module(_md)
+        _pkg = os.path.join(ROOT, "body", "core", "data_engine", "macro_data", "__init__.py")
+        if os.path.exists(_pkg):
+            import body.core.data_engine.macro_data as _md
+        else:
+            import importlib.util as _ilu
+            _tp = os.path.join(ROOT, "body", "core", "data_engine", "macro_data.py")
+            if not os.path.exists(_tp):
+                return {"status": "error", "reason": "monitor/macro_data.py 不存在"}
+            _spec = _ilu.spec_from_file_location("_macro_data", _tp)
+            _md = _ilu.module_from_spec(_spec)
+            _spec.loader.exec_module(_md)
     except Exception as e:
         return {"status": "error", "reason": "macro_data 加载失败: %s" % e}
     try:
@@ -189,15 +194,19 @@ def fetch_macro_cycle(economies=None, with_curves=False, render_chart=False):
     try:
         import importlib.util as _ilu
         import sys as _sys
-        _tp = os.path.join(ROOT, "body", "core", "data_engine", "tools_api.py")
-        if not os.path.exists(_tp):
-            return {"status": "error", "reason": "monitor/tools_api.py 不存在"}
         _mon_dir = os.path.join(ROOT, "body")
         if _mon_dir not in _sys.path:
             _sys.path.insert(0, _mon_dir)
-        _spec = _ilu.spec_from_file_location("_tools_api", _tp)
-        _ta = _ilu.module_from_spec(_spec)
-        _spec.loader.exec_module(_ta)
+        _pkg = os.path.join(ROOT, "body", "core", "data_engine", "tools_api", "__init__.py")
+        if os.path.exists(_pkg):
+            import body.core.data_engine.tools_api as _ta
+        else:
+            _tp = os.path.join(ROOT, "body", "core", "data_engine", "tools_api.py")
+            if not os.path.exists(_tp):
+                return {"status": "error", "reason": "monitor/tools_api.py 不存在"}
+            _spec = _ilu.spec_from_file_location("_tools_api", _tp)
+            _ta = _ilu.module_from_spec(_spec)
+            _spec.loader.exec_module(_ta)
     except Exception as e:
         return {"status": "error", "reason": "tools_api 加载失败: %s" % e}
     try:

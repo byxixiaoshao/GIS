@@ -49,3 +49,18 @@ AGENT/周报-*.md
 AGENT/日报-*.md
 AGENT/晚报-*.md
 AGENT/情报研判-*.md
+
+# SQLite 快照备份（VACUUM INTO 产物，不入库）
+data/snapshots/
+
+# 会话备份 / 抖音交互日志（临时产物，不入库）
+aicode-session-*.tar.gz
+douyin-interact-bridge-cli-logs-*.zip
+# vibe 视频工程（本地 node_modules/成品/BGM，不入库）
+vibecoding-video/
+# SuperCollider 源码（外部依赖，不入库）
+supercollider-src/
+# 保留 .github CI（被上方 .* 忽略，此处逐级反选恢复）
+!.github/
+!.github/workflows/
+!.github/workflows/*.yml

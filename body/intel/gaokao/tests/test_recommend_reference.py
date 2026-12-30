@@ -10,7 +10,7 @@
 import pathlib
 import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from ingest import db as dbm  # noqa: E402
 from scripts.recommend_reference import recommend  # noqa: E402

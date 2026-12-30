@@ -78,9 +78,13 @@ def test_no_chiefagent_import():
 
 
 def test_no_chiefagent_source():
-    """decision.py 无 'class ChiefAgent' 定义。"""
-    src = open(os.path.join(_HERE, "..", "..", "body", "strategy", "sim_trade", "decision.py")).read()
-    assert "class ChiefAgent" not in src
+    """decision/ 包无 'class ChiefAgent' 定义（原 decision.py 已拆分为包）。"""
+    _dir = os.path.join(_HERE, "..", "..", "body", "strategy", "sim_trade", "decision")
+    srcs = []
+    for _f in os.listdir(_dir):
+        if _f.endswith(".py") and _f != "__init__.py":
+            srcs.append(open(os.path.join(_dir, _f)).read())
+    assert "class ChiefAgent" not in "\n".join(srcs)
 
 
 # ---------------- 新流程确定性子 Agent 集合 ----------------

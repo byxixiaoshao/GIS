@@ -33,8 +33,9 @@ def register_routes(app):
                        kw: str = Query(""),
                        source: str = Query("全部"),
                        region: str = Query("全部"),
+                       meeting: str = Query("全部"),
                        page: int = Query(1)):
-        """政策表局部刷新（htmx）：关键词/来源/地区码筛选 + 分页。"""
+        """政策表局部刷新（htmx）：关键词/来源/地区/会议筛选 + 分页。"""
         kw = kw.strip()
         rows = deps.load_policies()
         sources = ["全部"] + deps.policy_sources(rows)
@@ -45,6 +46,9 @@ def register_routes(app):
                     or k in (r.get("content") or "").lower()]
         if source != "全部":
             rows = [r for r in rows if r.get("source") == source]
+        if meeting == "会议":
+            # 中国国家会议子标签（meeting=1 或 policy_type=会议）
+            rows = [r for r in rows if r.get("meeting")]
         if region not in ("全部", "国内", "海外"):
             # region 为具体地区码（CN/US/EU/UK/JP/KR/HK/ME/OT），细分筛选
             code = region.strip().upper()
@@ -58,4 +62,4 @@ def register_routes(app):
         page_rows, pages, page, total = deps.paginate(rows, page)
         return _render(request, "partials/policies_table.html", title="宏观政策",
                        rows=page_rows, page=page, pages=pages, total=total,
-                       kw=kw, source=source, region=region, sources=sources)
+                       kw=kw, source=source, region=region, meeting=meeting, sources=sources)
